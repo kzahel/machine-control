@@ -27,6 +27,35 @@ static void Assert(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
 }
+static void VerifyPolicyReadFailure()
+{
+    var failures = new List<(string Stage, string Reason)>();
+    var admission = new AccessAdmission { PolicyFailed = (stage, reason) => failures.Add((stage, reason)) };
+    string? readError = "browser_runtime_busy";
+    admission.Bind(frame => frame["method"]!.GetValue<string>() == "access.state" && readError is not null
+        ? throw new InvalidOperationException(readError)
+        : new System.Text.Json.Nodes.JsonObject { ["available"] = true });
+    foreach (var error in new[] { "browser_runtime_busy", "unlogged unexpected details" })
+    {
+        readError = error;
+        var unavailable = (System.Text.Json.Nodes.JsonObject)admission.Status();
+        Assert(unavailable["available"]!.GetValue<bool>() == false &&
+            unavailable["surfaces"]!["browser"]!["profileIds"]!.AsArray().Count == 0 &&
+            unavailable["policyFailure"]!["reason"]!.GetValue<string>() == "ipc_pending_capacity", "Unavailable policy retains its first bounded reason");
+    }
+    Assert(failures.SequenceEqual(new[] { ("state", "ipc_pending_capacity") }), "Policy read diagnostics are deduplicated");
+    readError = null;
+    Assert(((System.Text.Json.Nodes.JsonObject)admission.Status())["available"]!.GetValue<bool>(), "A successful read recovers after saturation");
+    readError = "unlogged unexpected details";
+    _ = admission.Status();
+    Assert(failures.Count == 2 && failures[1] == ("state", "policy_refused"), "Only allowlisted reasons enter a new episode");
+}
+VerifyPolicyReadFailure();
+if (args.Contains("--admission-status-contract"))
+{
+    Console.WriteLine("Windows admission status contracts passed.");
+    return;
+}
 static void Refuses(Action action, string message)
 {
     try { action(); } catch (ArgumentException) { return; } catch (InvalidOperationException) { return; }

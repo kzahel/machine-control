@@ -83,6 +83,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
             {
                 if (_admission is not null) return _admission;
                 _admission = new AccessAdmission(gate: Gate);
+                _admission.PolicyFailed = (stage, reason) => Journal?.Diagnostic("resident.admission." + stage, reason);
                 _admission.Register("desktop", _ready || LockedDesktopAdmissible, _ready);
                 _admission.Register("browser", _ready);
                 _admission.OwnershipChanged += surfaces => { if (surfaces.Contains("desktop")) _generation = Guid.NewGuid().ToString("n"); };

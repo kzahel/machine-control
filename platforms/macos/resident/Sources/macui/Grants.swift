@@ -211,6 +211,9 @@ final class GrantBroker {
         let value = AccessAdmission()
         value.register("desktop", ready: false); value.register("browser", ready: false)
         value.changed = { [weak self] in self?.refreshAvailability() }
+        value.policyFailed = { [weak self] stage, reason in
+            self?.journal?.diagnostic("resident.admission." + stage, code: reason)
+        }
         return value
     }()
     init(policy: DeploymentPolicy) { self.policy = policy }

@@ -1,5 +1,9 @@
 # Implementation Tacticals
 
+- [171 — Keep Settings usable when access policy is unavailable](171-policy-unavailable-settings.md)
+  records the 0.7.6 blank window, fail-closed UI repair and bounded policy
+  diagnostics; packaged fault acceptance remains open.
+
 - [170 — Linux observer polling and covered-access setup](170-linux-observer-and-covered-setup.md)
   covers idle resident CPU, observer recovery, and the Permissions shortcut.
 

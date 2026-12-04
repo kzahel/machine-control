@@ -34,6 +34,16 @@ export type SurfacePolicy = {
     }
   >;
 };
+export function usableSurfacePolicy(policy?: SurfacePolicy): policy is SurfacePolicy {
+  return policy?.schema === "machine-control-admission/v2" &&
+    policy.available !== false && surfaces.every((surface) => {
+      const state = policy.surfaces?.[surface];
+      return state && ["off", "ask", "automatic"].includes(state.mode) &&
+        Array.isArray(state.profileIds) && state.profileIds.every((id) => typeof id === "string") &&
+        Array.isArray(state.pauses) && state.pauses.every((pause) => typeof pause?.reason === "string");
+    });
+}
+
 type Profile = {
   profileId: string;
   name: string;
@@ -570,11 +580,6 @@ export function SurfaceAccess({
           onChange={() => void toggle()}
         />
       </div>
-      {policy.available === false && (
-        <p role="alert" className="message">
-          Access is unavailable. Restart Machine Control to reconnect.
-        </p>
-      )}
       {message && (
         <p role="alert" className="message">
           {message}

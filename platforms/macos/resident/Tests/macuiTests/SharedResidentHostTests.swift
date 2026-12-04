@@ -75,6 +75,19 @@ final class SharedResidentHostTests: XCTestCase {
         XCTAssertEqual(reply["sentinelInherited"] as? Bool, false)
     }
 
+    func testRequestCapacityHasDistinctReasonWithoutTerminatingChild() throws {
+        let value = try host("sink")
+        defer { value.stop(); reaped(value.processID) }
+        for _ in 0..<128 {
+            value.request(["method": "inspect"], timeout: 60) { _ in }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertThrowsError(try value.call(["method": "inspect"])) { error in
+            XCTAssertEqual((error as? SharedPolicyError)?.code, "ipc_pending_capacity")
+        }
+        XCTAssertTrue(value.alive)
+    }
+
     func testReaderDrainsTemporaryJSONAllocationsBetweenFrames() throws {
         let value = try host()
         defer { value.stop(); reaped(value.processID) }

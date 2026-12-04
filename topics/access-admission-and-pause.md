@@ -13,6 +13,14 @@ macOS ordinary, streamed-CDP and protected packaged acceptance and cleanup.
 [Tactical 155](../docs/tactical/155-linux-shared-surface-adoption.md) owns Linux
 native, packaged and restoration qualification.
 
+**Current (0.7.6):** The macOS admission fallback fails closed, but its
+incomplete projection can blank the shared operator UI instead of showing
+that policy is unavailable. Ordinary Off renders normally. The source fix
+completes the Mac projection and keeps shared Settings and diagnostics
+usable without arming or approval controls. See
+[Tactical 171](../docs/tactical/171-policy-unavailable-settings.md) for
+cross-platform fixtures and remaining packaged validation.
+
 **Decision (2026-11-06), [Tactical 159](../docs/tactical/159-platform-contract-alignment.md):** locked Desktop work has one route on macOS
 and Windows: open the owner with `preparedConsole: true`, and the covered
 unlock happens at acceptance with no separate unlock request. Linux refuses

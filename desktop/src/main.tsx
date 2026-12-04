@@ -13,7 +13,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import "./style.css";
-import { SurfaceAccess, SurfaceActivity, type SurfacePolicy } from "./surface-access";
+import { SurfaceAccess, SurfaceActivity, usableSurfacePolicy, type SurfacePolicy } from "./surface-access";
 import {
   type Scope,
   defaultAccessChoices,
@@ -397,10 +397,15 @@ function App() {
   const availableScopes =
     state?.supportedScopes ?? (Object.keys(labels) as Scope[]);
   const grant = state?.deployment.grant;
-  const unifiedOn = Object.values(state?.accessPolicy?.surfaces ?? {}).some(
+  const accessPolicy = state?.accessPolicy;
+  const usablePolicy = usableSurfacePolicy(accessPolicy) ? accessPolicy : undefined;
+  const unifiedPolicy = accessPolicy?.schema === "machine-control-admission/v2" ||
+    state?.deployment.policy.grantMode === "surface_modes";
+  const policyUnavailable = unifiedPolicy && !usablePolicy;
+  const legacyApproval = !policyUnavailable && !!state?.pending;
+  const unifiedOn = Object.values(usablePolicy?.surfaces ?? {}).some(
     (surface) => surface.mode !== "off" && !surface.expired,
   );
-  const unifiedPolicy = state?.accessPolicy?.schema === "machine-control-admission/v2";
   const standing = state?.deployment.policy.grantMode === "standing" || state?.deployment.policy.protectedAdministration === true;
   const updateInstallBlockedReason = update?.installing
     ? "Installing the update. Wait for the app to restart."
@@ -444,7 +449,7 @@ function App() {
         : "Turn access on";
   const lockedUse =
     (mac || windows || linux) && !standing && (unifiedPolicy || state?.deployment.policy.grantMode === "approval")
-      ? state.lockedUse
+      ? state?.lockedUse
       : undefined;
   const uacStatus = state?.uac?.helperStatus ??
     (state?.uac?.installed ? "ready" : "not_installed");
@@ -551,7 +556,7 @@ function App() {
   };
   return (
     <div className="shell">
-      <nav aria-label="Sections" inert={!!state?.pending}>
+      <nav aria-label="Sections" inert={legacyApproval}>
         {[
           ["access", "Access", Monitor],
           ["setup", "Permissions", ShieldCheck],
@@ -580,7 +585,13 @@ function App() {
           );
         })}
       </nav>
-      <main inert={!!state?.pending}>
+      <main inert={legacyApproval}>
+        {policyUnavailable && (
+          <p role="alert" className="message">
+            Access policy unavailable. You can’t turn on access or approve tasks here.
+            Restart Machine Control if this persists.
+          </p>
+        )}
         {error && (
           <div role="alert" className="message error">
             {error}
@@ -613,8 +624,8 @@ function App() {
             )}
           </div>
         )}
-        {state?.accessPolicy?.schema === "machine-control-admission/v2" &&
-          <SurfaceAccess visible={page === "access"} policy={state.accessPolicy} profiles={state.browser.profiles ?? []} browser={state.browser}
+        {state && usablePolicy &&
+          <SurfaceAccess visible={page === "access"} policy={usablePolicy} profiles={state.browser.profiles ?? []} browser={state.browser}
             busy={!!busy} act={act} protectedAccess={lockedUse} revealCoveredAccess={revealCoveredAccess}
             lockedBrowser={state.browserWhileLocked} platform={platform} />}
         {page === "access" && !unifiedPolicy && (
@@ -1400,7 +1411,7 @@ function App() {
         )}
         {page === "activity" && (
           <>
-            {unifiedPolicy && state?.accessPolicy && <SurfaceActivity profiles={state.browser.profiles ?? []} policy={state.accessPolicy} requests={state.admission?.requests ?? []} busy={!!busy} act={act} />}
+            {state && usablePolicy && <SurfaceActivity profiles={state.browser.profiles ?? []} policy={usablePolicy} requests={state.admission?.requests ?? []} busy={!!busy} act={act} />}
             {state?.logging?.previousExitUnclean && (
               <p role="status">
                 The previous session ended without a clean shutdown. Review
@@ -1896,13 +1907,13 @@ function App() {
               </section>
             )}
             <section className="group" aria-label="Application">
-              {state?.accessPolicy?.startup && (
+              {usablePolicy?.startup && (
                 <>
                   <label className="setting-row">
                     <span className="row-label">Restore access when Machine Control starts</span>
                     <input
                       type="checkbox"
-                      checked={state.accessPolicy.startup.enabled}
+                      checked={usablePolicy.startup.enabled}
                       disabled={busy}
                       onChange={(e) => void act({ method: "access_startup", enabled: e.target.checked })}
                       aria-describedby="startup-access-note"
@@ -1910,7 +1921,7 @@ function App() {
                   </label>
                   <p className="note" id="startup-access-note">
                     Restores surfaces set to Until I turn it off. Stop access clears saved access.
-                    {state.accessPolicy.startup.pending.length > 0 && " Waiting to restore saved access."}
+                    {usablePolicy.startup.pending.length > 0 && " Waiting to restore saved access."}
                   </p>
                 </>
               )}
@@ -2054,7 +2065,7 @@ function App() {
           </>
         )}
       </main>
-      {state?.pending && !state.nativeApproval && (
+      {!policyUnavailable && state?.pending && !state.nativeApproval && (
         <div className="scrim">
           <section
             className="approval"

@@ -8,6 +8,8 @@ final class AccessAdmission {
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var sessionEnded: ((String, String, String) -> Void)?
     var changed: (() -> Void)?
+    var policyFailed: ((String, String) -> Void)?
+    private var policyFailure: (stage: String, reason: String)?
     private var invoke: (([String: Any]) throws -> [String: Any])?
     private var owners = Set<String>()
     private struct Requirement {
@@ -37,6 +39,7 @@ final class AccessAdmission {
 
     func bind(_ call: @escaping ([String: Any]) throws -> [String: Any]) throws {
         guard invoke == nil else { throw SharedPolicyError(code: "control_policy_already_bound") }
+        policyFailure = nil
         invoke = call
         _ = try send("input-ready", ["ready": inputReady])
         for (surface, value) in readiness {
@@ -48,6 +51,23 @@ final class AccessAdmission {
                     "milliseconds": seconds.map { Int($0 * 1000) } as Any? ?? NSNull()])
             }
         }
+    }
+    private func recordPolicyFailure(_ stage: String, _ error: Error) {
+        guard policyFailure == nil else { return }
+        let code = (error as? SharedPolicyError)?.code
+        let reason: String
+        switch code {
+        case "ipc_pending_capacity": reason = "ipc_pending_capacity"
+        case "ipc_reply_timeout", "ipc_write_timeout": reason = "ipc_timeout"
+        case "ipc_invalid_frame", "ipc_invalid_json", "ipc_invalid_event", "ipc_unknown_reply": reason = "ipc_invalid_reply"
+        case "ipc_closed", "ipc_write_failed", "resident_stopping", "control_policy_unavailable": reason = "ipc_unavailable"
+        default: reason = "policy_refused"
+        }
+        policyFailure = (stage, reason)
+        policyFailed?(stage, reason)
+    }
+    private func policySucceeded(_ stage: String) {
+        if policyFailure?.stage == stage { policyFailure = nil }
     }
     /// Asynchronous route for background refreshes; completions run on main.
     func bindBackground(_ request: @escaping ([String: Any], @escaping (Result<[String: Any], Error>) -> Void) -> Void) {
@@ -80,12 +100,17 @@ final class AccessAdmission {
         let result: [String: Any]
         do { result = try invoke(frame) }
         catch {
-            if let error = error as? SharedPolicyError,
-               error.code.hasPrefix("ipc_") || ["control_policy_unavailable", "resident_stopping"].contains(error.code) {
+            let code = (error as? SharedPolicyError)?.code ?? ""
+            let lost = code.hasPrefix("ipc_") || ["control_policy_unavailable", "resident_stopping"].contains(code)
+            if method == "query" || method == "state" || lost {
+                recordPolicyFailure(method == "query" || method == "state" ? method : "command", error)
+            }
+            if lost {
                 invalidate()
             }
             throw error
         }
+        policySucceeded(method)
         observe(result)
         return result
     }
@@ -335,9 +360,15 @@ final class AccessAdmission {
             // A reply from before invalidation or rebinding is never cached.
             guard let self, self.binding == bound else { return }
             self.polling = false
-            if case .success(let value) = result, self.fullReplies == issued, self.invoke != nil,
-               value["experienceVersion"] != nil {
+            guard self.fullReplies == issued, self.invoke != nil else { return }
+            switch result {
+            case .success(let value) where value["experienceVersion"] != nil:
+                self.policySucceeded("state")
                 self.cachedStatus = value
+            case .failure(let error):
+                self.recordPolicyFailure("state", error)
+                self.cachedStatus = nil
+            default: break
             }
         }
     }
@@ -363,8 +394,13 @@ final class AccessAdmission {
     var activeDesktop: Bool { (try? send("query"))?["activeDesktop"] as? Bool == true }
     var status: [String: Any] {
         refresh()
-        return (try? send("state")) ?? ["schema": Self.schema, "available": false,
+        if let status = try? send("state") { return status }
+        let off: [String: Any] = ["mode": "off", "ready": false, "expired": false,
+            "profileIds": [String](), "pauses": [[String: Any]](), "consentRemainingSeconds": NSNull()]
+        var status: [String: Any] = ["schema": Self.schema, "available": false,
             "errorCode": "control_policy_unavailable", "revision": revision, "requests": [[String: Any]](),
-            "surfaces": ["desktop": ["mode": "off", "ready": false], "browser": ["mode": "off", "ready": false]]]
+            "noticeSeconds": 10, "surfaces": ["desktop": off, "browser": off]]
+        if let policyFailure { status["policyFailure"] = ["stage": policyFailure.stage, "reason": policyFailure.reason] }
+        return status
     }
 }

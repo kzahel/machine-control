@@ -112,9 +112,13 @@ final class SharedResidentHost {
             completion(.failure(SharedPolicyError(code: "invalid_policy_request"))); return
         }
         lock.lock()
-        guard closed == nil, pending.count < 128, sequence < UInt64.max else {
+        guard closed == nil, sequence < UInt64.max else {
             lock.unlock()
             completion(.failure(SharedPolicyError(code: "control_policy_unavailable"))); return
+        }
+        guard pending.count < 128 else {
+            lock.unlock()
+            completion(.failure(SharedPolicyError(code: "ipc_pending_capacity"))); return
         }
         sequence += 1
         let id = String(sequence)

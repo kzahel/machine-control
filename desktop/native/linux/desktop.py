@@ -90,7 +90,7 @@ class Desktop:
         # person stopped access even while the coordinator is busy.
         self.stops=0
         self.policy=Policy(self.scheduler.post,self.policy_event,self.policy_failed)
-        self.grants=Access(self.policy,self.policy_changed)
+        self.grants=Access(self.policy,self.policy_changed,self.journal.diagnostic)
         self.access_preferences=AccessPreferences(self.presentation.root,instance)
         self.startup_access_path = self.presentation.root / f'{instance}-startup-access.json'
         self.policy.call(dict(method='access.startup.initialize', path=str(self.startup_access_path)))

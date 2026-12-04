@@ -2,6 +2,38 @@ import XCTest
 @testable import macui
 
 final class AccessAdmissionTests: XCTestCase {
+    func testAdmissionFailureRetainsFirstBoundedReasonAndCompleteOffProjection() throws {
+        let admission = AccessAdmission()
+        var failures: [String] = []
+        admission.policyFailed = { stage, reason in failures.append("\(stage):\(reason)") }
+        try admission.bind { frame in
+            if frame["method"] as? String == "access.query" {
+                throw SharedPolicyError(code: "ipc_pending_capacity")
+            }
+            return [:]
+        }
+        for _ in 0..<3 {
+            let status = admission.status
+            XCTAssertEqual(status["available"] as? Bool, false)
+            XCTAssertEqual(status["policyFailure"] as? [String: String], ["stage": "query", "reason": "ipc_pending_capacity"])
+            let surfaces = try XCTUnwrap(status["surfaces"] as? [String: [String: Any]])
+            for surface in ["desktop", "browser"] {
+                XCTAssertEqual(surfaces[surface]?["mode"] as? String, "off")
+                XCTAssertEqual(surfaces[surface]?["profileIds"] as? [String], [])
+                XCTAssertEqual((surfaces[surface]?["pauses"] as? [[String: Any]])?.count, 0)
+                XCTAssertFalse(admission.enabled(surface))
+            }
+        }
+        XCTAssertEqual(failures, ["query:ipc_pending_capacity"])
+        try admission.bind { frame in
+            if frame["method"] as? String == "access.state" {
+                throw SharedPolicyError(code: "fixture message not permitted in diagnostics")
+            }
+            return [:]
+        }
+        XCTAssertEqual(admission.status["policyFailure"] as? [String: String], ["stage": "state", "reason": "policy_refused"])
+        XCTAssertEqual(failures, ["query:ipc_pending_capacity", "state:policy_refused"])
+    }
     func testDelayedApprovalNeverTurnsMalformedValuesIntoAllowNow() throws {
         XCTAssertEqual(try accessDelaySeconds(nil), 0)
         XCTAssertEqual(try accessDelaySeconds(60), 60)

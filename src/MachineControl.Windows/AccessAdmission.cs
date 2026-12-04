@@ -18,7 +18,9 @@ internal sealed class AccessAdmission(object? gate = null)
     private readonly Dictionary<string, string> _intentOwners = new(StringComparer.Ordinal);
     private bool _refreshing;
     private bool _inputReady;
+    private (string Stage, string Reason)? _policyFailure;
     internal Action? RefreshAvailability { get; set; }
+    internal Action<string, string>? PolicyFailed { get; set; }
     internal event Action<string[]>? OwnershipChanged;
     private readonly Dictionary<string, (string Session, string[] Surfaces)> _sessions = new();
     internal void Invalidate()
@@ -36,6 +38,7 @@ internal sealed class AccessAdmission(object? gate = null)
         lock (Gate)
         {
             if (_invoke is not null) throw new InvalidOperationException("control_policy_already_bound");
+            _policyFailure = null;
             _invoke = invoke;
             Call("input-ready", new() { ["ready"] = _inputReady });
             foreach (var (surface, ready) in _ready) Call("ready", new() { ["surface"] = surface, ["ready"] = ready.Ready, ["noticeVisible"] = ready.NoticeVisible });
@@ -287,11 +290,11 @@ internal sealed class AccessAdmission(object? gate = null)
         {
             if (_invoke is not null)
                 try { return Call("state"); }
-                catch (Exception ex) when (PolicyLoss(ex)) { }
+                catch (Exception ex) when (PolicyLoss(ex) || ex is InvalidOperationException) { }
             return Unavailable();
         }
     }
-    private static JsonObject Unavailable() => (JsonObject)JsonSerializer.SerializeToNode(new
+    private JsonObject Unavailable() => (JsonObject)JsonSerializer.SerializeToNode(new
     {
         schema = Schema,
         available = false,
@@ -300,6 +303,7 @@ internal sealed class AccessAdmission(object? gate = null)
         active = 0,
         waiting = 0,
         requests = Array.Empty<object>(),
+        policyFailure = _policyFailure is { } failure ? new { stage = failure.Stage, reason = failure.Reason } : null,
         surfaces = new[] { "desktop", "browser" }.ToDictionary(surface => surface, _ => new
         { mode = "off", expired = false, consentRemainingSeconds = (int?)0, profileIds = Array.Empty<string>(), ready = false, pauses = Array.Empty<object>() })
     })!;
@@ -309,7 +313,7 @@ internal sealed class AccessAdmission(object? gate = null)
         {
             if (_invoke is not null)
                 try { return Call("query"); }
-                catch (Exception ex) when (PolicyLoss(ex)) { }
+                catch (Exception ex) when (PolicyLoss(ex) || ex is InvalidOperationException) { }
             return Unavailable();
         }
     }
@@ -317,6 +321,20 @@ internal sealed class AccessAdmission(object? gate = null)
     internal bool HasActiveDesktopSession => Query()["activeDesktop"]?.GetValue<bool>() == true;
     internal bool Reserved => (Query()["requests"] as JsonArray)?.Any(value => value?["state"]?.GetValue<string>() is "active" or "offered" or "announcing") == true;
     private static bool PolicyLoss(Exception error) => error is IOException or TimeoutException or OperationCanceledException;
+    private void RecordPolicyFailure(string method, Exception error)
+    {
+        if (_policyFailure is not null) return;
+        var stage = method is "query" or "state" ? method : "command";
+        var reason = error switch
+        {
+            InvalidOperationException { Message: "browser_runtime_busy" } => "ipc_pending_capacity",
+            TimeoutException => "ipc_timeout",
+            IOException or OperationCanceledException => "ipc_unavailable",
+            _ => "policy_refused",
+        };
+        _policyFailure = (stage, reason);
+        PolicyFailed?.Invoke(stage, reason);
+    }
     private JsonObject Call(string method, JsonObject? fields = null)
     {
         lock (Gate)
@@ -324,7 +342,13 @@ internal sealed class AccessAdmission(object? gate = null)
             fields ??= new(); fields["method"] = "access." + method;
             JsonObject result;
             try { result = (_invoke ?? throw new InvalidOperationException("control_policy_unavailable"))(fields); }
-            catch (Exception ex) when (PolicyLoss(ex)) { Invalidate(); throw; }
+            catch (Exception ex) when (PolicyLoss(ex) || (method is "query" or "state" && ex is InvalidOperationException))
+            {
+                RecordPolicyFailure(method, ex);
+                if (PolicyLoss(ex)) Invalidate();
+                throw;
+            }
+            if (_policyFailure?.Stage == method) _policyFailure = null;
             void Observe(JsonNode? request)
             {
                 var id = request?["intentId"]?.GetValue<string>();

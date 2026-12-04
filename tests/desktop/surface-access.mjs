@@ -36,7 +36,7 @@ try {
       const request = args.command;
       if (request.method === "state" && window.busyStatePoll) { window.busyPolls = (window.busyPolls ?? 0) + 1; return { ok: true, busy: true }; }
       if (request.method === "state" && window.failedStatePoll) throw "Resident unavailable";
-      if (request.method !== "state" && request.method !== "update_sync") window.commands.push(request);
+      if (!["state", "update_sync", "logs.query"].includes(request.method)) window.commands.push(request);
       if (request.method === "surface.configure" && window.failSurface === request.surface) throw "Fixture configuration refused";
       if (request.method === "permission" && request.permission === "lockedUse" && window.failCoveredSetup) throw "Fixture covered setup refused";
       if (request.method === "surface.configure") Object.assign(policy.surfaces[request.surface], { mode: request.mode,
@@ -73,6 +73,39 @@ try {
   const browserSwitch = page.getByRole("switch", { name: "Browser access", exact: true });
   const master = page.getByRole("switch", { name: "Agent access", exact: true });
   const desktopMode = page.getByRole("combobox", { name: "Desktop before starting" });
+  for (const platform of ["macos", "windows", "linux"]) {
+    await page.evaluate((platform) => {
+      const state = window.fixtureState;
+      window.savedPolicy = state.accessPolicy;
+      state.platform = platform;
+      const off = { mode: "off", ready: false };
+      const surface = platform === "macos" ? off : { ...off, profileIds: [], pauses: [] };
+      state.accessPolicy = { schema: state.accessPolicy.schema, available: false,
+        surfaces: { desktop: surface, browser: surface } };
+      state.admission.requests = [{ intentId: "stale", reason: "Stale task", state: "waiting_for_approval" }];
+    }, platform);
+    const unavailable = page.getByRole("alert").filter({ hasText: "Access policy unavailable" });
+    await unavailable.waitFor();
+    assert.equal(await master.count(), 0);
+    await page.getByRole("button", { name: "Activity", exact: true }).click();
+    await unavailable.waitFor();
+    assert.equal(await page.getByRole("button", { name: "Allow task", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Restart", exact: true }).waitFor();
+    assert.equal((await calls()).length, 0, "a degraded view never dispatches a control command");
+    await page.evaluate(() => {
+      window.fixtureState.platform = "windows";
+      window.fixtureState.accessPolicy = window.savedPolicy;
+      window.fixtureState.admission.requests = [];
+    });
+    await page.getByRole("button", { name: "Access", exact: true }).click();
+    await master.waitFor();
+    assert.equal(await master.getAttribute("aria-checked"), "false");
+  }
+  await page.evaluate(() => { window.fixtureState.accessPolicy.surfaces.desktop.profileIds = null; });
+  await page.getByRole("alert").filter({ hasText: "Access policy unavailable" }).waitFor();
+  await page.evaluate(() => { window.fixtureState.accessPolicy.surfaces.desktop.profileIds = []; });
+  await master.waitFor();
   assert.equal(await desktop.getAttribute("aria-checked"), "false");
   assert.equal(await browserSwitch.isDisabled(), true);
   await master.click();

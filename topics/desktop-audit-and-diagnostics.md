@@ -75,6 +75,14 @@ process back afterward. A successful later request therefore does not prove
 that the preceding operation survived. [Tactical 135](../docs/tactical/135-browser-file-dialog-crash.md)
 records the packaged-app comparison.
 
+**Open (0.7.6):** `control_policy_unavailable` can coexist with a reachable
+macOS resident and connected browser relay. The generic status did not
+identify what first failed in the observed incident. The source fix records
+first observed admission read failures in private diagnostics and exposes a
+bounded stage and reason in unavailable status, without raw policy frames or
+depending on the UI to collect it. See
+[Tactical 171](../docs/tactical/171-policy-unavailable-settings.md).
+
 **Current:** [Tactical 069](../docs/tactical/069-desktop-audit-and-diagnostics.md)
 records the implementation and Windows x64, macOS ARM64, and Linux x64 VM
 validation. Unit/contract tests cover retention, restart, interrupted intents,

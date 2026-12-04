@@ -40,6 +40,28 @@ class AccessTests(unittest.TestCase):
             profileIds=['work'] if surface=='browser' else [],operations=operations,
             reason='Native adapter fixture',waitMs=10000,durationMs=60000),lambda:None)
 
+    def test_unavailable_state_keeps_bounded_diagnostic_until_recovery(self):
+        events=[]
+        host=SimpleNamespace(alive=True,call=self.host.call)
+        access=Access(host,self.changes.append,lambda stage,reason:events.append((stage,reason)))
+        healthy=access.state()
+        self.assertIs(healthy['available'],True)
+        for code in ('ipc_pending_capacity','unlogged unexpected details'):
+            def fail(frame):
+                if frame['method']=='access.query':raise PolicyError(code)
+                return self.host.call(frame)
+            host.call=fail
+            value=access.state()
+            self.assertIs(value['available'],False)
+            self.assertEqual(value['policyFailure'],dict(stage='query',reason='ipc_pending_capacity'))
+            self.assertEqual(value['surfaces']['browser']['profileIds'],[])
+            self.assertEqual(value['surfaces']['desktop']['pauses'],[])
+            self.assertEqual(access.snapshot(),value)
+        self.assertEqual(events,[('resident.admission.query','ipc_pending_capacity')])
+        host.call=self.host.call
+        self.assertIs(access.state()['available'],True)
+        self.assertIsNone(access.policy_failure)
+
     def active(self,owner='one',surface='desktop',operations=None):
         offered=self.submit(owner,surface,operations)
         self.assertEqual(offered['state'],'offered')

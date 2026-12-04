@@ -22,6 +22,15 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(host.stop)
         return host
 
+    def test_pending_capacity_has_distinct_reason_without_terminating_child(self):
+        host=self.fixture('no-read')
+        for _ in range(128):
+            host.request(dict(method='inspect'),lambda *_:None,timeout=30)
+            time.sleep(0.005)
+        with self.assertRaisesRegex(PolicyError,'^ipc_pending_capacity$'):
+            host.call(dict(method='inspect'))
+        self.assertTrue(host.alive)
+
     def test_reply_does_not_need_coordinator_and_environment_is_cleared(self):
         host=self.fixture('environment')
         data=host.call({'method':'inspect'})

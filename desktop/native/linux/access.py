@@ -11,8 +11,10 @@ END_REASONS=frozenset({'audit_storage_unavailable','locked_use_guard_failed'})
 
 
 class Access:
-    def __init__(self,host,changed):
+    def __init__(self,host,changed,diagnostic=None):
         self.host,self.changed=host,changed
+        self.diagnostic=diagnostic
+        self.policy_failure=None
         self.owners={};self.facts={};self.fingerprint=None
         self.generation=uuid.uuid4().hex
         self.desktop_consent=uuid.uuid4().hex
@@ -25,11 +27,13 @@ class Access:
         # a second (publish) and after each change, so presentation never waits.
         self.status=None;self.status_current=False
 
-    @staticmethod
-    def offline():
-        return dict(schema=SCHEMA,available=False,revision=0,requests=[],active=0,
+    def offline(self):
+        value=dict(schema=SCHEMA,available=False,errorCode='control_policy_unavailable',
+            noticeSeconds=10,revision=0,requests=[],active=0,
             surfaces={surface:dict(mode='off',ready=False,expired=False,pauses=[],profileIds=[],
                 consentRemainingSeconds=0,noticeVisible=False) for surface in ('desktop','browser')})
+        if self.policy_failure is not None:value['policyFailure']=self.policy_failure.copy()
+        return value
 
     def observe(self,value):
         if not isinstance(value.get('surfaces'),dict):return value
@@ -50,19 +54,41 @@ class Access:
         return value
 
     def send(self,method,**fields):
-        value=self.observe(self.host.call(dict(method='access.'+method,**fields)))
+        value=self.call(method,**fields)
         if 'intentId' in value:
-            self.observe(self.host.call(dict(method='access.query')))
+            self.call('query')
         return value
+
+    def call(self,method,**fields):
+        try:value=self.host.call(dict(method='access.'+method,**fields))
+        except PolicyError as error:
+            if method in ('query','state') and self.policy_failure is None:
+                code=str(error)
+                if code=='ipc_pending_capacity':reason=code
+                elif code in ('ipc_reply_timeout','ipc_write_timeout'):reason='ipc_timeout'
+                elif code in ('ipc_invalid_frame','ipc_invalid_json','ipc_invalid_event','ipc_unknown_reply'):reason='ipc_invalid_reply'
+                elif code.startswith('ipc_') or code in ('resident_stopping','control_policy_unavailable'):reason='ipc_unavailable'
+                else:reason='policy_refused'
+                self.policy_failure=dict(stage=method,reason=reason)
+                self.status_current=False
+                if self.diagnostic:self.diagnostic('resident.admission.'+method,reason)
+            raise
+        if self.policy_failure is not None and self.policy_failure['stage']==method:
+            self.policy_failure=None
+        return self.observe(value)
 
     def state(self):
         if not self.host.alive:return self.offline()
-        self.refresh()
-        return self.send('state')
+        try:
+            self.refresh()
+            return self.send('state')
+        except PolicyError:
+            if self.policy_failure is not None:return self.offline()
+            raise
 
     def snapshot(self):
         """The last full projection; the first call populates it directly."""
-        if not self.host.alive:return self.offline()
+        if not self.host.alive or self.policy_failure is not None:return self.offline()
         return self.status if self.status is not None else self.state()
 
     def refresh(self):

@@ -118,8 +118,11 @@ class Policy:
             else:
                 self.post(completion, value, error)
         with self.lock:
-            if self.closed is not None or len(self.pending) >= 128:
+            if self.closed is not None:
                 finish(None, 'control_policy_unavailable')
+                return
+            if len(self.pending) >= 128:
+                finish(None, 'ipc_pending_capacity')
                 return
             self.sequence += 1
             identifier = str(self.sequence)
