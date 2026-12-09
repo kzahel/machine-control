@@ -2,8 +2,10 @@
 
 This dependency-free Python package owns neutral Android Debug Bridge
 executable discovery, device enumeration, exact serial transport, shell
-execution, and common battery/wake-state parsing. It is reused by the Android
-handheld and Quest platform adapters.
+execution, bounded shell commands (`run_bounded_shell`), launcher-activity
+resolution, raw screen capture with controller-side PNG encoding and
+blank-frame detection (`capture_screen`), and common battery/wake-state
+parsing. It is reused by the Android handheld and Quest platform adapters.
 
 Commands detach standard input by default. A caller must explicitly supply
 `input_data` to send bytes; ordinary discovery and shell preflight cannot

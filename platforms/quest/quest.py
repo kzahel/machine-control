@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -25,12 +26,18 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+import quest_metrics  # noqa: E402
 from providers.adb import (  # noqa: E402
     AdbClient as SharedAdbClient,
     AdbDevice,
     AdbError,
+    CaptureError,
+    capture_screen,
     parse_battery,
     parse_wake_state,
+    SHELL_TIMEOUT_EXIT,
+    resolve_launcher_component,
+    run_bounded_shell,
 )
 
 
@@ -52,6 +59,17 @@ MANAGED_SETTINGS = (
     ("secure", "skip_launch_check_requires_controllers_enabled", "1"),
     ("global", "require_controllers_for_vr_apps", "0"),
 )
+# Undocumented Horizon OS VR power-manager broadcasts. `prox_close` forces a
+# virtual "mounted" state; `automation_disable` releases the virtual override
+# and returns control to the physical proximity sensor. Horizon OS 210
+# (UP1A.231005.007.A1) registers no receiver for the older `prox_open`; it is
+# sent only as a legacy fallback when `automation_disable` has no effect.
+PROX_CLOSE_ACTION = "com.oculus.vrpowermanager.prox_close"
+PROX_RELEASE_ACTION = "com.oculus.vrpowermanager.automation_disable"
+LEGACY_PROX_OPEN_ACTION = "com.oculus.vrpowermanager.prox_open"
+FORCED_PROXIMITY_STATES = {"CLOSE", "FAR"}
+BLACK_SCREENSHOT_EXIT = 3
+VR_MOUNTED_STATE = "HEADSET_MOUNTED"
 KNOWN_DIALOG_PATTERNS = (
     "com.oculus.panelapp.settings",
     "OculusLinkAvailableDialogActivity",
@@ -420,6 +438,109 @@ class LocalLock:
         self.acquired = False
 
 
+def parse_vr_power(text: str) -> dict[str, Any]:
+    """Parse the capability-probed fields of `dumpsys vrpowermanager`."""
+
+    def field(pattern: str) -> str | None:
+        match = re.search(pattern, text, re.MULTILINE)
+        return match.group(1) if match else None
+
+    def count(name: str) -> int | None:
+        value = field(rf"^\s*{name} count:\s*(\d+)")
+        return int(value) if value is not None else None
+
+    detector = field(r"^\s*ProxDonDetector:\s*\n\s+Enabled:\s*(true|false)")
+    result: dict[str, Any] = {
+        "virtual_proximity": field(r"^\s*Virtual proximity state:\s*([A-Z_]+)"),
+        "state": field(r"^\s*State:\s*([A-Z_]+)"),
+        "mount_wake_locks": count("MountWakeLock"),
+        "force_unmounted_wake_locks": count("ForceUnmountedWakeLock"),
+        "physical_detector_enabled": (
+            None if detector is None else detector == "true"
+        ),
+    }
+    result["available"] = (
+        result["virtual_proximity"] is not None or result["state"] is not None
+    )
+    return result
+
+
+def read_vr_power(client: AdbClient, serial: str) -> dict[str, Any]:
+    try:
+        text = client.shell_text(
+            serial, ["dumpsys", "vrpowermanager"], check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    return parse_vr_power(text)
+
+
+def proximity_forced(vr_power: dict[str, Any]) -> bool:
+    return bool(vr_power.get("available")) and (
+        vr_power.get("virtual_proximity") in FORCED_PROXIMITY_STATES
+    )
+
+
+def describe_vr_power(vr_power: dict[str, Any]) -> str:
+    if not vr_power.get("available"):
+        return "unavailable"
+    return (
+        f"{vr_power.get('virtual_proximity') or 'unknown'} "
+        f"({vr_power.get('state') or 'unknown state'})"
+    )
+
+
+def broadcast(client: AdbClient, serial: str, action: str) -> bool:
+    return (
+        client.shell(
+            serial, ["am", "broadcast", "-a", action], check=False
+        ).returncode
+        == 0
+    )
+
+
+def wait_for_vr_power(
+    client: AdbClient,
+    serial: str,
+    predicate: Any,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Poll vrpowermanager until `predicate` holds, it is absent, or timeout."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        vr_power = read_vr_power(client, serial)
+        if not vr_power["available"] or predicate(vr_power):
+            return vr_power
+        if time.monotonic() >= deadline:
+            return vr_power
+        time.sleep(0.25)
+
+
+def release_proximity(client: AdbClient, serial: str) -> tuple[bool, dict[str, Any]]:
+    """Clear every proximity override and verify where Horizon OS reports it.
+
+    Returns whether the override is verifiably released (or the vendor
+    service is absent, in which case the property reset is the best effort),
+    and the final observed vrpowermanager state.
+    """
+
+    property_ok = (
+        client.shell(
+            serial, ["setprop", "debug.oculus.disableProximity", "0"], check=False
+        ).returncode
+        == 0
+    )
+    broadcast(client, serial, PROX_RELEASE_ACTION)
+    released = lambda value: not proximity_forced(value)
+    vr_power = wait_for_vr_power(client, serial, released)
+    if proximity_forced(vr_power):
+        broadcast(client, serial, LEGACY_PROX_OPEN_ACTION)
+        vr_power = wait_for_vr_power(client, serial, released)
+    return property_ok and not proximity_forced(vr_power), vr_power
+
+
 def device_status(client: AdbClient, serial: str) -> dict[str, Any]:
     getprop = lambda name: client.shell_text(serial, ["getprop", name], check=False)
     boot_completed = getprop("sys.boot_completed") == "1"
@@ -442,6 +563,7 @@ def device_status(client: AdbClient, serial: str) -> dict[str, Any]:
         "transport": adb_transport_kind(client, serial),
         "battery": battery,
         "proximity_override": getprop("debug.oculus.disableProximity") or "0",
+        "vr_power": read_vr_power(client, serial),
         "settings": {
             f"{namespace}/{name}": read_setting(client, serial, namespace, name)
             for namespace, name, _value in MANAGED_SETTINGS
@@ -519,6 +641,11 @@ def new_journal(
             serial, ["getprop", "debug.oculus.disableProximity"], check=False
         )
         or "0",
+        "observed_vr_power": {
+            key: value
+            for key, value in read_vr_power(client, serial).items()
+            if key in {"available", "virtual_proximity", "state"}
+        },
     }
 
 
@@ -556,32 +683,16 @@ def restore_journal(
             warnings.append(f"could not restore Android setting {key}")
             critical_ok = False
 
-    # This is a debug override, not a user preference. Always normalize it to
-    # the safe behavior so an old script or interrupted run cannot preserve a
-    # forced-near state indefinitely.
-    if (
-        client.shell(
-            serial,
-            ["setprop", "debug.oculus.disableProximity", "0"],
-            check=False,
-        ).returncode
-        != 0
-    ):
-        warnings.append("could not re-enable the Quest proximity sensor")
+    # These are debug overrides, not user preferences. Always normalize them
+    # to the safe behavior so an old script or interrupted run cannot preserve
+    # a forced-near state indefinitely.
+    released, vr_power = release_proximity(client, serial)
+    if not released:
+        warnings.append(
+            "could not release the Quest proximity override; vrpowermanager "
+            f"reports {describe_vr_power(vr_power)}"
+        )
         critical_ok = False
-    client.shell(
-        serial,
-        [
-            "am",
-            "broadcast",
-            "-a",
-            "com.oculus.vrpowermanager.prox_open",
-            "--ei",
-            "timeout",
-            "0",
-        ],
-        check=False,
-    )
     if journal.get("sleep_on_end", True) and not keep_awake:
         if (
             client.shell(
@@ -685,17 +796,22 @@ def begin_lease(
             client.shell(serial, ["input", "keyevent", "KEYCODE_WAKEUP"])
             client.shell(
                 serial,
-                [
-                    "am",
-                    "broadcast",
-                    "-a",
-                    "com.oculus.vrpowermanager.prox_close",
-                    "--ei",
-                    "timeout",
-                    "0",
-                ],
+                ["am", "broadcast", "-a", PROX_CLOSE_ACTION, "--ei", "timeout", "0"],
                 check=False,
             )
+            vr_power = wait_for_vr_power(
+                client,
+                serial,
+                lambda value: value.get("state") == VR_MOUNTED_STATE,
+            )
+            if vr_power["available"] and vr_power.get("state") != VR_MOUNTED_STATE:
+                print(
+                    "warning: Horizon OS did not enter "
+                    f"{VR_MOUNTED_STATE} after prox_close (vrpowermanager reports "
+                    f"{describe_vr_power(vr_power)}); immersive rendering and "
+                    "screenshots may be blank",
+                    file=sys.stderr,
+                )
         if should_dismiss_dialogs:
             dismiss_dialogs(client, serial)
         for local, remote in reverses:
@@ -981,6 +1097,7 @@ def status_text(status: dict[str, Any]) -> str:
         f"state: {status['state']}",
         f"battery: {level if level is not None else 'unknown'}% ({power})",
         f"proximity override: {status['proximity_override']}",
+        f"virtual proximity: {describe_vr_power(status['vr_power'])}",
         f"recovery journal: {'present' if status['journal'] else 'none'}",
     ]
     if status["journal"]:
@@ -1027,13 +1144,19 @@ def doctor_payload(client: AdbClient, serial: str) -> tuple[dict[str, Any], bool
         + ("powered" if battery.get("powered") else "not charging"),
         warning=True,
     )
-    proximity_ok = status["proximity_override"] in {"", "0"} or bool(status["journal"])
-    add(
-        "proximity",
-        proximity_ok,
-        f"debug.oculus.disableProximity={status['proximity_override']}",
-        warning=True,
+    vr_power = status["vr_power"]
+    forced = proximity_forced(vr_power)
+    lease_active = bool(status["journal"]) and journal_owner_active(status["journal"])
+    proximity_ok = (
+        status["proximity_override"] in {"", "0"} and not forced
+    ) or lease_active
+    detail = (
+        f"debug.oculus.disableProximity={status['proximity_override']}; "
+        f"vrpowermanager virtual proximity={describe_vr_power(vr_power)}"
     )
+    if not proximity_ok:
+        detail += "; run quest sleep to release it"
+    add("proximity", proximity_ok, detail, warning=True)
     journal = status["journal"]
     if journal:
         active = journal_owner_active(journal)
@@ -1147,7 +1270,9 @@ def common_doctor_document(
                 "level": status["battery"].get("level"),
                 "powered": status["battery"].get("powered"),
             },
-            "proximityOverride": status["proximity_override"] not in {"", "0"},
+            "proximityOverride": status["proximity_override"] not in {"", "0"}
+            or proximity_forced(status["vr_power"]),
+            "virtualProximity": status["vr_power"].get("virtual_proximity"),
         },
     }
 
@@ -1230,42 +1355,291 @@ def command_session(client: AdbClient, serial: str, args: argparse.Namespace) ->
     return child_returncode
 
 
-def launch_app(client: AdbClient, serial: str, args: argparse.Namespace) -> int:
-    if not args.component and not args.action and not args.data:
-        result = client.shell(
-            serial,
-            [
-                "monkey",
-                "-p",
-                args.package,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            ],
-            check=False,
-            capture=False,
-        )
-        return result.returncode
-    command = ["am", "start"]
-    if args.wait:
-        command.append("-W")
-    if args.component:
-        command.extend(["-n", args.component])
-    if args.action:
-        command.extend(["-a", args.action])
-    if args.data:
-        command.extend(["-d", args.data])
-    for category in args.category:
-        command.extend(["-c", category])
-    for value in args.string_extra:
-        if "=" not in value:
+def parse_string_extras(values: Sequence[str]) -> list[tuple[str, str]]:
+    extras = []
+    for value in values:
+        key, separator, extra = value.partition("=")
+        if not separator or not key:
             raise TestbedError(f"string extra {value!r} must use KEY=VALUE")
-        key, extra = value.split("=", 1)
+        extras.append((key, extra))
+    return extras
+
+
+def am_start_argv(
+    *,
+    component: str | None,
+    package: str | None,
+    action: str | None,
+    data: str | None,
+    categories: Sequence[str],
+    extras: Sequence[tuple[str, str]],
+    wait: bool,
+) -> list[str]:
+    """Build an `am start` command line quoted for the device shell.
+
+    `adb shell` joins arguments with spaces before the device shell parses
+    them, so each argument is quoted to keep extras containing spaces or
+    shell metacharacters intact.
+    """
+
+    command = ["am", "start"]
+    if wait:
+        command.append("-W")
+    if component:
+        command.extend(["-n", component])
+    if action:
+        command.extend(["-a", action])
+    if data:
+        command.extend(["-d", data])
+    for category in categories:
+        command.extend(["-c", category])
+    for key, extra in extras:
         command.extend(["--es", key, extra])
-    if args.package and not args.component:
-        command.append(args.package)
-    result = client.shell(serial, command, check=False, capture=False)
-    return result.returncode
+    if package and not component:
+        command.append(package)
+    return [shlex.quote(argument) for argument in command]
+
+
+def am_start_failed(output: str) -> bool:
+    for line in output.replace("\r", "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Error"):
+            return True
+        if stripped.startswith("Status:") and stripped != "Status: ok":
+            return True
+    return False
+
+
+def launch_app(client: AdbClient, serial: str, args: argparse.Namespace) -> int:
+    extras = parse_string_extras(args.string_extra)
+    component = args.component
+    if not component and not args.action and not args.data:
+        component = resolve_launcher_component(client, serial, args.package)
+        if not component:
+            if args.wait or extras or args.category:
+                raise TestbedError(
+                    f"could not resolve a launcher activity for {args.package}; "
+                    "pass --component so --wait, --category, and --string-extra "
+                    "can be honored"
+                )
+            print(
+                f"warning: could not resolve a launcher activity for {args.package}; "
+                "falling back to monkey",
+                file=sys.stderr,
+            )
+            return client.shell(
+                serial,
+                [
+                    "monkey", "-p", args.package,
+                    "-c", "android.intent.category.LAUNCHER", "1",
+                ],
+                check=False,
+                capture=False,
+            ).returncode
+    command = am_start_argv(
+        component=component,
+        package=args.package,
+        action=args.action,
+        data=args.data,
+        categories=args.category,
+        extras=extras,
+        wait=args.wait,
+    )
+    timeout = args.timeout if args.timeout and args.timeout > 0 else None
+    try:
+        result = client.shell(serial, command, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise TestbedError(
+            f"am start did not return within {args.timeout:g}s"
+        ) from error
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        return result.returncode
+    return 1 if am_start_failed(f"{result.stdout}\n{result.stderr}") else 0
+
+
+def blank_capture_diagnosis(
+    vr_power: dict[str, Any], wakefulness: str
+) -> str:
+    if wakefulness != "awake":
+        return (
+            f"Android reports the headset {wakefulness}; wake it inside a quest "
+            "session or begin/end lease before capturing"
+        )
+    if vr_power.get("available") and vr_power.get("state") != VR_MOUNTED_STATE:
+        return (
+            f"Horizon OS vrpowermanager reports {vr_power.get('state')} "
+            f"(virtual proximity {vr_power.get('virtual_proximity')}); the "
+            "compositor blanks the display while the headset is not mounted even "
+            "though Android reports Awake. Capture inside a quest session or "
+            "begin/end lease, which forces prox_close, or while the headset is worn"
+        )
+    return (
+        "the headset is awake and mounted; the foreground content may be "
+        "protected, still loading, or deliberately black"
+    )
+
+
+def take_screenshot(
+    client: AdbClient,
+    serial: str,
+    output_path: str,
+    *,
+    display_id: str | None,
+    allow_black: bool,
+) -> int:
+    output = Path(output_path).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    def context() -> tuple[dict[str, Any], str]:
+        power = client.shell_text(serial, ["dumpsys", "power"], check=False)
+        return read_vr_power(client, serial), parse_wake_state(power)
+
+    try:
+        capture = capture_screen(client, serial, display_id=display_id)
+    except CaptureError as error:
+        vr_power, wakefulness = context()
+        raise TestbedError(
+            f"Quest screenshot failed: {error}; "
+            + blank_capture_diagnosis(vr_power, wakefulness)
+        ) from error
+    output.write_bytes(capture.png)
+    print(output)
+    if capture.all_black is None:
+        print(
+            "warning: the device encoded this capture, so blank-frame detection "
+            "was skipped",
+            file=sys.stderr,
+        )
+        return 0
+    if not capture.all_black:
+        return 0
+    vr_power, wakefulness = context()
+    message = (
+        f"Quest screenshot is blank (near-black, {capture.width}x{capture.height}): "
+        + blank_capture_diagnosis(vr_power, wakefulness)
+    )
+    if allow_black:
+        print(f"warning: {message}", file=sys.stderr)
+        return 0
+    print(f"error: {message}", file=sys.stderr)
+    return BLACK_SCREENSHOT_EXIT
+
+
+def parse_since(value: str, device_epoch: float | None) -> str:
+    """Translate --since into a logcat `-t TIME` value.
+
+    Relative durations such as 90s, 5m, or 1h use the device clock. Absolute
+    logcat time formats pass through unchanged.
+    """
+
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh])", value.strip())
+    if not match:
+        return value
+    if device_epoch is None:
+        raise TestbedError("cannot read the Quest clock for a relative --since")
+    seconds = float(match.group(1)) * {"s": 1, "m": 60, "h": 3600}[match.group(2)]
+    return f"{device_epoch - seconds:.3f}"
+
+
+def package_uid(client: AdbClient, serial: str, package: str) -> str | None:
+    text = client.shell_text(
+        serial, ["cmd", "package", "list", "packages", "-U", package], check=False
+    )
+    for line in text.splitlines():
+        match = re.fullmatch(r"package:(\S+)\s+uid:(\d+)(?:,\d+)*", line.strip())
+        if match and match.group(1) == package:
+            return match.group(2)
+    return None
+
+
+def logcat_argv(
+    client: AdbClient, serial: str, args: argparse.Namespace
+) -> tuple[list[str], str | None]:
+    """Return the logcat command and a description of its package filter."""
+
+    command = ["logcat", "-d"]
+    description = None
+    filtered = bool(args.package or args.tag)
+    if args.since:
+        epoch_text = client.shell_text(serial, ["date", "+%s.%N"], check=False)
+        epoch = leading_float(epoch_text)
+        command.extend(["-t", parse_since(args.since, epoch)])
+    elif args.lines and not filtered:
+        command.extend(["-t", str(args.lines)])
+    if args.package:
+        uid = package_uid(client, serial, args.package)
+        if uid:
+            command.append(f"--uid={uid}")
+            description = f"uid {uid} ({args.package})"
+        else:
+            raise TestbedError(
+                f"package {args.package} is not installed on the Quest; refusing "
+                "to save an unfiltered log under its name"
+            )
+    if args.tag:
+        command.extend([f"{tag}:V" for tag in args.tag] + ["*:S"])
+    return command, description
+
+
+def leading_float(value: str) -> float | None:
+    match = re.match(r"\s*(\d+(?:\.\d+)?)", value or "")
+    return float(match.group(1)) if match else None
+
+
+def save_logcat(client: AdbClient, serial: str, args: argparse.Namespace) -> int:
+    if args.lines < 0:
+        raise TestbedError("--lines must be zero (all buffered lines) or positive")
+    if not args.output and not args.clear:
+        raise TestbedError("logcat requires OUTPUT, --clear, or both")
+    returncode = 0
+    if args.output:
+        command, description = logcat_argv(client, serial, args)
+        result = client.run(
+            command, serial=serial, check=False, text=False, timeout=120
+        )
+        text = bytes(result.stdout or b"").decode("utf-8", errors="replace")
+        lines = text.replace("\r", "").splitlines(keepends=True)
+        if args.lines and len(lines) > args.lines:
+            lines = lines[-args.lines :]
+        output = Path(args.output).expanduser().resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text("".join(lines), encoding="utf-8")
+        print(output)
+        if description:
+            print(f"filtered by {description}: {len(lines)} lines", file=sys.stderr)
+        returncode = result.returncode
+    if args.clear:
+        cleared = client.run(["logcat", "-c"], serial=serial, check=False, timeout=30)
+        if cleared.returncode != 0:
+            print("warning: Quest refused to clear its log buffers", file=sys.stderr)
+            returncode = returncode or cleared.returncode
+    return returncode
+
+
+def run_shell(client: AdbClient, serial: str, args: argparse.Namespace) -> int:
+    command = list(args.shell_argv)
+    if command and command[0] == "--":
+        command.pop(0)
+    if args.timeout is not None:
+        if args.timeout <= 0:
+            raise TestbedError("--timeout must be positive")
+        if not command:
+            raise TestbedError("shell --timeout requires an explicit command")
+        result = run_bounded_shell(client, serial, command, args.timeout)
+        if result.returncode == SHELL_TIMEOUT_EXIT:
+            print(
+                f"error: Quest shell command exceeded {args.timeout:g}s and was "
+                "terminated",
+                file=sys.stderr,
+            )
+        return result.returncode
+    if command:
+        return client.shell(serial, command, check=False, capture=False).returncode
+    return subprocess.run([client.adb, "-s", serial, "shell"], check=False).returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1341,13 +1715,52 @@ def build_parser() -> argparse.ArgumentParser:
     launch_parser.add_argument("--data")
     launch_parser.add_argument("--category", action="append", default=[])
     launch_parser.add_argument("--string-extra", action="append", default=[])
-    launch_parser.add_argument("--wait", action="store_true")
-    screenshot_parser = subparsers.add_parser("screenshot", help="capture a PNG display image")
+    launch_parser.add_argument(
+        "--wait", action="store_true", help="wait for launch with am start -W"
+    )
+    launch_parser.add_argument(
+        "--timeout", type=float, default=60, metavar="SECONDS",
+        help="bound am start (default 60; 0 disables)",
+    )
+    screenshot_parser = subparsers.add_parser(
+        "screenshot", help="capture a PNG display image and reject blank frames"
+    )
     screenshot_parser.add_argument("output")
+    screenshot_parser.add_argument(
+        "--display", metavar="ID", help="SurfaceFlinger physical display id"
+    )
+    screenshot_parser.add_argument(
+        "--allow-black", action="store_true",
+        help="exit 0 with a warning when the frame is blank (near-black)",
+    )
     logcat_parser = subparsers.add_parser("logcat", help="save a bounded logcat snapshot")
-    logcat_parser.add_argument("output")
-    logcat_parser.add_argument("--package")
-    logcat_parser.add_argument("--lines", type=int, default=400)
+    logcat_parser.add_argument("output", nargs="?")
+    logcat_parser.add_argument(
+        "--package", help="only lines logged by this installed package's UID"
+    )
+    logcat_parser.add_argument(
+        "--tag", action="append", default=[], help="only this log tag (repeatable)"
+    )
+    logcat_parser.add_argument(
+        "--lines", type=int, default=400,
+        help="keep the newest N lines (default 400; 0 keeps all buffered lines)",
+    )
+    logcat_parser.add_argument(
+        "--since", metavar="TIME",
+        help="only lines since TIME: a duration (90s, 5m, 1h) or a logcat time",
+    )
+    logcat_parser.add_argument(
+        "--clear", action="store_true",
+        help="clear the log buffers (after saving OUTPUT, when given)",
+    )
+    metrics_parser = subparsers.add_parser(
+        "metrics", help="read-only thermal, clock, and VrApi performance snapshot"
+    )
+    metrics_parser.add_argument("--json", action="store_true")
+    metrics_parser.add_argument(
+        "--vrapi-lines", type=int, default=5, metavar="N",
+        help="recent VrApi summary lines to include (default 5)",
+    )
     push_parser = subparsers.add_parser("push", help="push a file or directory")
     push_parser.add_argument("local")
     push_parser.add_argument("remote")
@@ -1362,6 +1775,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reverse_remove_parser.add_argument("local")
     shell_parser = subparsers.add_parser("shell", help="run a Quest shell command")
+    shell_parser.add_argument(
+        "--timeout", type=float, metavar="SECONDS",
+        help="terminate the device command after SECONDS (exit 124)",
+    )
     shell_parser.add_argument("shell_argv", nargs=argparse.REMAINDER)
     return parser
 
@@ -1408,17 +1825,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             client.shell(serial, ["input", "keyevent", "KEYCODE_WAKEUP"])
             return 0
         if args.command == "sleep":
-            client.shell(
-                serial,
-                ["setprop", "debug.oculus.disableProximity", "0"],
-                check=False,
-            )
-            client.shell(
-                serial,
-                ["am", "broadcast", "-a", "com.oculus.vrpowermanager.prox_open"],
-                check=False,
-            )
+            released, vr_power = release_proximity(client, serial)
             client.shell(serial, ["input", "keyevent", "KEYCODE_SLEEP"])
+            if not released:
+                print(
+                    "warning: the Quest proximity override is still active; "
+                    f"vrpowermanager reports {describe_vr_power(vr_power)}",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
         if args.command == "dismiss-dialogs":
             dismiss_dialogs(client, serial)
@@ -1490,35 +1905,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "launch":
             return launch_app(client, serial, args)
         if args.command == "screenshot":
-            output = Path(args.output).expanduser().resolve()
-            output.parent.mkdir(parents=True, exist_ok=True)
-            result = client.run(
-                ["exec-out", "screencap", "-p"],
-                serial=serial,
-                text=False,
+            return take_screenshot(
+                client,
+                serial,
+                args.output,
+                display_id=args.display,
+                allow_black=args.allow_black,
             )
-            output.write_bytes(result.stdout)
-            if output.stat().st_size == 0:
-                raise TestbedError(f"Quest screenshot was empty: {output}")
-            print(output)
-            return 0
         if args.command == "logcat":
-            if args.lines <= 0:
-                raise TestbedError("--lines must be positive")
-            command = ["logcat", "-d"]
-            if args.package:
-                pid = client.shell_text(
-                    serial, ["pidof", args.package], check=False
-                ).split()
-                if pid:
-                    command.append(f"--pid={pid[0]}")
-            command.extend(["-t", str(args.lines)])
-            result = client.run(command, serial=serial, check=False)
-            output = Path(args.output).expanduser().resolve()
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(result.stdout, encoding="utf-8")
-            print(output)
-            return result.returncode
+            return save_logcat(client, serial, args)
+        if args.command == "metrics":
+            metrics = quest_metrics.collect_metrics(
+                client,
+                serial,
+                vr_power=lambda: read_vr_power(client, serial),
+                parse_battery=parse_battery,
+                parse_wake_state=parse_wake_state,
+                vrapi_lines=max(1, args.vrapi_lines),
+            )
+            print(
+                json.dumps(metrics, indent=2)
+                if args.json
+                else quest_metrics.metrics_text(metrics)
+            )
+            return 0
         if args.command == "push":
             return client.run(
                 ["push", args.local, args.remote],
@@ -1548,14 +1958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 capture=False,
             ).returncode
         if args.command == "shell":
-            command = list(args.shell_argv)
-            if command and command[0] == "--":
-                command.pop(0)
-            if command:
-                return client.shell(
-                    serial, command, check=False, capture=False
-                ).returncode
-            return subprocess.run([client.adb, "-s", serial, "shell"], check=False).returncode
+            return run_shell(client, serial, args)
     except TestbedError as error:
         if args.command == "doctor" and args.json:
             print(json.dumps(common_doctor_document(None, False), indent=2))

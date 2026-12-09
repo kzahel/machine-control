@@ -75,21 +75,31 @@ lease on the next begin. Otherwise use `quest recover`; a journal from another
 controller requires `recover --force` only after confirming no test is active.
 
 Cleanup must restore saved Android settings, clear the Meta proximity debug
-override, broadcast proximity-open, remove owned reverse ports, stop only
-explicit packages, and send Android `KEYCODE_SLEEP`. Sleep is standby, not a
-full power-off.
+override, release and verify the `vrpowermanager` virtual proximity override
+(`automation_disable`), remove owned reverse ports, stop only explicit
+packages, and send Android `KEYCODE_SLEEP`. Sleep is standby, not a full
+power-off. `doctor` warns when `vrpowermanager` still reports a forced
+`CLOSE` or `FAR` state outside a live lease; run `quest sleep` to release it.
 
 ## Generic operations
 
 ```bash
 quest install path/to/app.apk
-quest launch com.example.game --component com.example.game/.MainActivity --wait
+quest launch com.example.game --wait --string-extra KEY=VALUE
 quest screenshot /tmp/quest.png
-quest logcat /tmp/quest.log --package com.example.game
+quest logcat --clear
+quest logcat /tmp/quest.log --package com.example.game --since 5m
+quest metrics --json
 quest push LOCAL REMOTE
 quest pull REMOTE [LOCAL]
-quest shell -- COMMAND ARG...
+quest shell --timeout 30 -- COMMAND ARG...
 ```
+
+`screenshot` exits 3 when the frame is blank. On Horizon OS this usually
+means `vrpowermanager` is not `HEADSET_MOUNTED`: the immersive compositor
+shows nothing even though Android reports Awake. Capture inside a lease,
+which forces `prox_close`, and allow a few seconds after re-mounting. Use
+`shell --timeout` for any device command that could hang inside a lease.
 
 Read `README.md` before changing lifecycle flags, recovery semantics,
 controller setup, or the public command contract.

@@ -57,10 +57,19 @@ unlock [--stdin] [--json]      Submit one PIN from its configured file or stdin
 install PATH.apk               Install or replace one explicit APK
 launch PACKAGE                 Resolve and launch one explicit package
 stop PACKAGE                   Force-stop one explicit package
-screenshot OUTPUT              Save one device-local display capture
+screenshot OUTPUT [--display ID] [--allow-black]
+                               Save one display capture; exit 3 if all black
 logcat OUTPUT                  Save a bounded recent log snapshot
-shell -- COMMAND [ARG...]      Run one explicit ADB shell command
+shell [--timeout S] -- COMMAND [ARG...]
+                               Run one explicit ADB shell command
 ```
+
+`screenshot` captures raw pixels, encodes the PNG on the controller, and exits
+3 with a diagnosis when every pixel is black (an off display or a
+`FLAG_SECURE` foreground window); `--allow-black` keeps such a frame with a
+warning. `shell --timeout` runs the command under a device-side `timeout`
+with a slightly longer controller-side deadline and exits 124 when either
+expires.
 
 `dismiss-keyguard` only asks Android to dismiss the keyguard; a secure lock
 screen still requires its credential. `unlock` is the protected operation.

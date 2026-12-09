@@ -24,6 +24,7 @@ details. Keep them capability-probed and best effort. Do not weaken the
 standard ADB authorization model to compensate for a vendor-hook failure.
 
 Run `python3 -m unittest discover -s tests -v` and
-`python3 -m compileall -q quest.py tests` before committing behavior changes.
+`python3 -m compileall -q quest.py quest_metrics.py tests` before committing
+behavior changes.
 Run `bin/quest doctor` and an interruption/cleanup session against physical
 hardware when access or device lifecycle behavior changes.

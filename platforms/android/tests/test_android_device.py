@@ -495,5 +495,48 @@ class PolicyObservationTests(unittest.TestCase):
                 self.assertEqual(client.shell.call_args_list[-1].args[1], ["rm", "-f", remote])
 
 
+
+class CaptureAndShellTests(unittest.TestCase):
+    def test_black_screenshot_exits_3_unless_allowed(self) -> None:
+        import struct
+        from contextlib import redirect_stderr
+
+        frame = struct.pack("<IIII", 2, 1, 1, 0) + b"\x00\x00\x00\xff" * 2
+        client = mock.Mock()
+        client.run.return_value = subprocess.CompletedProcess([], 0, frame, b"")
+        client.shell_text.return_value = "mWakefulness=Awake"
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "shot.png"
+            stderr = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                code = android_device.screenshot(client, "SERIAL", str(output))
+                allowed = android_device.screenshot(
+                    client, "SERIAL", str(output), allow_black=True
+                )
+            self.assertEqual(code, 3)
+            self.assertEqual(allowed, 0)
+            self.assertIn("FLAG_SECURE", stderr.getvalue())
+            self.assertTrue(output.read_bytes().startswith(b"\x89PNG"))
+
+    def test_shell_timeout_is_bounded_on_device(self) -> None:
+        from contextlib import redirect_stderr
+
+        client = mock.Mock()
+        client.select_handheld.return_value = "SERIAL"
+        client.shell.return_value = subprocess.CompletedProcess([], 124, "", "")
+        with mock.patch.object(
+            android_device, "AndroidClient", return_value=client
+        ), mock.patch.object(
+            android_device, "load_config", return_value=mock.Mock()
+        ), redirect_stderr(StringIO()) as stderr:
+            code = android_device.main(["shell", "--timeout", "3", "--", "sleep", "9"])
+        self.assertEqual(code, 124)
+        self.assertEqual(
+            client.shell.call_args.args[1],
+            ["timeout", "-k", "2", "3", "sh", "-c", "'sleep 9'"],
+        )
+        self.assertIn("exceeded 3s", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

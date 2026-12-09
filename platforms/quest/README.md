@@ -181,19 +181,81 @@ session [options] -- COMMAND   Run a transactional headset test
 begin [options]                Start a recoverable external-script lease
 end                            Restore this controller's lease and sleep
 recover [--force]              Restore an interrupted lease
-wake | sleep                   Standard Android wake/sleep keys
+wake | sleep                   Android wake key | release proximity and sleep
 dismiss-dialogs                Dismiss known Meta test-blocking system panels
 install APK                    Install an already-built APK
 launch PACKAGE [options]       Launch by component, intent, URI, or launcher
 stop PACKAGE                   Force-stop one explicit package
-screenshot OUTPUT              Capture the current headset display
-logcat OUTPUT [--package P]    Save a bounded log snapshot
+screenshot OUTPUT [options]    Capture the headset display; exit 3 if blank
+logcat [OUTPUT] [options]      Save a bounded, optionally filtered log snapshot
+metrics [--json]               Read-only thermal, clock, and VrApi snapshot
 push LOCAL REMOTE              Copy a file or directory to the Quest
 pull REMOTE [LOCAL]            Copy a file or directory from the Quest
 reverse LOCAL REMOTE           Install an ADB reverse mapping
 reverse-remove LOCAL           Remove an ADB reverse mapping
-shell [--] COMMAND [ARG...]    Run an explicit Quest shell command
+shell [--timeout S] [--] COMMAND [ARG...]
+                               Run an explicit Quest shell command
 ```
+
+### Launch
+
+`launch PACKAGE` without `--component`, `--action`, or `--data` resolves the
+package's `MAIN`/`LAUNCHER` activity with `cmd package resolve-activity
+--brief` and starts it with `am start -n`, so `--wait` (`am start -W`),
+`--category`, and `--string-extra KEY=VALUE` apply. Each argument is quoted
+for the device shell, so extras may contain spaces or shell metacharacters.
+`monkey` is a fallback only when resolution fails and none of those options
+was requested; otherwise the command fails and asks for `--component`. `am
+start` is bounded by `--timeout SECONDS` (default 60, `0` disables), and an
+`Error` or non-`ok` `Status:` line returns exit 1.
+
+### Shell timeout
+
+`shell --timeout SECONDS -- COMMAND` joins the command into one script and
+runs it as `timeout -k 2 SECONDS sh -c '<script>'` on the headset, so shell
+operators stay under the same deadline. The controller bounds the local adb
+client a few seconds longer in case the transport itself wedges. Either
+expiry returns exit 124. Use it inside leases so a hung device command cannot
+hold the lease open.
+
+### Screenshot
+
+`screenshot OUTPUT [--display ID] [--allow-black]` captures raw pixels with
+`screencap`, encodes the PNG on the controller, and treats a frame as blank
+when fewer than 0.01% of pixels have a color channel above 16/255. A blank
+frame is still written, but the command exits 3 with a diagnosis from
+`dumpsys power` and `dumpsys vrpowermanager`; `--allow-black` turns that into
+a warning and exit 0. An asleep headset returns no image at all and fails.
+`--display` passes a SurfaceFlinger physical display id from `dumpsys
+SurfaceFlinger --display-id`. When the raw format is unsupported, the device
+encodes the PNG and blank detection is skipped with a warning.
+
+### Logcat
+
+`logcat OUTPUT` keeps the newest `--lines N` lines (default 400; `0` keeps
+every buffered line). `--package P` filters by the installed package's UID
+(`logcat --uid`), so it captures every process of that app, including one
+that already exited; an uninstalled package fails instead of silently
+writing an unfiltered log. `--tag TAG` (repeatable) keeps only those tags.
+`--since` accepts a duration such as `90s`, `5m`, or `1h`, measured on the
+headset clock, or a literal logcat time. `--clear` clears the log buffers,
+after saving `OUTPUT` when one is given; `logcat --clear` alone is the usual
+way to start a run with an empty log.
+
+### Metrics
+
+`metrics [--json] [--vrapi-lines N]` is read-only. Each probe is independent
+and reports `available: false` with a reason instead of failing:
+
+- power: Android wakefulness and the `vrpowermanager` state;
+- battery level and charging;
+- `dumpsys thermalservice` status, per-sensor temperatures, and the maximum
+  per sensor type;
+- GPU `gpuclk`, `max_gpuclk`, `gpu_busy_percentage`, `temp`, and
+  `thermal_pwrlevel` under `/sys/class/kgsl/kgsl-3d0`;
+- per-core `cpufreq` current and maximum frequency; and
+- the newest `VrApi` once-per-second performance lines (FPS, stale frames,
+  app and CPU/GPU frame time, utilization) when an immersive app is running.
 
 `doctor --json` emits a minimized `machine-control-doctor/v0` document for the
 common outer `target status|doctor|capabilities` surface. It identifies Quest
@@ -211,8 +273,10 @@ back on.
 - The default minimum battery threshold is 15% when the headset is not
   charging. Override it with `--min-battery` or
   `QUEST_TESTBED_MIN_BATTERY` only for a deliberate test.
-- Cleanup always normalizes `debug.oculus.disableProximity` to `0`, broadcasts
-  proximity-open, and sleeps unless `--keep-awake` was explicit.
+- Cleanup always normalizes `debug.oculus.disableProximity` to `0`, releases
+  the `vrpowermanager` virtual proximity override, verifies the release, and
+  sleeps unless `--keep-awake` was explicit. A release that Horizon OS still
+  reports as forced keeps the recovery journal and fails cleanup.
 - Package cleanup is opt-in and exact. There is no generic process-name sweep.
 - The Oculus proximity property and VR power-manager broadcasts are
   Meta-specific shell hooks rather than stable public Android APIs. They are
@@ -220,6 +284,46 @@ back on.
   remain the recovery path.
 - Do not commit serials, account data, private APKs, or controller-local
   configuration. `config.local` is ignored for environment overrides.
+
+## Horizon OS proximity and capture behavior
+
+`status` and `doctor` read `dumpsys vrpowermanager` when the service exists.
+`doctor` warns when `debug.oculus.disableProximity` is set or the virtual
+proximity state is still forced (`CLOSE` or `FAR`) without a live lease.
+
+| Broadcast action (`com.oculus.vrpowermanager.*`) | Observed effect |
+| --- | --- |
+| `prox_close` | Virtual `CLOSE`, `HEADSET_MOUNTED`, mount wake lock held, physical detector disabled |
+| `prox_far` | Virtual `FAR`, `HEADSET_UNMOUNTED`, forced-unmounted wake lock held |
+| `automation_disable` | Virtual `DISABLED`, both forced locks released, physical detector re-enabled |
+| `prox_open` | No registered receiver; no effect |
+
+The lease uses `prox_close` while active and `automation_disable` for
+release. `prox_open` is sent only as a fallback when a build ignores
+`automation_disable`.
+
+The immersive compositor shows nothing while `vrpowermanager` is not
+`HEADSET_MOUNTED`, even though Android reports `Awake`, the display state is
+`ON`, and the XR activity is still the top resumed activity. `screencap` then
+returns a blank frame at full panel size. Asleep (`STANDBY`), it returns no
+bytes. After `prox_close` re-mounts the headset, content returned within 2–4
+seconds.
+
+**Current — live-tested 2026-12-09 on Quest 3, Horizon OS build
+UP1A.231005.007.A1:** `dumpsys activity broadcasts` listed receivers for
+`prox_close`, `prox_far`, `automation_disable`, `wake`, `release_wake`,
+`unmounted_wake`, and `release_unmounted_wake`, but not `prox_open`. The
+previous cleanup therefore left `Virtual proximity state: CLOSE` with a mount
+wake lock held while `doctor` passed on the property alone.
+`automation_disable` released the override from `CLOSE` and `FAR`, awake or
+asleep, and the headset stayed asleep. With an OpenXR app running, `screencap`
+captured full stereo content while mounted. It returned a blank 4128x2208 frame
+under `FAR` or `DISABLED`, where the only lit values were a few level-1 dither
+pixels, and an empty result while asleep. Capturing the primary display
+needed no display id or root. `session` cleanup, SIGTERM interruption, and
+`recover` after a SIGKILLed session each ended asleep with the virtual
+proximity override `DISABLED` and the physical detector re-enabled. Thermal,
+KGSL, cpufreq, and VrApi metric sources were all readable as the shell user.
 
 ## Environment
 

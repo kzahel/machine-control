@@ -30,12 +30,19 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from providers.adb import (  # noqa: E402
+    SHELL_TIMEOUT_EXIT,
     AdbClient as SharedAdbClient,
     AdbDevice,
     AdbError,
+    CaptureError,
+    capture_screen,
     parse_battery,
     parse_wake_state,
+    resolve_launcher_component,
+    run_bounded_shell,
 )
+
+BLACK_SCREENSHOT_EXIT = 3
 
 
 PROFILE = "android-handheld-adb"
@@ -943,14 +950,37 @@ def reboot_device(client: AndroidClient, serial: str, timeout: int) -> None:
     raise TestbedError("Android did not complete a new boot before timeout")
 
 
-def screenshot(client: AndroidClient, serial: str, output: str) -> None:
+def screenshot(
+    client: AndroidClient,
+    serial: str,
+    output: str,
+    *,
+    display_id: str | None = None,
+    allow_black: bool = False,
+) -> int:
     path = Path(output).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    result = client.run(
-        ["exec-out", "screencap", "-p"], serial=serial, text=False
-    )
-    path.write_bytes(result.stdout)
+    try:
+        capture = capture_screen(client, serial, display_id=display_id)
+    except CaptureError as error:
+        raise TestbedError(f"screenshot failed: {error}") from error
+    path.write_bytes(capture.png)
     print(path)
+    if not capture.all_black:
+        return 0
+    wakefulness = parse_wake_state(
+        client.shell_text(serial, ["dumpsys", "power"], check=False)
+    )
+    message = (
+        f"screenshot is blank (near-black, {capture.width}x{capture.height}); "
+        f"Android reports the device {wakefulness}. A secure (FLAG_SECURE) "
+        "foreground window or an off display also captures as black"
+    )
+    if allow_black:
+        print(f"warning: {message}", file=sys.stderr)
+        return 0
+    print(f"error: {message}", file=sys.stderr)
+    return BLACK_SCREENSHOT_EXIT
 
 
 def save_logcat(client: AndroidClient, serial: str, output: str) -> None:
@@ -966,13 +996,7 @@ def save_logcat(client: AndroidClient, serial: str, output: str) -> None:
 def launch_package(client: AndroidClient, serial: str, package: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.]+", package):
         raise TestbedError("launch requires an exact Android package name")
-    resolved = client.shell_text(
-        serial, ["cmd", "package", "resolve-activity", "--brief", package], check=False
-    )
-    component = next(
-        (line.strip() for line in reversed(resolved.splitlines()) if "/" in line),
-        "",
-    )
+    component = resolve_launcher_component(client, serial, package)
     if not component:
         raise TestbedError("the requested package has no launchable activity")
     client.shell(serial, ["am", "start", "-n", component])
@@ -1008,9 +1032,12 @@ def build_parser() -> argparse.ArgumentParser:
     stop.add_argument("package")
     capture = subparsers.add_parser("screenshot")
     capture.add_argument("output")
+    capture.add_argument("--display", metavar="ID")
+    capture.add_argument("--allow-black", action="store_true")
     logs = subparsers.add_parser("logcat")
     logs.add_argument("output")
     shell = subparsers.add_parser("shell")
+    shell.add_argument("--timeout", type=float, metavar="SECONDS")
     shell.add_argument("shell_args", nargs=argparse.REMAINDER)
     return parser
 
@@ -1074,7 +1101,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise TestbedError("stop requires an exact Android package name")
             client.shell(serial, ["am", "force-stop", args.package])
         elif args.command == "screenshot":
-            screenshot(client, serial, args.output)
+            return screenshot(
+                client,
+                serial,
+                args.output,
+                display_id=args.display,
+                allow_black=args.allow_black,
+            )
         elif args.command == "logcat":
             save_logcat(client, serial, args.output)
         elif args.command == "shell":
@@ -1083,6 +1116,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 values.pop(0)
             if not values:
                 raise TestbedError("shell requires an explicit command")
+            if args.timeout is not None:
+                if args.timeout <= 0:
+                    raise TestbedError("--timeout must be positive")
+                result = run_bounded_shell(client, serial, values, args.timeout)
+                if result.returncode == SHELL_TIMEOUT_EXIT:
+                    print(
+                        f"error: shell command exceeded {args.timeout:g}s and "
+                        "was terminated",
+                        file=sys.stderr,
+                    )
+                return result.returncode
             return client.shell(serial, values, capture=False).returncode
         return 0
     except (AdbError, OSError, subprocess.SubprocessError, TestbedError) as error:
