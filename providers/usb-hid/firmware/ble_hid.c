@@ -413,10 +413,12 @@ static void build_adv_data(int slot) {
     snprintf(device_name, sizeof(device_name), "%s-%d", HID_BLE_NAME_PREFIX, slot);
     size_t name_len = strlen(device_name);
     uint8_t pos = 0;
-    // Flags: LE General Discoverable, BR/EDR not supported.
+    // HOGP §5.1.1: LE Limited Discoverable (0x05) in pairing/bondable mode so
+    // iOS/tvOS Settings -> Bluetooth surfaces the peripheral for pairing;
+    // LE General Discoverable (0x06) for reconnect advertising.
     adv_data[pos++] = 0x02;
     adv_data[pos++] = BLUETOOTH_DATA_TYPE_FLAGS;
-    adv_data[pos++] = 0x06;
+    adv_data[pos++] = (adv_mode == ADV_PAIRING) ? 0x05 : 0x06;
     // Complete list of 16-bit service UUIDs: HID (0x1812).
     adv_data[pos++] = 0x03;
     adv_data[pos++] = BLUETOOTH_DATA_TYPE_COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS;
@@ -940,11 +942,15 @@ static bool submit_report(uint8_t report_id, const uint8_t *data, uint8_t len) {
             memcpy(pending_report, data, len);
             pending_report_len = len;
             pending_since = get_absolute_time();
-            // Only hold the report if BTstack accepted the request; otherwise
-            // no can-send-now event will arrive and the caller should retry.
+            // Set report_pending before requesting can-send-now: BTstack's
+            // l2cap_notify_channel_can_send() may invoke HIDS_SUBEVENT_CAN_SEND_NOW
+            // synchronously before hids_device_request_can_send_now_event() returns,
+            // clearing report_pending inside send_pending_report().
+            report_pending = true;
             if (hids_device_request_can_send_now_event(con_handle) == ERROR_CODE_SUCCESS) {
-                report_pending = true;
                 ok = true;
+            } else {
+                report_pending = false;
             }
         }
     }
