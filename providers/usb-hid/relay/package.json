@@ -1,0 +1,22 @@
+{
+  "name": "usb-hid-relay",
+  "version": "0.1.0",
+  "description": "WebSocket/HTTP relay for Machine Control wireless USB HID dongles",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": {
+    "usb-hid-relay": "server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

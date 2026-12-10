@@ -5,3 +5,6 @@ __pycache__/
 
 # The repository root ignores bin/ directories; keep this provider wrapper.
 !bin/
+
+# Relay npm dependencies
+node_modules/

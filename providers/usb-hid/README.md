@@ -64,6 +64,7 @@ Files:
 | `scripts/build-and-flash.py` | Generates the build-local config header, builds, flashes |
 | `scripts/hidctl.py`, `bin/hidctl` | Stdlib-only CLI client |
 | `tests/test_hidctl.py` | Client unit tests (no network or real secrets) |
+| `relay/` | Node.js WebSocket/HTTP relay for off-LAN access; see [`relay/README.md`](relay/README.md) |
 
 ## Hardware
 
