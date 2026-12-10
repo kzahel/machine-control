@@ -4252,9 +4252,73 @@ Commands:
   ios system-logs start|collect    Bounded physical-iOS os_log capture
   ios crashes list|collect         Inventory and copy crash reports
   ios snapshot|press|fill|home     Typed physical-iOS XCTest operations
+  hid [HIDCTL OPTIONS] COMMAND ... Outer hardware USB/BLE HID dongle route
+                                    (providers/usb-hid hidctl; hid --help).
+                                    --target ALIAS selects --dongle ALIAS;
+                                    --registry PATH is passed through
   testbed -- ARG...                Explicit testbed escape hatch
   os -- ARG...                     Explicit guest administration escape hatch
 """
+
+
+HIDCTL_SCRIPT = ROOT / "providers" / "usb-hid" / "scripts" / "hidctl.py"
+
+
+def _has_option(arguments: list[str], option: str) -> bool:
+    return any(a == option or a.startswith(option + "=") for a in arguments)
+
+
+def hid_arguments(known: argparse.Namespace, arguments: list[str]) -> list[str]:
+    """Translate global selection into hidctl options the caller did not give.
+
+    The dongle is an outer hardware route, not a claimed machine target, so
+    only --target (as --dongle) and --registry carry over. hidctl's own
+    resolution (USB_HID_* environment, default registry) applies otherwise;
+    --inventory-provider has no hidctl equivalent and is not forwarded.
+    """
+    prefix: list[str] = []
+    if known.target and not _has_option(arguments, "--dongle"):
+        prefix += ["--dongle", known.target]
+    if known.registry and not _has_option(arguments, "--registry"):
+        prefix += ["--registry", str(Path(known.registry).expanduser())]
+    return [*prefix, *arguments]
+
+
+def run_hid(known: argparse.Namespace, arguments: list[str]) -> int:
+    if not HIDCTL_SCRIPT.is_file():
+        raise ClientError("hid_unavailable", "The usb-hid provider is not part of this installation")
+    import importlib.util
+
+    name = "machine_control_hidctl"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, HIDCTL_SCRIPT)
+        if spec is None or spec.loader is None:
+            raise ClientError("hid_unavailable", "The usb-hid provider could not be loaded")
+        module = importlib.util.module_from_spec(spec)
+        # dataclasses resolve annotations through sys.modules during import.
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    program = sys.argv[0] if sys.argv else ""
+    # argparse names the program from argv[0]; show the real invocation.
+    sys.argv[0:1] = ["machine-control hid"]
+    try:
+        return int(module.main(hid_arguments(known, arguments)) or 0)
+    except SystemExit as exit_:
+        # argparse --help and usage errors exit; keep their status.
+        code = exit_.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv[0:1] = [program]
 
 
 def claim_usage() -> str:
@@ -4442,6 +4506,9 @@ def _main(argv: list[str] | None, state: dict[str, int]) -> int:
             print(usage(), end="")
             return 0 if known.help else 2
         operation = remainder[0]
+        if operation == "hid":
+            result = run_hid(known, remainder[1:])
+            return result
         help_text = command_help(remainder)
         if help_text is not None:
             print(help_text, end="")

@@ -296,7 +296,9 @@ Outside pairing mode, the dongle rejects new pairing requests and
 disconnects any connection that does not encrypt with the active slot's
 bond within 10 s. After a host disconnects (for example a TV going to
 standby), the dongle keeps advertising on the same slot so the host can
-reconnect. A bond made outside pairing mode is deleted.
+reconnect. A bond made outside pairing mode is deleted. While pairing mode
+is active the LED shows a rapid double-blink once per second (see
+[LED patterns](#led-patterns)).
 
 BTstack keeps one bond per host identity. Pairing a host that is already
 bound to another slot moves it: the other slot is marked unpaired.
@@ -424,6 +426,32 @@ Consumer names: `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
 `back` 0x0224 (AC Back), `power` 0x0030, `menu` 0x0040, `menu_pick` 0x0041,
 `menu_up` 0x0042, `menu_down` 0x0043, `menu_left` 0x0044, `menu_right`
 0x0045. Any usage from 0x0001 to 0x03FF can be given as hex.
+
+### Through the common CLI
+
+`bin/machine-control hid ...` (from the repository root) runs the same
+`hidctl` in-process with the same arguments, output, and exit codes. Global
+selection carries over only where it has a `hidctl` meaning:
+
+- `--target ALIAS` becomes `--dongle ALIAS` unless `--dongle` follows `hid`.
+- `--registry PATH` becomes `--registry PATH` unless `--registry` follows
+  `hid`. The file is read as a `hidctl` testbed registry (entries with
+  `machine_control.platform` `usb-hid`).
+- `--inventory-provider`, `--claim`, and `--workspace` are not forwarded; the
+  dongle is an outer hardware route, not a claimed machine target. Without
+  `--registry`, `hidctl` uses its normal resolution above.
+
+`bin/machine-control hid --help` works offline and needs no `--target`.
+
+```sh
+bin/machine-control hid --help
+bin/machine-control hid list
+bin/machine-control --target dongle-1 hid doctor
+bin/machine-control --target dongle-1 hid ble slots
+bin/machine-control --target dongle-1 hid ble select office-tv
+bin/machine-control --target dongle-1 hid --transport ble consumer home
+bin/machine-control --registry /path/to/registry.json --target dongle-1 hid key cmd+space
+```
 
 `doctor` makes these read-only checks and prints one JSON object:
 
@@ -593,7 +621,9 @@ providers/usb-hid/scripts/build-and-flash.py --dummy-build --clean
 
 `FirmwareBleConfigTests` parses the BLE report map in `ble_hid.c` and checks
 the report sizes, the GATT report references and encryption flags, and the
-slot-sector placement. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
+slot-sector placement. `test_cli_wiring.py` runs `bin/machine-control hid`
+against a temporary registry and a loopback server to check `--help`,
+`list`, and `--target` to `--dongle` forwarding. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
 `firmware/relay_client.c` with the host C compiler, stub lwIP/Pico headers,
 and the SDK's Mbed TLS SHA-1/base64 sources; it is skipped when no compiler
 or Pico SDK is found. The firmware compile check requires the toolchain

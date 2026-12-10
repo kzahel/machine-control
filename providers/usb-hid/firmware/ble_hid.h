@@ -58,8 +58,9 @@ bool ble_hid_init(void);
 void ble_hid_task(void);
 
 bool ble_hid_enabled(void);
-/* True when a host on the active slot is connected, encrypted, verified as the
- * slot's bonded host, and has enabled input report notifications. */
+/* True when a link is up (con_handle valid) and its peer has been verified as
+ * the active slot's bonded host (con_verified). It does not separately report
+ * whether the host has enabled input report notifications. */
 bool ble_hid_is_connected(void);
 bool ble_hid_is_pairing(void);
 int ble_hid_active_slot(void);

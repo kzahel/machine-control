@@ -14,7 +14,23 @@ keyboard, relative mouse, and consumer input over Bluetooth LE to one of six
 paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts)).
 The client
 and firmware are in [`providers/usb-hid`](../../providers/usb-hid/README.md);
-use `providers/usb-hid/bin/hidctl` from this checkout.
+use `providers/usb-hid/bin/hidctl` from this checkout, or the same client
+through the common CLI as `bin/machine-control hid ...`.
+
+## Two equivalent entry points
+
+```sh
+providers/usb-hid/bin/hidctl --dongle ID status
+bin/machine-control --target ID hid status      # same hidctl, same output and exit code
+```
+
+`bin/machine-control hid` runs `hidctl` with the arguments after `hid`.
+Global `--target ID` becomes `--dongle ID` and global `--registry PATH`
+becomes `--registry PATH`, unless the same option follows `hid`.
+`--claim`, `--workspace`, and `--inventory-provider` are not forwarded: the
+dongle is an outer route, not a claimed target. `bin/machine-control hid
+--help` works offline. Every `hidctl ...` example below can be written as
+`bin/machine-control [--target ID] hid ...`.
 
 ## Choose the route
 
@@ -40,6 +56,8 @@ to the target. Holding the dongle does not bypass a claim.
 ```sh
 providers/usb-hid/bin/hidctl list                # registered dongles as JSON, no secrets
 providers/usb-hid/bin/hidctl --dongle ID doctor  # read-only readiness JSON, no secrets
+bin/machine-control hid list                     # the same through the common CLI
+bin/machine-control --target ID hid doctor
 ```
 
 `hidctl` finds dongles in the private testbed registry: `--registry`, then
@@ -96,7 +114,8 @@ resend.
 
 ## Commands
 
-Commands below omit the `providers/usb-hid/bin/` prefix and `--dongle ID`.
+Commands below omit the `providers/usb-hid/bin/` prefix and `--dongle ID`;
+with the common CLI, replace `hidctl` with `bin/machine-control --target ID hid`.
 
 ```sh
 hidctl doctor                           # readiness summary (exit 1 if any check fails)

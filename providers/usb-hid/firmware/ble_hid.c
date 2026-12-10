@@ -365,7 +365,12 @@ static void flash_write_slot_sector(void *param) {
 
 void ble_hid_task(void) {
     if (!ble_up || !store_dirty) return;
-    if (absolute_time_diff_us(get_absolute_time(), store_retry_at) > 0) return;
+    // absolute_time_t is 64-bit; read it under the lock so a concurrent
+    // store_mark_dirty() cannot tear it on the 32-bit core.
+    ctx_lock();
+    absolute_time_t retry_at = store_retry_at;
+    ctx_unlock();
+    if (absolute_time_diff_us(get_absolute_time(), retry_at) > 0) return;
     if (!store_writable) {
         store_dirty = false;
         return;
@@ -392,8 +397,10 @@ void ble_hid_task(void) {
     if (rc != PICO_OK || memcmp(flash, page, sizeof(slot_store_t)) != 0) {
         last_error = (rc != PICO_OK) ? "slot flash write not permitted" : "slot flash verify failed";
         // Retry later unless a newer change already re-marked the store.
+        ctx_lock();
         store_dirty = true;
         store_retry_at = make_timeout_time_ms(5000);
+        ctx_unlock();
     } else {
         last_error = "";
     }
@@ -933,9 +940,12 @@ static bool submit_report(uint8_t report_id, const uint8_t *data, uint8_t len) {
             memcpy(pending_report, data, len);
             pending_report_len = len;
             pending_since = get_absolute_time();
-            report_pending = true;
-            hids_device_request_can_send_now_event(con_handle);
-            ok = true;
+            // Only hold the report if BTstack accepted the request; otherwise
+            // no can-send-now event will arrive and the caller should retry.
+            if (hids_device_request_can_send_now_event(con_handle) == ERROR_CODE_SUCCESS) {
+                report_pending = true;
+                ok = true;
+            }
         }
     }
     ctx_unlock();
@@ -969,8 +979,9 @@ int ble_hid_slots_json(char *buf, size_t cap) {
                          "\"pairing\":false,\"state\":\"off\",\"slots\":[]}");
         return (n < 0 || (size_t)n >= cap) ? -1 : n;
     }
-    const char *state = ble_hid_state_name();
     ctx_lock();
+    // The lock is recursive, so the state name is taken from the same snapshot.
+    const char *state = ble_hid_state_name();
     bool connected = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
     uint32_t remaining_s = 0;
     if (pairing) {

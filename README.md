@@ -105,6 +105,12 @@ CLI; they are not additional desktop app installers.
   lifecycle, capture/input, and diagnostics through their ADB-based routes.
 - **[Steam Deck](platforms/steamdeck/README.md):** device administration and
   session-aware native operations.
+- **[Wireless USB/BLE HID dongle](providers/usb-hid/README.md):** an outer
+  hardware route for bootstrap and recovery. A Pico 2 W acts as a USB
+  keyboard, mouse, and media remote, or as a BLE HID device for up to six
+  paired hosts, commanded over Wi-Fi or a relay with `bin/machine-control hid
+  ...`. It delivers input only; pair it with an independent observation. See
+  the [usb-hid skill](skills/usb-hid/SKILL.md).
 
 For desktop VMs and remote computers, see the
 [platform guides](platforms/README.md) and
