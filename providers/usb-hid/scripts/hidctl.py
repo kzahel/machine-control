@@ -18,6 +18,12 @@ Resolution order:
   file; device ID ``device_id``, then ``hostname``, then ``pico-hid-1``;
   client token ``relay_client_token``, ``client_token``, then ``token``.
 
+Transports (``--transport``): ``auto`` (firmware default) sends to USB when
+the dongle is mounted on a USB host, otherwise to the BLE host connected on
+the active slot; ``usb`` or ``ble`` force one. Absolute pointer commands
+(``abs``, ``drag``, ``click --x/--y``) exist only on USB. ``ble`` subcommands
+manage the six named BLE host slots (pair, select, disconnect, forget).
+
 Routes (``--via``): ``lan`` talks to the dongle's HTTP API directly; ``relay``
 goes through ``<relay_url>/d/<device_id>/...``; ``auto`` (default) tries the
 LAN first with a short connect timeout and falls back to the relay only when
@@ -54,6 +60,12 @@ DEFAULT_PORT = 80
 DEFAULT_RELAY_DEVICE_ID = "pico-hid-1"
 LAN_CONNECT_TIMEOUT = 2.5
 VIA_CHOICES = ("auto", "lan", "relay")
+TRANSPORT_CHOICES = ("auto", "usb", "ble")
+BLE_SLOT_COUNT = 6
+BLE_PAIR_TIMEOUT_DEFAULT = 60
+BLE_PAIR_TIMEOUT_MAX = 300
+# Must match the firmware: 1-31 of A-Z a-z 0-9 space . _ -, not all digits.
+BLE_NAME_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,31}$")
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 RELAY_PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
 TOKEN_RE = re.compile(r"^[\x21-\x7e]{16,512}$")
@@ -152,6 +164,32 @@ def parse_consumer(value: str) -> int:
     if not 1 <= usage <= CONSUMER_USAGE_MAX:
         raise ValueError(f"Consumer usage {value!r} outside 0x0001..0x{CONSUMER_USAGE_MAX:04X}")
     return usage
+
+
+def parse_ble_slot(value: str | int) -> int:
+    """Return a BLE slot index 0..5 or raise ValueError."""
+    try:
+        slot = int(str(value).strip(), 10)
+    except ValueError:
+        raise ValueError(f"BLE slot must be an integer 0-{BLE_SLOT_COUNT - 1}, got {value!r}") from None
+    if not 0 <= slot < BLE_SLOT_COUNT:
+        raise ValueError(f"BLE slot {slot} out of range 0-{BLE_SLOT_COUNT - 1}")
+    return slot
+
+
+def validate_ble_name(name: str) -> str:
+    if not BLE_NAME_RE.fullmatch(name) or name.isdigit():
+        raise ValueError(f"invalid BLE slot name {name!r}: use 1-31 of A-Z a-z 0-9 space . _ -, "
+                         "not all digits")
+    return name
+
+
+def ble_slot_selector(value: str) -> dict:
+    """``{"slot": n}`` for an integer argument, otherwise ``{"name": value}``."""
+    text = value.strip()
+    if re.fullmatch(r"[+-]?\d+", text):
+        return {"slot": parse_ble_slot(text)}
+    return {"name": validate_ble_name(text)}
 
 
 def to_abs_coord(val: float, norm: bool) -> int:
@@ -654,7 +692,10 @@ def run_drag(call: Caller, seq: list[dict]) -> dict:
         if 0 < sent < len(seq):
             try:
                 last = seq[sent - 1]
-                call("POST", "/mouse/abs", {"x": last["x"], "y": last["y"], "buttons": 0})
+                release = {"x": last["x"], "y": last["y"], "buttons": 0}
+                if "transport" in last:
+                    release["transport"] = last["transport"]
+                call("POST", "/mouse/abs", release)
             except Exception:
                 pass
         raise
@@ -666,7 +707,8 @@ def run_drag(call: Caller, seq: list[dict]) -> dict:
 # --------------------------------------------------------------------------
 STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "rssi", "ip",
                  "kbd_leds", "queue_depth", "events_sent", "uptime_ms",
-                 "relay_configured", "relay_connected", "relay_state", "relay_error")
+                 "relay_configured", "relay_connected", "relay_state", "relay_error",
+                 "ble_enabled", "ble_connected", "ble_slot", "ble_pairing", "ble_state")
 
 RelayProbe = Callable[[str, bool], dict]
 
@@ -785,9 +827,13 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
     checks["relay"] = check_relay(dongle, relay_probe)
 
     usb_mounted = checks["status"].get("usb_mounted", checks["health"].get("usb_mounted"))
+    ble_connected = checks["status"].get("ble_connected")
+    transports = [name for name, up in (("usb", usb_mounted), ("ble", ble_connected)) if up]
     return {
         "ok": all(c.get("ok") for c in checks.values()),
-        "ready": bool(checks["status"].get("ok") and usb_mounted),
+        "ready": bool(checks["status"].get("ok") and transports),
+        "transports": transports,
+        "ble_slot": checks["status"].get("ble_slot"),
         "dongle": dongle.public_view(),
         "checks": checks,
     }
@@ -807,7 +853,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--via", choices=VIA_CHOICES, default=os.environ.get("USB_HID_VIA") or "auto",
                     help="Route: auto (LAN, then relay if unreachable), lan, or relay "
                          "(default: $USB_HID_VIA or auto)")
+    ap.add_argument("--transport", choices=TRANSPORT_CHOICES,
+                    default=os.environ.get("USB_HID_TRANSPORT") or None,
+                    help="HID output: auto (USB when mounted, else BLE), usb, or ble "
+                         "(default: $USB_HID_TRANSPORT, else the firmware's auto). "
+                         "Also accepted after HID subcommands.")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # Lets HID subcommands also take --transport after the subcommand name
+    # without overriding the global value when it is absent.
+    hid_parent = argparse.ArgumentParser(add_help=False)
+    hid_parent.add_argument("--transport", choices=TRANSPORT_CHOICES, default=argparse.SUPPRESS,
+                            help="HID output: auto, usb, or ble")
 
     sub.add_parser("list", help="Print discovered dongles as JSON (no secrets)")
     sub.add_parser("doctor", help="Read-only readiness check (secrets file, /health, /status, relay) as JSON")
@@ -815,38 +872,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("health", help="Unauthenticated liveness check")
     sub.add_parser("status", help="Authenticated device status")
 
-    p_type = sub.add_parser("type", help="Type US-ASCII text")
+    p_type = sub.add_parser("type", help="Type US-ASCII text", parents=[hid_parent])
     p_type.add_argument("text")
     p_type.add_argument("--delay-ms", type=int, default=12)
 
-    p_key = sub.add_parser("key", help="Send a key combo such as cmd+space")
+    p_key = sub.add_parser("key", help="Send a key combo such as cmd+space", parents=[hid_parent])
     p_key.add_argument("combo", help="e.g. 'cmd+space', 'ctrl+alt+del', 'enter', 'f12'")
     p_key.add_argument("--action", choices=["tap", "down", "up"], default="tap")
     p_key.add_argument("--hold-ms", type=int, default=20)
 
-    p_cons = sub.add_parser("consumer", help="Tap a Consumer Control usage (media/TV/system)")
+    p_cons = sub.add_parser("consumer", help="Tap a Consumer Control usage (media/TV/system)", parents=[hid_parent])
     p_cons.add_argument("usage", help="Name (" + ", ".join(CONSUMER_USAGES) + ") or 0xHEX")
     p_cons.add_argument("--hold-ms", type=int, default=40)
 
-    sub.add_parser("release", help="Clear queue and release all keys/buttons/consumer usages")
+    sub.add_parser("release", help="Clear queue and release all keys/buttons/consumer usages", parents=[hid_parent])
 
-    p_move = sub.add_parser("move", help="Relative mouse move")
+    p_move = sub.add_parser("move", help="Relative mouse move", parents=[hid_parent])
     p_move.add_argument("dx", type=int)
     p_move.add_argument("dy", type=int)
 
-    p_abs = sub.add_parser("abs", help="Absolute pointer move (0..32767 or --norm 0..1)")
+    p_abs = sub.add_parser("abs", help="Absolute pointer move (0..32767 or --norm 0..1)", parents=[hid_parent])
     p_abs.add_argument("x", type=float)
     p_abs.add_argument("y", type=float)
     p_abs.add_argument("--norm", action="store_true", help="Interpret x,y as 0.0..1.0 normalized coordinates")
 
-    p_click = sub.add_parser("click", help="Click, optionally at an absolute position")
+    p_click = sub.add_parser("click", help="Click, optionally at an absolute position", parents=[hid_parent])
     p_click.add_argument("--button", choices=list(BUTTONS.keys()), default="left")
     p_click.add_argument("--count", type=int, default=1)
     p_click.add_argument("--x", type=float, default=None)
     p_click.add_argument("--y", type=float, default=None)
     p_click.add_argument("--norm", action="store_true")
 
-    p_drag = sub.add_parser("drag", help="Absolute press-move-release drag")
+    p_drag = sub.add_parser("drag", help="Absolute press-move-release drag", parents=[hid_parent])
     p_drag.add_argument("--from-x", type=float, required=True)
     p_drag.add_argument("--from-y", type=float, required=True)
     p_drag.add_argument("--to-x", type=float, required=True)
@@ -855,55 +912,121 @@ def build_parser() -> argparse.ArgumentParser:
     p_drag.add_argument("--button", choices=DRAG_BUTTONS, default="left")
     p_drag.add_argument("--steps", type=int, default=12)
 
-    p_scroll = sub.add_parser("scroll", help="Scroll wheel / horizontal pan")
+    p_scroll = sub.add_parser("scroll", help="Scroll wheel / horizontal pan", parents=[hid_parent])
     p_scroll.add_argument("wheel", type=int)
     p_scroll.add_argument("--pan", type=int, default=0)
+
+    p_ble = sub.add_parser("ble", help="BLE host slots: slots, pair, select, disconnect, forget")
+    ble_sub = p_ble.add_subparsers(dest="ble_cmd", required=True)
+    ble_sub.add_parser("slots", help="List the six BLE host slots and the connection state")
+    p_pair = ble_sub.add_parser("pair", help="Clear a slot's bond and advertise for pairing")
+    p_pair.add_argument("slot", help=f"Slot 0-{BLE_SLOT_COUNT - 1}")
+    p_pair.add_argument("--name", default=None, help="Label for the host, e.g. office-tv")
+    p_pair.add_argument("--timeout-s", type=int, default=BLE_PAIR_TIMEOUT_DEFAULT,
+                        help=f"Pairing window in seconds (1-{BLE_PAIR_TIMEOUT_MAX}, default "
+                             f"{BLE_PAIR_TIMEOUT_DEFAULT})")
+    p_select = ble_sub.add_parser("select", help="Switch BLE output to a paired slot")
+    p_select.add_argument("slot_or_name")
+    ble_sub.add_parser("disconnect", help="Drop the BLE link and stop advertising")
+    p_forget = ble_sub.add_parser("forget", help="Delete a slot's bond and name")
+    p_forget.add_argument("slot_or_name")
 
     sub.add_parser("bootsel", help="Reboot the dongle into the BOOTSEL USB bootloader")
     sub.add_parser("reboot", help="Reboot the dongle normally")
     return ap
 
 
+ABS_COMMANDS = ("abs", "drag")
+
+
+def _transport(args: argparse.Namespace) -> str | None:
+    transport = getattr(args, "transport", None)
+    if transport is not None and transport not in TRANSPORT_CHOICES:
+        raise ValueError(f"transport must be one of {', '.join(TRANSPORT_CHOICES)}")
+    return transport
+
+
+def _with_transport(args: argparse.Namespace, payload: dict) -> dict:
+    """Add "transport" when one was chosen explicitly (flag or $USB_HID_TRANSPORT)."""
+    transport = _transport(args)
+    if transport is not None:
+        payload["transport"] = transport
+    return payload
+
+
+def _require_usb_for_abs(args: argparse.Namespace, what: str) -> None:
+    if _transport(args) == "ble":
+        raise ValueError(f"{what} needs the absolute pointer, which only exists on USB; "
+                         "use --transport usb or auto, or relative 'move' over BLE")
+
+
+def dispatch_ble(args: argparse.Namespace, call: Caller) -> dict:
+    sub = args.ble_cmd
+    if sub == "slots":
+        return call("GET", "/ble/slots", None)
+    if sub == "pair":
+        if not 1 <= args.timeout_s <= BLE_PAIR_TIMEOUT_MAX:
+            raise ValueError(f"--timeout-s must be 1-{BLE_PAIR_TIMEOUT_MAX}")
+        payload: dict = {"slot": parse_ble_slot(args.slot), "timeout_s": args.timeout_s}
+        if args.name is not None:
+            payload["name"] = validate_ble_name(args.name)
+        return call("POST", "/ble/pair", payload)
+    if sub == "select":
+        return call("POST", "/ble/select", ble_slot_selector(args.slot_or_name))
+    if sub == "disconnect":
+        return call("POST", "/ble/disconnect", {})
+    if sub == "forget":
+        return call("POST", "/ble/forget", ble_slot_selector(args.slot_or_name))
+    raise ValueError(f"unknown ble command {sub!r}")
+
+
 def dispatch(args: argparse.Namespace, call: Caller) -> dict:
     cmd = args.cmd
+    if cmd == "ble":
+        return dispatch_ble(args, call)
+    if cmd in ABS_COMMANDS:
+        _require_usb_for_abs(args, cmd)
     if cmd == "health":
         return call("GET", "/health", None)
     if cmd == "status":
         return call("GET", "/status", None)
     if cmd == "type":
-        return call("POST", "/kbd/type", {"text": args.text, "delay_ms": args.delay_ms})
+        return call("POST", "/kbd/type", _with_transport(args, {"text": args.text, "delay_ms": args.delay_ms}))
     if cmd == "key":
         mods, keys = parse_combo(args.combo)
-        return call("POST", "/kbd/key", {
+        return call("POST", "/kbd/key", _with_transport(args, {
             "modifiers": mods, "keys": keys, "action": args.action, "hold_ms": args.hold_ms,
-        })
+        }))
     if cmd == "consumer":
-        return call("POST", "/consumer/key", {"usage": parse_consumer(args.usage), "hold_ms": args.hold_ms})
+        return call("POST", "/consumer/key", _with_transport(args, {
+            "usage": parse_consumer(args.usage), "hold_ms": args.hold_ms,
+        }))
     if cmd == "release":
-        return call("POST", "/kbd/release", {})
+        return call("POST", "/kbd/release", _with_transport(args, {}))
     if cmd == "move":
-        return call("POST", "/mouse/move", {"dx": args.dx, "dy": args.dy})
+        return call("POST", "/mouse/move", _with_transport(args, {"dx": args.dx, "dy": args.dy}))
     if cmd == "abs":
-        return call("POST", "/mouse/abs", {
+        return call("POST", "/mouse/abs", _with_transport(args, {
             "x": to_abs_coord(args.x, args.norm), "y": to_abs_coord(args.y, args.norm),
-        })
+        }))
     if cmd == "click":
         payload: dict = {"button": BUTTONS[args.button], "count": args.count}
         if (args.x is None) != (args.y is None):
             raise ValueError("click needs both --x and --y, or neither")
         if args.x is not None:
+            _require_usb_for_abs(args, "click --x/--y")
             payload["x"] = to_abs_coord(args.x, args.norm)
             payload["y"] = to_abs_coord(args.y, args.norm)
-        return call("POST", "/mouse/click", payload)
+        return call("POST", "/mouse/click", _with_transport(args, payload))
     if cmd == "drag":
         seq = drag_sequence(
             to_abs_coord(args.from_x, args.norm), to_abs_coord(args.from_y, args.norm),
             to_abs_coord(args.to_x, args.norm), to_abs_coord(args.to_y, args.norm),
             BUTTONS[args.button], args.steps,
         )
-        return run_drag(call, seq)
+        return run_drag(call, [_with_transport(args, p) for p in seq])
     if cmd == "scroll":
-        return call("POST", "/mouse/scroll", {"wheel": args.wheel, "pan": args.pan})
+        return call("POST", "/mouse/scroll", _with_transport(args, {"wheel": args.wheel, "pan": args.pan}))
     if cmd == "bootsel":
         return call("POST", "/reboot/bootsel", {})
     if cmd == "reboot":

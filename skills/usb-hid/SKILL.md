@@ -1,6 +1,6 @@
 ---
 name: usb-hid
-description: Drive a target through a registered wireless USB HID dongle (Pico 2 W keyboard, mouse and consumer-control over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
+description: Drive a target through a registered wireless HID dongle (Pico 2 W keyboard, mouse and consumer-control over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
 ---
 
 # Wireless USB HID dongle
@@ -9,7 +9,10 @@ The dongle is plugged into the target's USB port and acts as an ordinary
 keyboard, boot mouse, absolute pointer, and Consumer Control device. The
 controller sends it authenticated HTTP/JSON commands over Wi-Fi, either
 directly on the LAN or through an optional relay that the dongle reaches
-with an outbound `wss://` connection. The client
+with an outbound `wss://` connection. Firmware 0.4.0 can also send the same
+keyboard, relative mouse, and consumer input over Bluetooth LE to one of six
+paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts)).
+The client
 and firmware are in [`providers/usb-hid`](../../providers/usb-hid/README.md);
 use `providers/usb-hid/bin/hidctl` from this checkout.
 
@@ -51,7 +54,8 @@ and do not pass it on the command line.
 
 Run `doctor` before you send input. It exits 0 only when every check passes;
 `"ready": true` means the dongle answered an authenticated status request and
-the target has USB mounted. If its `secrets_file` check reports the file
+at least one output is connected; `transports` lists them (`usb`, `ble`) and
+`ble_slot` is the active BLE slot. If its `secrets_file` check reports the file
 missing, without a token, or readable by others, report that
 credential-handoff gap; do not guess the token. Check individual parts with:
 
@@ -61,7 +65,9 @@ hidctl status      # adds Wi-Fi, usb_suspended, queue_depth, events_sent, versio
 ```
 
 `usb_mounted: false` means the dongle is unplugged, the target is off, or
-the target has not enumerated it yet. Input sent in that state is dropped.
+the target has not enumerated it yet. With firmware 0.4.0, input with no
+connected USB or BLE host is refused with HTTP 409 (`no hid transport`,
+`usb not mounted`, or `ble not connected`) instead of being queued.
 
 ## LAN or relay
 
@@ -113,8 +119,54 @@ hidctl bootsel                          # reboot dongle to its USB bootloader (r
 hidctl reboot                           # restart the dongle
 ```
 
+`--transport auto|usb|ble` (global, after a HID subcommand, or
+`$USB_HID_TRANSPORT`) picks the output for `type`, `key`, `consumer`,
+`release`, `move`, `click`, `scroll`, `abs`, and `drag`. Without it the
+firmware uses `auto`: USB when mounted, otherwise the BLE host on the active
+slot. The response names the transport used. `abs`, `drag`, and
+`click --x/--y` are USB-only.
+
 Normalized coordinates cover the target's whole absolute-pointer space. On a
 multi-monitor or scaled target, calibrate them with a screenshot first.
+
+## BLE hosts
+
+The dongle is also a BLE keyboard, relative mouse, and remote with six named
+host slots (`0`..`5`). Each slot advertises as `Pico-HID-<slot>` from its own
+Bluetooth address, so only the host bonded to the selected slot can connect.
+Slot commands work over the LAN and through the relay.
+
+```sh
+hidctl ble slots                                    # active slot, link state, names, paired flags
+hidctl ble pair 0 --name office-tv [--timeout-s 60] # clears slot 0's bond; advertises for pairing
+hidctl ble select office-tv                         # or `select 1`; drops the link and switches
+hidctl --transport ble consumer home                # send to the BLE host even if USB is mounted
+hidctl ble disconnect                               # drop the link; stop advertising
+hidctl ble forget 1                                 # delete the bond and name
+```
+
+- Pairing needs one acceptance on the host: open its Bluetooth settings
+  (Android/Google TV: Remotes & Accessories → Pair; Apple TV: Remotes and
+  Devices → Bluetooth; iPhone/iPad/macOS: Bluetooth), choose
+  `Pico-HID-<slot>`, and confirm. No PIN. The LED double-blinks while the
+  pairing window is open. Ask the human, or use an authorized target-native
+  route, to accept the prompt; the dongle cannot.
+- Any device in range can pair during the window ("Just Works"), so open it
+  only when the intended host is ready, keep `--timeout-s` short, and check
+  with `ble slots` that the slot is `paired` afterwards.
+- `select` of an unpaired slot fails with 409. After `select`, wait for
+  `ble_connected: true` in `status` (usually 1-3 s; a sleeping TV may need to
+  wake) before sending input.
+- One host can be bound to only one slot; pairing it on another slot marks
+  the old slot unpaired. If a host still lists an old `Pico-HID-<slot>`
+  after `ble pair` or `ble forget`, remove that entry on the host first.
+- BLE has no absolute pointer and does not work in BIOS/UEFI or installers;
+  use USB for bootstrap.
+
+LED (useful when a human or camera can see the dongle): rapid double-blink =
+BLE pairing window open; fast blink = joining Wi-Fi; slow blink = Wi-Fi up but
+no USB or BLE host connected; solid with brief flickers = ready, input being
+sent.
 
 ## Observe every effect
 
@@ -146,6 +198,9 @@ or changed setting as done without evidence.
   that the intended field has focus. Typed text goes to whatever has focus.
   Load stored target credentials through their supported secret transport;
   do not put them in chat or shell history.
+- Run `hidctl release` (or `--transport ble release`) before `ble select`
+  or `ble disconnect` when a key may be held, so the old host does not keep
+  it.
 - `bootsel` takes the dongle off the target until it is reflashed or
   replugged. Use it only for an authorized firmware update.
 - For a managed target, record a private
@@ -167,4 +222,7 @@ or changed setting as done without evidence.
 - **Layout:** `type` assumes a US layout on the target. On other layouts,
   use `key` with explicit keys and observe the result.
 - **TVs/media players:** use `consumer` (Home, Back, menu navigation,
-  volume). Pointer support varies.
+  volume). Pointer support varies; over BLE the mouse works on Android/Google
+  TV, webOS, and Tizen, and Apple TV ignores it.
+- **iPhone over BLE** behaves like USB: keyboard and consumer keys work;
+  the pointer needs AssistiveTouch.

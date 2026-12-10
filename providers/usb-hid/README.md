@@ -14,7 +14,13 @@ firmware's `mbedtls_config.h` and pinned roots completed a TLS 1.2 handshake
 with a live Let's Encrypt relay endpoint (4-certificate ECDSA chain: leaf,
 YE1, Root YE, and ISRG Root X2 cross-signed by X1); X1 alone and X2 alone
 each verified it, and an unrelated root and a wrong host name were rejected.
-It has not yet run against a live relay on hardware.
+It has not yet run against a live relay on hardware. **Proposal** — v0.4.0
+adds a BLE HID-over-GATT output (keyboard, relative mouse, consumer control)
+with six named, flash-persisted host slots, remote slot switching
+(`/ble/*`, `hidctl ble ...`), and per-command `transport` selection
+(`auto`/`usb`/`ble`). It compiles and links with Wi-Fi, Mbed TLS, TinyUSB,
+and BTstack together, and the client and static firmware checks are
+unit-tested; it has not run on hardware or paired with a real host yet.
 
 This is an **outer route**. A Raspberry Pi Pico 2 W plugs into the target's USB
 port as an ordinary keyboard, mouse, and consumer-control device. It joins
@@ -22,6 +28,12 @@ port as an ordinary keyboard, mouse, and consumer-control device. It joins
 The target needs no software, network, or prior configuration. This suits
 initial bootstrap and recovery: BIOS/UEFI setup, OS installers, macOS Setup
 Assistant, Windows OOBE, and locked-down or freshly reset devices.
+
+The same dongle can also act as a Bluetooth LE keyboard, mouse, and remote
+for up to six paired hosts (TVs, phones, tablets, computers) and switch
+between them remotely. BLE needs a one-time pairing acceptance on each host
+and does not work in BIOS/UEFI or installers, so USB remains the bootstrap
+route.
 
 The dongle only sends input; it cannot observe anything. Pair it with an
 independent observation route. Once a target-native resident controller is
@@ -38,15 +50,17 @@ controller (hidctl / agent)
 Pico 2 W firmware  (C / Pico SDK + TinyUSB + lwIP, no RTOS)
    │  LAN HTTP server and relay client → dispatch_api_request()
    │  → HID event ring buffer (512 events)
-   │  main loop drains the queue with per-event delays
-   ▼
-USB device: 4 HID interfaces, nothing else
-   itf 0  Boot Keyboard            EP 0x81  (boot protocol, bCountryCode 0x21)
-   itf 1  Boot Relative Mouse      EP 0x82  (boot protocol)
-   itf 2  Absolute Mouse           EP 0x83  (0..32767 on both axes)
-   itf 3  Consumer Control         EP 0x84  (one 16-bit usage, 0x000..0x3FF)
-   ▼
-target host (any OS, firmware setup screen, or installer)
+   │  main loop drains the queue with per-event delays; each event carries a
+   │  transport: usb, ble, or auto (USB when mounted, else the BLE host)
+   ▼                                          ▼
+USB device: 4 HID interfaces, nothing else    BLE HOGP peripheral (BTstack on the CYW43439)
+   itf 0  Boot Keyboard     EP 0x81              Report ID 1  Keyboard (+ LED output)
+   itf 1  Boot Rel. Mouse   EP 0x82              Report ID 2  Relative mouse (buttons, dx, dy, wheel, pan)
+   itf 2  Absolute Mouse    EP 0x83              Report ID 3  Consumer Control (16-bit usage)
+   itf 3  Consumer Control  EP 0x84              + GAP, GATT, Battery (100 %), Device Information
+   ▼                                             6 host slots, one Random Static address each
+target host (any OS, firmware setup,          ▼
+installer)                                    paired TV / phone / tablet / computer
 ```
 
 Design choices:
@@ -61,12 +75,18 @@ Design choices:
   automatic fallback and reconnect. The firmware adds a CYW43439 multicast
   filter for mDNS (`01:00:5e:00:00:fb`) and re-announces every 45 s, so
   `<hostname>.local` keeps resolving after the initial TTL.
-- **Safe on unplug.** Queued events are dropped while USB is unmounted, so
-  stale input is not replayed later. A suspended host is woken with
+- **Safe on unplug.** Queued events for USB are dropped while USB is
+  unmounted, and queued BLE events are dropped when the BLE link drops or the
+  slot changes, so stale input is not replayed later. A suspended host is woken with
   remote-wakeup before input is sent.
 - **One dispatcher.** The LAN HTTP server and the relay client both call
   `dispatch_api_request()`, so both routes run the same handlers against the
   same queue.
+- **BLE slots.** BTstack shares the CYW43439 with Wi-Fi and runs in the
+  same async context as lwIP. Each of six slots advertises from its own
+  deterministic Random Static address, so a host bonded to another slot
+  never sees an address it knows and cannot take the link. See
+  [BLE host slots](#ble-host-slots).
 - **Optional relay.** When `relay_url` is configured, the firmware keeps an
   outbound WebSocket to the relay (see [Relay client](#relay-client)), so the
   dongle is reachable from outside its LAN without inbound ports.
@@ -79,6 +99,9 @@ Files:
 | `firmware/relay_client.c`, `relay_client.h` | Outbound `wss://` relay client: DNS, TLS, WebSocket upgrade and framing, reconnect |
 | `firmware/mbedtls_config.h` | Lean Mbed TLS 3.6 configuration for the relay client |
 | `firmware/usb_descriptors.c` | Device, configuration, report, and string descriptors |
+| `firmware/ble_hid.c`, `ble_hid.h` | BLE HOGP peripheral, six flash-persisted host slots, pairing/selection policy |
+| `firmware/ble_hid.gatt` | GATT profile (GAP, GATT, Battery, Device Information, HID); compiled to `ble_hid_db.h` |
+| `firmware/btstack_config.h` | BTstack configuration (LE peripheral, Secure Connections, CYW43 flow control) |
 | `firmware/tusb_config.h`, `lwipopts.h`, `CMakeLists.txt` | Build configuration |
 | `scripts/init-secrets.py` | Creates/updates the local secrets file (mode `0600`) |
 | `scripts/build-and-flash.py` | Generates the build-local config header, builds, flashes |
@@ -100,8 +123,8 @@ LED; in BOOTSEL mode the LED stays off.
 
 ## Toolchain setup
 
-Required: the Pico SDK (2.x, with the `tinyusb`, `cyw43-driver`, `lwip`, and
-`mbedtls` submodules), the official **Arm GNU Toolchain 14.3.rel1**
+Required: the Pico SDK (2.x, with the `tinyusb`, `cyw43-driver`, `lwip`,
+`mbedtls`, and `btstack` submodules), the official **Arm GNU Toolchain 14.3.rel1**
 (`arm-none-eabi`), CMake, Ninja, and `picotool`.
 
 ```sh
@@ -194,10 +217,13 @@ hold BOOTSEL while plugging the board in.
 
 `--dummy-build` uses placeholder values that include a relay URL, so the
 compile check builds and links the TLS and WebSocket code. The build prints
-the ELF's `text`/`data`/`bss` with `arm-none-eabi-size`. With the relay, a
-v0.3.0 dummy build is about 537 KB of flash (text) and 87 KB of static RAM
-(data + bss); without it, about 410 KB and 71 KB. The 220 KB CYW43439
-Wi-Fi firmware blob is part of `text` in both. A TLS connection also
+the ELF's `text`/`data`/`bss` with `arm-none-eabi-size`. The v0.4.0 dummy
+build (relay, TLS, TinyUSB, and BTstack all linked) reports `text` 655,464
+and `bss` 93,496 bytes; the image is 651,372 bytes of flash (UF2 1,303,552
+bytes) and statically allocated RAM ends 99 KB into the 520 KB SRAM. The
+v0.3.0 build was about 537 KB of `text`; BTstack and the CYW43439 Bluetooth
+firmware add about 118 KB. The 220 KB CYW43439 Wi-Fi firmware blob is part
+of `text`. A TLS connection also
 allocates from the heap: 16 KB receive and 4 KB send record buffers plus the
 handshake working set (an estimate of 25-40 KB in total; not yet measured on
 hardware).
@@ -236,6 +262,65 @@ trusted clock. Chain, signature, and host name checks are enforced. TLS 1.3
 is not enabled (it would need Mbed TLS's PSA core); Caddy, nginx, and Go
 servers accept TLS 1.2.
 
+## BLE host slots
+
+The firmware is a BLE HID-over-GATT peripheral (HOGP) with one composite HID
+service: Report ID 1 keyboard (8 bytes, plus a 1-byte LED output report),
+Report ID 2 relative mouse (5 bytes: buttons, dx, dy, wheel, pan), and
+Report ID 3 consumer control (one 16-bit usage, 0x000..0x3FF). It also
+serves GAP (appearance: keyboard), GATT (database hash), a Battery Service
+fixed at 100 %, and Device Information with the same VID/PID as USB in the
+PnP ID. Absolute pointing is USB-only.
+
+Pairing uses LE Secure Connections with bonding and the `NoInputNoOutput`
+I/O capability ("Just Works"): the host shows a pair/connect prompt, and no
+PIN is typed. Report characteristics require an encrypted link with a
+16-byte key.
+
+**Slots.** There are six slots, `0`..`5`. Each slot stores a name (1-31 of
+`A-Z a-z 0-9 space . _ -`, not all digits), whether it is paired, and the
+bonded host's identity address. Each slot advertises as
+`Pico-HID-<slot>` from its own Random Static address, derived from the
+RP2350 unique board ID and the slot index (top two bits `11`), so the
+addresses are stable across reboots and reflashing. Bonding keys live in
+BTstack's LE Device DB; the slot table maps each bond to its slot.
+
+| Operation | Behavior |
+| --- | --- |
+| `pair <slot> [--name N] [--timeout-s 60]` | Drops any BLE link, deletes the slot's previous bond, makes it the active slot, and advertises discoverably for 1-300 s. The first host to complete pairing is bound to the slot; pairing then ends. On timeout the dongle stops advertising (the slot is unpaired). |
+| `select <slot\|name>` | Requires a paired slot (`409 slot not paired` otherwise). Drops the current link, switches to the slot's address, and advertises for reconnection; only that slot's bonded host can complete a connection. Persists the active slot. Selecting the slot that is already connected does nothing. |
+| `disconnect` | Drops the link and stops advertising until the next `select` or `pair`. After a reboot the active slot advertises again. |
+| `forget <slot\|name>` | Deletes the slot's bond and clears its name. If it is the active slot, the link drops and advertising stops. |
+
+Outside pairing mode, the dongle rejects new pairing requests and
+disconnects any connection that does not encrypt with the active slot's
+bond within 10 s. After a host disconnects (for example a TV going to
+standby), the dongle keeps advertising on the same slot so the host can
+reconnect. A bond made outside pairing mode is deleted.
+
+BTstack keeps one bond per host identity. Pairing a host that is already
+bound to another slot moves it: the other slot is marked unpaired.
+
+**Flash layout** (pico2_w, 4 MiB):
+
+| Range | Use |
+| --- | --- |
+| `0x000000`.. | Firmware image (about 640 KB in v0.4.0) |
+| `0x3FC000`-`0x3FCFFF` | BLE slot table: one 4 KB sector, `PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE` |
+| `0x3FD000`-`0x3FEFFF` | BTstack TLV flash bank (bonds), the SDK default `PICO_FLASH_BANK_STORAGE_OFFSET` |
+| `0x3FF000`-`0x3FFFFF` | Left free by the SDK for RP2350 erratum E10 |
+
+The slot table is one 256-byte record with a magic number, version, length,
+and CRC-32; a record that fails any check loads as six empty slots.
+Compile-time asserts keep the sector below the TLV bank, and at boot the
+firmware refuses to write it if the image would reach it. Writes are
+deferred to the main loop and run through `flash_safe_execute()`, never
+from the BTstack or lwIP context, and are skipped when nothing changed.
+
+`/status` reports `ble_enabled`, `ble_connected` (connected, encrypted, and
+verified as the slot's host), `ble_slot`, `ble_pairing`, and `ble_state`
+(`off`, `idle`, `advertising`, `pairing`, `connected`, `ready`).
+
 ## CLI (`bin/hidctl`)
 
 `bin/hidctl` wraps `scripts/hidctl.py` and needs only Python 3.9+. It finds
@@ -269,6 +354,12 @@ the dongle as follows:
   LAN has failed, the rest of that invocation (for example a `drag`) uses
   the relay, with one note on stderr. Without a relay configuration, `auto`
   is the same as `lan`.
+- **Transport:** `--transport auto|usb|ble`, then `$USB_HID_TRANSPORT`. When
+  set, `type`, `key`, `consumer`, `release`, `move`, `click`, `scroll`,
+  `abs`, and `drag` send it as `"transport"`; otherwise the firmware uses
+  `auto` (USB when mounted, else the connected BLE host). The flag may also
+  follow the subcommand (`hidctl type hi --transport ble`). `abs`, `drag`,
+  and `click --x/--y` refuse `ble` before sending anything.
 
 If no registry is found, `hidctl` uses the default secrets file.
 
@@ -318,6 +409,14 @@ bin/hidctl scroll -3 [--pan 2]
 bin/hidctl release                                # clear queue; release keys, buttons, consumer usage
 bin/hidctl bootsel                                # reboot into the USB bootloader for reflashing
 bin/hidctl reboot
+
+bin/hidctl ble slots                              # six slots, active slot, link and pairing state
+bin/hidctl ble pair 0 --name office-tv            # advertise "Pico-HID-0" for 60 s; accept on the TV
+bin/hidctl ble pair 1 --name iphone-se --timeout-s 120
+bin/hidctl ble select office-tv                   # or a slot number; works through the relay too
+bin/hidctl --transport ble consumer home          # force BLE even while USB is mounted
+bin/hidctl ble disconnect                         # drop the link and stop advertising
+bin/hidctl ble forget 1                           # delete the bond and the name
 ```
 
 Consumer names: `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
@@ -341,7 +440,8 @@ Consumer names: `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
   The SSID, MAC, and board UID are left out. This check is skipped when the
   dongle is unreachable or no token is configured. With firmware 0.3.0 it
   also carries `relay_configured`, `relay_connected`, `relay_state`, and
-  `relay_error`. `checks.health.route` says whether `lan` or `relay`
+  `relay_error`; with 0.4.0, `ble_enabled`, `ble_connected`, `ble_slot`,
+  `ble_pairing`, and `ble_state`. `checks.health.route` says whether `lan` or `relay`
   answered.
 - `checks.relay`: `{"ok": true, "relay_configured": false}` without a
   relay. Otherwise `relay_configured`, `relay_url`, `device_id`,
@@ -351,7 +451,9 @@ Consumer names: `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
   device as connected.
 
 `ok` is true only when every check passes. `ready` is true when the
-authenticated status works and USB is mounted. If the dongle cannot be
+authenticated status works and at least one output is connected;
+`transports` lists them (`["usb"]`, `["ble"]`, or both) and `ble_slot` is
+the active BLE slot. If the dongle cannot be
 resolved, for example when several are registered and none is selected,
 `doctor` prints `{"ok": false, "error": ...}`. In every failure case it exits
 1.
@@ -366,23 +468,41 @@ best-effort button release before it exits with an error.
 Every response is JSON and closes the connection. Except for `GET /health`,
 every endpoint requires `Authorization: Bearer <token>`; the token is compared
 in constant time. Errors use `{"ok": false, "error": "..."}` with status 400
-(bad request), 401 (unauthorized), 404, 413 (request over 2 KiB), or 429
-(queue full).
+(bad request), 401 (unauthorized), 404, 409 (the requested transport or slot
+is not available: `usb not mounted`, `ble not connected`, `no hid transport
+...`, `slot not paired`, `name already used by another slot`), 413 (request
+over 2 KiB), 429 (queue full), or 503 (`ble unavailable`).
+
+Input endpoints accept an optional `"transport": "auto" | "usb" | "ble"`.
+`auto` (the default) uses USB when it is mounted, otherwise the BLE host on
+the active slot. The choice is made when the request is accepted, and the
+response names it (`"transport": "usb"`). If the chosen route has no
+connected host, the request fails with 409 instead of being queued (0.3.0
+accepted and silently dropped input while USB was unmounted).
+`/kbd/release` with `auto` releases on every connected transport and never
+fails for lack of one. `/mouse/abs` and `/mouse/click` with `x`/`y` are
+USB-only: `"transport": "ble"` gets 400 `absolute mouse requires usb
+transport`.
 A `200` response means the event was **queued**, not that the target acted on
 it. Check the effect with a separate observation route.
 
 | Method & path | Body | Effect |
 | --- | --- | --- |
 | `GET /health` | — | `{"ok", "hostname", "version", "usb_mounted"}`; no auth |
-| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error` |
+| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error`, `ble_enabled`, `ble_connected`, `ble_slot`, `ble_pairing`, `ble_state` |
 | `POST /kbd/type` | `{"text": str ≤239, "delay_ms": 4..200 = 12}` | US-ASCII press/release per character; returns `chars`; non-ASCII skipped |
 | `POST /kbd/key` | `{"modifiers": u8, "keys": [≤6 usages], "action": "tap"\|"down"\|"up", "hold_ms": 4..2000 = 20}` | Boot keyboard report |
-| `POST /kbd/release` | `{}` | Clears the queue; sends keyboard, mouse-button, and consumer (`0x0000`) releases |
+| `POST /kbd/release` | `{"transport"?}` | Clears the queue; sends keyboard, mouse-button, and consumer (`0x0000`) releases; returns `usb`/`ble` booleans for where they went |
 | `POST /consumer/key` | `{"usage": 1..0x3FF, "hold_ms": 4..2000 = 40}` | Consumer usage press, hold, release (`0x0000`); returns `usage` |
 | `POST /mouse/move` | `{"dx", "dy", "wheel", "pan", "buttons"?}` | Relative; large deltas split into ±127 steps (≤64); returns `steps` |
 | `POST /mouse/abs` | `{"x": 0..32767, "y": 0..32767, "buttons"?, "wheel"?, "pan"?}` | Absolute pointer; `buttons` updates held-button state |
 | `POST /mouse/click` | `{"button": mask = 1, "count": 1..3, "x"?, "y"?}` | Click; with x and y, moves the absolute pointer first |
 | `POST /mouse/scroll` | `{"wheel": ±127, "pan": ±127}` | Relative wheel/pan |
+| `GET /ble/slots` | — | `{"ok", "enabled", "active_slot", "connected", "pairing", "pairing_remaining_s", "state", "error", "slots": [{"slot", "name", "paired", "active", "addr"}]}`; `addr` is the slot's own BLE address, never the host's |
+| `POST /ble/pair` | `{"slot": 0..5, "name"?: str, "timeout_s": 1..300 = 60}` | Starts pairing on the slot (see [BLE host slots](#ble-host-slots)); returns the slot, `timeout_s`, and `advertising_as` |
+| `POST /ble/select` | `{"slot": 0..5}` or `{"name": str}` | Switches to a paired slot; 404 for an unknown name, 409 if unpaired |
+| `POST /ble/disconnect` | `{}` | Drops the BLE link and stops advertising |
+| `POST /ble/forget` | `{"slot": 0..5}` or `{"name": str}` | Deletes the slot's bond and name |
 | `POST /reboot/bootsel` | `{}` | Reboots into the RP2350 USB bootloader after 200 ms |
 | `POST /reboot` | `{}` | Watchdog reboot after 200 ms |
 
@@ -394,9 +514,10 @@ LShift, `0x04` LAlt, `0x08` LGUI, `0x10`–`0x80` right-hand modifiers).
 
 | Pattern | Meaning |
 | --- | --- |
+| Rapid double-blink, once per second | BLE pairing mode (takes precedence over the others) |
 | Fast blink (150 ms) | Searching for or connecting to a configured Wi-Fi network |
-| Slow blink (900 ms) | Wi-Fi connected; USB host not mounted |
-| Solid on, 40 ms dip on input | Wi-Fi connected and USB HID mounted — ready |
+| Slow blink (900 ms) | Wi-Fi connected; neither a USB host nor a BLE host is connected |
+| Solid on, 40 ms dip on input | Wi-Fi connected and a USB host or a verified BLE host connected — ready |
 | Off | BOOTSEL mode, unpowered, or firmware not running |
 
 ## OS quirks
@@ -421,6 +542,18 @@ LShift, `0x04` LAlt, `0x08` LGUI, `0x10`–`0x80` right-hand modifiers).
 - **TVs and media devices.** Consumer Control (volume, play/pause, Home/Back,
   menu navigation) is the most widely supported input. Pointer support
   varies by device.
+- **BLE pairing on TVs and phones.** Start `ble pair`, then open the host's
+  Bluetooth settings and choose `Pico-HID-<slot>`: Android TV / Google TV
+  (Settings → Remotes & Accessories → Pair), LG webOS and Samsung Tizen
+  (Bluetooth device list), Apple TV (Settings → Remotes and Devices →
+  Bluetooth), iPhone/iPad (Settings → Bluetooth), macOS (System Settings →
+  Bluetooth). Confirm the prompt; no PIN is needed. If a host still lists an
+  old `Pico-HID-<slot>` after `ble pair` or `ble forget`, remove it on the
+  host before pairing again.
+- **BLE input support.** Keyboard and consumer keys work on most TVs, phones,
+  and computers. The BLE mouse works on Android/Google TV, webOS, Tizen,
+  Android, macOS, Windows, Linux, iPadOS, and iPhone with AssistiveTouch on;
+  Apple TV ignores pointers. There is no absolute pointer over BLE.
 
 ## Security
 
@@ -440,6 +573,12 @@ LShift, `0x04` LAlt, `0x08` LGUI, `0x10`–`0x80` right-hand modifiers).
   device and client tokens separate (`init-secrets.py` does), and rotate them
   with `--rotate-relay-tokens` if one leaks. The device token is compiled
   into the UF2.
+- BLE "Just Works" pairing has no protection against an active
+  man-in-the-middle during the pairing window. Any device in radio range can
+  pair while `ble pair` is running, so start it only when the intended host
+  is ready and keep the timeout short. Outside that window, new pairings are
+  refused and only the selected slot's bonded host is accepted. Anyone
+  holding the API token can start pairing.
 - The relay connection is authenticated by TLS against pinned roots and the
   relay host name. Validity dates are not checked (no trusted clock), so an
   expired certificate for the right name and chain is accepted.
@@ -452,7 +591,9 @@ providers/usb-hid/scripts/build-and-flash.py --dummy-build --clean
 (cd providers/usb-hid/relay && npm ci && npm test)
 ```
 
-`bin/check` runs the unit tests. `test_relay_client_host.py` compiles
+`FirmwareBleConfigTests` parses the BLE report map in `ble_hid.c` and checks
+the report sizes, the GATT report references and encryption flags, and the
+slot-sector placement. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
 `firmware/relay_client.c` with the host C compiler, stub lwIP/Pico headers,
 and the SDK's Mbed TLS SHA-1/base64 sources; it is skipped when no compiler
 or Pico SDK is found. The firmware compile check requires the toolchain

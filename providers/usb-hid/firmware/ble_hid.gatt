@@ -1,0 +1,44 @@
+// BLE HID-over-GATT (HOGP) profile for the Pico 2 W wireless HID dongle.
+// Compiled to ble_hid.h by pico_btstack_make_gatt_header() (BTstack compile_gatt.py).
+
+PRIMARY_SERVICE, GAP_SERVICE
+// Device name is served dynamically ("Pico-HID-<slot>").
+CHARACTERISTIC, GAP_DEVICE_NAME, DYNAMIC | READ,
+// GAP Appearance: Keyboard (0x03C1)
+CHARACTERISTIC, GAP_APPEARANCE, READ, C1 03
+// Preferred connection parameters: 15-30 ms interval, latency 0, 4 s supervision timeout
+CHARACTERISTIC, GAP_PERIPHERAL_PREFERRED_CONNECTION_PARAMETERS, READ, 0C 00 18 00 00 00 90 01
+
+PRIMARY_SERVICE, GATT_SERVICE
+CHARACTERISTIC, GATT_DATABASE_HASH, READ,
+
+// Battery Service (fixed 100%) — some hosts (iOS/macOS/TVs) expect it on HID devices.
+#import <battery_service.gatt>
+
+// Device Information Service (manufacturer, model, firmware, PnP ID).
+#import <device_information_service.gatt>
+
+// Human Interface Device 0x1812 (report protocol only, no boot reports).
+PRIMARY_SERVICE, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_PROTOCOL_MODE, DYNAMIC | READ | WRITE_WITHOUT_RESPONSE,
+
+// Report ID 1, Input: Keyboard (modifier, reserved, 6 keycodes)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | NOTIFY | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 1, 1
+
+// Report ID 1, Output: Keyboard LEDs
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | WRITE_WITHOUT_RESPONSE | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 1, 2
+
+// Report ID 2, Input: Relative mouse (buttons, dx, dy, wheel, pan)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | NOTIFY | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 2, 1
+
+// Report ID 3, Input: Consumer Control (16-bit usage)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | NOTIFY | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 3, 1
+
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT_MAP, DYNAMIC | READ,
+// bcdHID 1.11, country code 0, flags: normally connectable (0x02)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_HID_INFORMATION, READ, 11 01 00 02
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_HID_CONTROL_POINT, DYNAMIC | WRITE_WITHOUT_RESPONSE,

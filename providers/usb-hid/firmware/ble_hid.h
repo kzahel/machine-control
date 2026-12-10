@@ -1,0 +1,99 @@
+#ifndef PICO_HID_BLE_HID_H
+#define PICO_HID_BLE_HID_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "generated_config.h"
+
+/* BLE device name is "<prefix>-<slot>", e.g. "Pico-HID-0". */
+#ifndef HID_BLE_NAME_PREFIX
+#define HID_BLE_NAME_PREFIX "Pico-HID"
+#endif
+
+/*
+ * BLE HID-over-GATT peripheral (keyboard + relative mouse + consumer control)
+ * with six named host slots persisted in flash.
+ *
+ * Each slot advertises from its own deterministic Random Static address
+ * (derived from the RP2350 unique board ID and the slot index), so only the
+ * host bonded to the selected slot can reconnect; other bonded hosts do not
+ * see an address they know.
+ *
+ * Threading: every function below may be called from the main loop or from
+ * lwIP/relay callbacks. Each acquires the CYW43 async-context lock (which is
+ * recursive), because BTstack runs inside that async context. Flash writes
+ * are deferred to ble_hid_task(), which must be called from the main loop.
+ */
+
+#define BLE_SLOT_COUNT 6
+#define BLE_SLOT_NAME_MAX 32 /* including the terminating NUL */
+#define BLE_PAIR_TIMEOUT_DEFAULT_S 60
+#define BLE_PAIR_TIMEOUT_MAX_S 300
+
+typedef enum {
+    BLE_HID_OK = 0,
+    BLE_HID_ERR_DISABLED,      /* BLE not initialised (CYW43 init failed) */
+    BLE_HID_ERR_BAD_SLOT,
+    BLE_HID_ERR_BAD_NAME,
+    BLE_HID_ERR_NOT_PAIRED,    /* select of a slot with no bonded host */
+    BLE_HID_ERR_NAME_IN_USE,   /* another slot already has this name */
+} ble_hid_result_t;
+
+typedef struct {
+    char name[BLE_SLOT_NAME_MAX];
+    bool paired;
+    uint8_t peer_addr_type;
+    uint8_t peer_addr[6];
+    uint8_t local_addr[6];     /* this slot's Random Static address (MSB first) */
+} ble_hid_slot_info_t;
+
+/* Call once after cyw43_arch_init*(). Loads slots from flash, registers the
+ * GATT services and powers on the controller. Returns false if BLE is
+ * unavailable; the remaining functions then report BLE_HID_ERR_DISABLED. */
+bool ble_hid_init(void);
+
+/* Main-loop housekeeping: persists slot changes to flash. */
+void ble_hid_task(void);
+
+bool ble_hid_enabled(void);
+/* True when a host on the active slot is connected, encrypted, verified as the
+ * slot's bonded host, and has enabled input report notifications. */
+bool ble_hid_is_connected(void);
+bool ble_hid_is_pairing(void);
+int ble_hid_active_slot(void);
+/* Short state name: "off", "idle", "advertising", "pairing", "connected", "ready". */
+const char *ble_hid_state_name(void);
+/* Last persistence/flash problem (static text), "" when none. */
+const char *ble_hid_last_error(void);
+
+bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out);
+/* Slot index whose name equals `name` (case-sensitive), or -1. */
+int ble_hid_find_slot(const char *name);
+
+ble_hid_result_t ble_hid_select_slot(int slot);
+/* name may be NULL/"" to keep the slot's current name. timeout_s is clamped
+ * to 1..BLE_PAIR_TIMEOUT_MAX_S (0 selects the default). */
+ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t timeout_s);
+ble_hid_result_t ble_hid_disconnect(void);
+ble_hid_result_t ble_hid_forget_slot(int slot);
+
+/* Submit one input report. Returns true when the report was handed to BTstack
+ * for transmission (it is sent at the next can-send-now opportunity), false
+ * when the previous report is still pending; retry later. Reports submitted
+ * while not connected are rejected (false) — check ble_hid_is_connected(). */
+bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]);
+bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan);
+bool ble_hid_send_consumer(uint16_t usage);
+
+/* Keyboard LED state last written by the BLE host (0 when none). */
+uint8_t ble_hid_kbd_leds(void);
+
+/* Writes a JSON object for GET /ble/slots (no trailing newline). Returns the
+ * number of characters written, or a negative value if it did not fit. */
+int ble_hid_slots_json(char *buf, size_t cap);
+
+const char *ble_hid_result_message(ble_hid_result_t r);
+
+#endif /* PICO_HID_BLE_HID_H */

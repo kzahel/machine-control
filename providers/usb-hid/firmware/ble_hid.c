@@ -1,0 +1,1020 @@
+/*
+ * BLE HID-over-GATT peripheral with six named, flash-persisted host slots.
+ *
+ * See ble_hid.h for the API contract. Summary of the design:
+ *
+ * - One composite HID service (Report IDs 1 keyboard, 2 relative mouse,
+ *   3 consumer control) plus GAP, GATT, Battery and Device Information.
+ * - Each slot advertises from its own deterministic Random Static address.
+ *   Bonds live in BTstack's LE Device DB (TLV flash bank); the slot table
+ *   records which bonded host identity belongs to which slot.
+ * - "Just Works" pairing (LE Secure Connections, bonding, no IO) is accepted
+ *   only while a slot is in pairing mode. Outside pairing mode, a connection
+ *   must encrypt with the bond of the selected slot's host or it is dropped.
+ * - The slot table lives in its own 4 KB flash sector directly below the
+ *   BTstack TLV bank and is written with flash_safe_execute() from the main
+ *   loop (never from the BTstack/lwIP async context).
+ */
+
+#include "ble_hid.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "pico/stdlib.h"
+#include "pico/async_context.h"
+#include "pico/cyw43_arch.h"
+#include "pico/flash.h"
+#include "pico/unique_id.h"
+#include "pico/btstack_flash_bank.h"
+#include "hardware/flash.h"
+#include "hardware/regs/addressmap.h"
+
+#include "btstack.h"
+#include "ble/gatt-service/battery_service_server.h"
+#include "ble/gatt-service/device_information_service_server.h"
+#include "ble/gatt-service/hids_device.h"
+
+#include "generated_config.h"
+#include "ble_hid_db.h" /* generated from ble_hid.gatt */
+
+#ifndef HID_USB_VID
+#define HID_USB_VID 0x2E8A
+#endif
+#ifndef HID_USB_PID
+#define HID_USB_PID 0x4010
+#endif
+#ifndef HID_USB_MANUFACTURER
+#define HID_USB_MANUFACTURER "MachineControl"
+#endif
+#ifndef HID_USB_PRODUCT
+#define HID_USB_PRODUCT "Wireless HID Dongle"
+#endif
+#ifndef HID_FW_VERSION_STRING
+#define HID_FW_VERSION_STRING "0.4.0"
+#endif
+#define HID_FW_VERSION_BCD 0x0040
+
+//--------------------------------------------------------------------+
+// HID report map (Report IDs 1..3)
+//--------------------------------------------------------------------+
+#define REPORT_ID_KEYBOARD 1
+#define REPORT_ID_MOUSE    2
+#define REPORT_ID_CONSUMER 3
+
+static const uint8_t hid_report_map[] = {
+    // Keyboard (Report ID 1): modifiers, reserved, 6 keycodes; LED output
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x06,       // Usage (Keyboard)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, REPORT_ID_KEYBOARD,
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0xE0,       //   Usage Minimum (Left Control)
+    0x29, 0xE7,       //   Usage Maximum (Right GUI)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
+    0x75, 0x01,       //   Report Size (1)
+    0x95, 0x08,       //   Report Count (8)
+    0x81, 0x02,       //   Input (Data, Var, Abs) — modifiers
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x08,       //   Report Size (8)
+    0x81, 0x01,       //   Input (Const) — reserved
+    0x05, 0x08,       //   Usage Page (LEDs)
+    0x19, 0x01,       //   Usage Minimum (Num Lock)
+    0x29, 0x05,       //   Usage Maximum (Kana)
+    0x95, 0x05,       //   Report Count (5)
+    0x75, 0x01,       //   Report Size (1)
+    0x91, 0x02,       //   Output (Data, Var, Abs) — LEDs
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x03,       //   Report Size (3)
+    0x91, 0x01,       //   Output (Const) — padding
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00,       //   Usage Minimum (0)
+    0x2A, 0xFF, 0x00, //   Usage Maximum (255)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x95, 0x06,       //   Report Count (6)
+    0x75, 0x08,       //   Report Size (8)
+    0x81, 0x00,       //   Input (Data, Array, Abs) — keycodes
+    0xC0,             // End Collection
+
+    // Relative mouse (Report ID 2): buttons, dx, dy, wheel, pan
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x02,       // Usage (Mouse)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, REPORT_ID_MOUSE,
+    0x09, 0x01,       //   Usage (Pointer)
+    0xA1, 0x00,       //   Collection (Physical)
+    0x05, 0x09,       //     Usage Page (Button)
+    0x19, 0x01,       //     Usage Minimum (1)
+    0x29, 0x05,       //     Usage Maximum (5)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x95, 0x05,       //     Report Count (5)
+    0x75, 0x01,       //     Report Size (1)
+    0x81, 0x02,       //     Input (Data, Var, Abs) — buttons
+    0x95, 0x01,       //     Report Count (1)
+    0x75, 0x03,       //     Report Size (3)
+    0x81, 0x01,       //     Input (Const) — padding
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x09, 0x38,       //     Usage (Wheel)
+    0x15, 0x81,       //     Logical Minimum (-127)
+    0x25, 0x7F,       //     Logical Maximum (127)
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x03,       //     Report Count (3)
+    0x81, 0x06,       //     Input (Data, Var, Rel)
+    0x05, 0x0C,       //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02, //     Usage (AC Pan)
+    0x15, 0x81,       //     Logical Minimum (-127)
+    0x25, 0x7F,       //     Logical Maximum (127)
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data, Var, Rel)
+    0xC0,             //   End Collection
+    0xC0,             // End Collection
+
+    // Consumer Control (Report ID 3): one 16-bit usage 0x000..0x3FF
+    0x05, 0x0C,       // Usage Page (Consumer)
+    0x09, 0x01,       // Usage (Consumer Control)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, REPORT_ID_CONSUMER,
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x03, //   Logical Maximum (0x3FF)
+    0x19, 0x00,       //   Usage Minimum (0)
+    0x2A, 0xFF, 0x03, //   Usage Maximum (0x3FF)
+    0x75, 0x10,       //   Report Size (16)
+    0x95, 0x01,       //   Report Count (1)
+    0x81, 0x00,       //   Input (Data, Array, Abs)
+    0xC0,             // End Collection
+};
+
+// Keyboard input, keyboard LED output, mouse input, consumer input.
+#define HID_REPORT_COUNT 4
+static hids_device_report_t hid_report_storage[HID_REPORT_COUNT];
+
+//--------------------------------------------------------------------+
+// Persistent slot table (one flash page in a dedicated sector)
+//--------------------------------------------------------------------+
+#define SLOT_STORE_MAGIC   0x534C4248u /* "HBLS" little-endian */
+#define SLOT_STORE_VERSION 1u
+
+// Directly below BTstack's TLV flash bank (which on RP2350 A2-capable boards
+// already sits one sector below the end of flash for erratum RP2350-E10).
+#define SLOT_STORE_OFFSET (PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE)
+
+#if PICO_RP2040
+#define SLOT_STORE_READ_BASE XIP_NOCACHE_NOALLOC_BASE
+#else
+#define SLOT_STORE_READ_BASE XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
+#endif
+
+typedef struct {
+    char name[BLE_SLOT_NAME_MAX];
+    uint8_t paired;
+    uint8_t peer_addr_type;
+    uint8_t peer_addr[6];
+} slot_rec_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t length;
+    uint8_t active_slot;
+    uint8_t reserved[3];
+    slot_rec_t slots[BLE_SLOT_COUNT];
+    uint32_t crc32;
+} slot_store_t;
+
+_Static_assert(sizeof(slot_rec_t) == 40, "slot record layout");
+_Static_assert(sizeof(slot_store_t) <= FLASH_PAGE_SIZE, "slot store must fit one flash page");
+_Static_assert(SLOT_STORE_OFFSET % FLASH_SECTOR_SIZE == 0, "slot sector must be sector aligned");
+_Static_assert(SLOT_STORE_OFFSET + FLASH_SECTOR_SIZE <= PICO_FLASH_BANK_STORAGE_OFFSET,
+               "slot sector must not overlap the BTstack TLV flash bank");
+_Static_assert(PICO_FLASH_BANK_STORAGE_OFFSET + PICO_FLASH_BANK_TOTAL_SIZE <= PICO_FLASH_SIZE_BYTES,
+               "BTstack flash bank must fit in flash");
+
+//--------------------------------------------------------------------+
+// State (guarded by the CYW43 async-context lock)
+//--------------------------------------------------------------------+
+typedef enum {
+    ADV_OFF = 0,
+    ADV_RECONNECT,
+    ADV_PAIRING,
+} adv_mode_t;
+
+static bool ble_up = false;
+static bool hci_working = false;
+static bool store_writable = false;
+static slot_store_t store;
+static volatile bool store_dirty = false;
+static absolute_time_t store_retry_at;
+static const char *last_error = "";
+
+static uint8_t slot_addr[BLE_SLOT_COUNT][6];
+static adv_mode_t adv_mode = ADV_OFF;
+static bool pairing = false;
+static absolute_time_t pairing_deadline;
+static btstack_timer_source_t pairing_timer;
+static btstack_timer_source_t verify_timer;
+
+static hci_con_handle_t con_handle = HCI_CON_HANDLE_INVALID;
+static bool con_verified = false;
+static uint8_t kbd_leds = 0;
+
+static bool report_pending = false;
+static uint8_t pending_report_id = 0;
+static uint8_t pending_report[8];
+static uint8_t pending_report_len = 0;
+static absolute_time_t pending_since;
+
+static char device_name[24];
+static uint8_t adv_data[31];
+static uint8_t adv_data_len = 0;
+
+static btstack_packet_callback_registration_t hci_event_cb;
+static btstack_packet_callback_registration_t sm_event_cb;
+
+#define VERIFY_TIMEOUT_MS 10000
+#define REPORT_STALE_MS   500
+
+static inline void ctx_lock(void) {
+    async_context_acquire_lock_blocking(cyw43_arch_async_context());
+}
+
+static inline void ctx_unlock(void) {
+    async_context_release_lock(cyw43_arch_async_context());
+}
+
+//--------------------------------------------------------------------+
+// Helpers
+//--------------------------------------------------------------------+
+static uint32_t crc32_calc(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t store_crc(const slot_store_t *s) {
+    return crc32_calc((const uint8_t *)s, offsetof(slot_store_t, crc32));
+}
+
+static bool valid_name(const char *name) {
+    size_t n = strlen(name);
+    if (n == 0 || n >= BLE_SLOT_NAME_MAX) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_' || c == '.' || c == ' ';
+        if (!ok) return false;
+    }
+    // Purely numeric names would be ambiguous with slot numbers in hidctl.
+    bool all_digits = true;
+    for (size_t i = 0; i < n; i++) {
+        if (name[i] < '0' || name[i] > '9') all_digits = false;
+    }
+    return !all_digits;
+}
+
+// Deterministic Random Static address per slot: FNV-1a 64 over a domain tag,
+// the unique board ID and the slot index. Top two bits set to 0b11.
+static void derive_slot_addr(int slot, uint8_t out[6]) {
+    pico_unique_board_id_t uid;
+    pico_get_unique_board_id(&uid);
+    static const char tag[] = "mc-usb-hid/ble-slot/v1";
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof(tag) - 1; i++) {
+        h ^= (uint8_t)tag[i];
+        h *= 0x100000001b3ull;
+    }
+    for (size_t i = 0; i < PICO_UNIQUE_BOARD_ID_SIZE_BYTES; i++) {
+        h ^= uid.id[i];
+        h *= 0x100000001b3ull;
+    }
+    for (uint32_t salt = 0;; salt++) {
+        uint64_t x = h;
+        x ^= (uint8_t)slot;
+        x *= 0x100000001b3ull;
+        x ^= (uint8_t)salt;
+        x *= 0x100000001b3ull;
+        for (int i = 0; i < 6; i++) out[i] = (uint8_t)(x >> (8 * i));
+        out[0] |= 0xC0;
+        // The 46 random bits must be neither all zero nor all one.
+        bool all_one = (out[0] & 0x3F) == 0x3F, all_zero = (out[0] & 0x3F) == 0;
+        for (int i = 1; i < 6; i++) {
+            all_one = all_one && out[i] == 0xFF;
+            all_zero = all_zero && out[i] == 0x00;
+        }
+        if (!all_one && !all_zero) return;
+    }
+}
+
+static void format_addr(const uint8_t a[6], char out[18]) {
+    snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+//--------------------------------------------------------------------+
+// Flash persistence
+//--------------------------------------------------------------------+
+static void store_defaults(void) {
+    memset(&store, 0, sizeof(store));
+    store.magic = SLOT_STORE_MAGIC;
+    store.version = SLOT_STORE_VERSION;
+    store.length = (uint16_t)sizeof(slot_store_t);
+}
+
+static void store_load(void) {
+    const slot_store_t *flash = (const slot_store_t *)(SLOT_STORE_READ_BASE + SLOT_STORE_OFFSET);
+    slot_store_t tmp;
+    memcpy(&tmp, flash, sizeof(tmp));
+    if (tmp.magic != SLOT_STORE_MAGIC || tmp.version != SLOT_STORE_VERSION ||
+        tmp.length != sizeof(slot_store_t) || tmp.crc32 != store_crc(&tmp)) {
+        store_defaults();
+        return;
+    }
+    store = tmp;
+    if (store.active_slot >= BLE_SLOT_COUNT) store.active_slot = 0;
+    for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+        slot_rec_t *s = &store.slots[i];
+        s->name[BLE_SLOT_NAME_MAX - 1] = '\0';
+        if (s->name[0] && !valid_name(s->name)) s->name[0] = '\0';
+        s->paired = s->paired ? 1 : 0;
+    }
+}
+
+static void store_mark_dirty(void) {
+    store_dirty = true;
+    store_retry_at = get_absolute_time();
+}
+
+typedef struct {
+    const uint8_t *page;
+} flash_write_op_t;
+
+static void flash_write_slot_sector(void *param) {
+    const flash_write_op_t *op = (const flash_write_op_t *)param;
+    flash_range_erase(SLOT_STORE_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(SLOT_STORE_OFFSET, op->page, FLASH_PAGE_SIZE);
+}
+
+void ble_hid_task(void) {
+    if (!ble_up || !store_dirty) return;
+    if (absolute_time_diff_us(get_absolute_time(), store_retry_at) > 0) return;
+    if (!store_writable) {
+        store_dirty = false;
+        return;
+    }
+
+    static uint8_t page[FLASH_PAGE_SIZE] __attribute__((aligned(4)));
+    memset(page, 0xFF, sizeof(page));
+    ctx_lock();
+    store.magic = SLOT_STORE_MAGIC;
+    store.version = SLOT_STORE_VERSION;
+    store.length = (uint16_t)sizeof(slot_store_t);
+    store.crc32 = store_crc(&store);
+    memcpy(page, &store, sizeof(store));
+    store_dirty = false;
+    ctx_unlock();
+
+    const slot_store_t *flash = (const slot_store_t *)(SLOT_STORE_READ_BASE + SLOT_STORE_OFFSET);
+    if (memcmp(flash, page, sizeof(slot_store_t)) == 0) {
+        return; // unchanged
+    }
+
+    flash_write_op_t op = {.page = page};
+    int rc = flash_safe_execute(flash_write_slot_sector, &op, 1000);
+    if (rc != PICO_OK || memcmp(flash, page, sizeof(slot_store_t)) != 0) {
+        last_error = (rc != PICO_OK) ? "slot flash write not permitted" : "slot flash verify failed";
+        // Retry later unless a newer change already re-marked the store.
+        store_dirty = true;
+        store_retry_at = make_timeout_time_ms(5000);
+    } else {
+        last_error = "";
+    }
+}
+
+//--------------------------------------------------------------------+
+// Advertising
+//--------------------------------------------------------------------+
+static void build_adv_data(int slot) {
+    snprintf(device_name, sizeof(device_name), "%s-%d", HID_BLE_NAME_PREFIX, slot);
+    size_t name_len = strlen(device_name);
+    uint8_t pos = 0;
+    // Flags: LE General Discoverable, BR/EDR not supported.
+    adv_data[pos++] = 0x02;
+    adv_data[pos++] = BLUETOOTH_DATA_TYPE_FLAGS;
+    adv_data[pos++] = 0x06;
+    // Complete list of 16-bit service UUIDs: HID (0x1812).
+    adv_data[pos++] = 0x03;
+    adv_data[pos++] = BLUETOOTH_DATA_TYPE_COMPLETE_LIST_OF_16_BIT_SERVICE_CLASS_UUIDS;
+    adv_data[pos++] = 0x12;
+    adv_data[pos++] = 0x18;
+    // Appearance: Keyboard (0x03C1).
+    adv_data[pos++] = 0x03;
+    adv_data[pos++] = BLUETOOTH_DATA_TYPE_APPEARANCE;
+    adv_data[pos++] = 0xC1;
+    adv_data[pos++] = 0x03;
+    // Local name (shortened if it would not fit).
+    size_t room = sizeof(adv_data) - pos - 2;
+    uint8_t type = BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+    if (name_len > room) {
+        name_len = room;
+        type = BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME;
+    }
+    adv_data[pos++] = (uint8_t)(name_len + 1);
+    adv_data[pos++] = type;
+    memcpy(&adv_data[pos], device_name, name_len);
+    pos = (uint8_t)(pos + name_len);
+    adv_data_len = pos;
+}
+
+// Apply adv_mode for the active slot. Only called while not connected.
+static void apply_advertising(void) {
+    gap_advertisements_enable(0);
+    if (adv_mode == ADV_OFF) return;
+
+    int slot = store.active_slot;
+    build_adv_data(slot);
+    // Sets GAP random address mode to static: advertising then uses own
+    // address type "random" with this slot's address.
+    gap_random_address_set(slot_addr[slot]);
+
+    bd_addr_t null_addr;
+    memset(null_addr, 0, sizeof(null_addr));
+    // 20-30 ms connectable undirected advertising for fast (re)connection;
+    // the dongle is USB powered, so power is not a concern.
+    gap_advertisements_set_params(0x0020, 0x0030, 0 /* ADV_IND */, 0, null_addr, 0x07, 0x00);
+    gap_advertisements_set_data(adv_data_len, adv_data);
+    gap_advertisements_enable(1);
+}
+
+static void reset_connection_state(void) {
+    con_handle = HCI_CON_HANDLE_INVALID;
+    con_verified = false;
+    report_pending = false;
+    btstack_run_loop_remove_timer(&verify_timer);
+}
+
+static void stop_pairing_timer(void) {
+    btstack_run_loop_remove_timer(&pairing_timer);
+}
+
+// Disconnect if connected (advertising is re-applied on the disconnection
+// event); otherwise apply the advertising mode immediately.
+static void restart_link(void) {
+    if (con_handle != HCI_CON_HANDLE_INVALID) {
+        gap_advertisements_enable(0);
+        gap_disconnect(con_handle);
+    } else if (hci_working) {
+        apply_advertising();
+    }
+}
+
+static void remove_bond(const slot_rec_t *s) {
+    if (!s->paired) return;
+    bd_addr_t addr;
+    memcpy(addr, s->peer_addr, 6);
+    gap_delete_bonding((bd_addr_type_t)s->peer_addr_type, addr);
+}
+
+//--------------------------------------------------------------------+
+// Timers
+//--------------------------------------------------------------------+
+static void pairing_timeout_handler(btstack_timer_source_t *ts) {
+    (void)ts;
+    if (!pairing) return;
+    pairing = false;
+    adv_mode = store.slots[store.active_slot].paired ? ADV_RECONNECT : ADV_OFF;
+    if (con_handle != HCI_CON_HANDLE_INVALID && !con_verified) {
+        gap_advertisements_enable(0);
+        gap_disconnect(con_handle);
+    } else if (con_handle == HCI_CON_HANDLE_INVALID) {
+        apply_advertising();
+    }
+}
+
+static void verify_timeout_handler(btstack_timer_source_t *ts) {
+    (void)ts;
+    if (con_handle != HCI_CON_HANDLE_INVALID && !con_verified && !pairing) {
+        gap_disconnect(con_handle);
+    }
+}
+
+//--------------------------------------------------------------------+
+// Peer verification and pairing bookkeeping
+//--------------------------------------------------------------------+
+static bool lookup_identity(hci_con_handle_t handle, int *addr_type, uint8_t addr[6]) {
+    int index = sm_le_device_index(handle);
+    if (index < 0) return false;
+    bd_addr_t a;
+    le_device_db_info(index, addr_type, a, NULL);
+    memcpy(addr, a, 6);
+    return true;
+}
+
+static void verify_peer(hci_con_handle_t handle) {
+    if (handle != con_handle || con_verified || pairing) return;
+    const slot_rec_t *s = &store.slots[store.active_slot];
+    int type = 0;
+    uint8_t addr[6];
+    if (s->paired && lookup_identity(handle, &type, addr) &&
+        type == s->peer_addr_type && memcmp(addr, s->peer_addr, 6) == 0) {
+        con_verified = true;
+        btstack_run_loop_remove_timer(&verify_timer);
+        return;
+    }
+    // Encrypted with a bond that does not belong to the selected slot.
+    gap_disconnect(handle);
+}
+
+static void pairing_complete(hci_con_handle_t handle, uint8_t ev_addr_type, const uint8_t ev_addr[6]) {
+    int type = ev_addr_type;
+    uint8_t addr[6];
+    memcpy(addr, ev_addr, 6);
+    lookup_identity(handle, &type, addr);
+
+    int slot = store.active_slot;
+    // BTstack keeps one bond per host identity: pairing the same host on
+    // another slot replaced that slot's keys, so mark it unpaired.
+    for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+        slot_rec_t *o = &store.slots[i];
+        if (i != slot && o->paired && o->peer_addr_type == (uint8_t)type &&
+            memcmp(o->peer_addr, addr, 6) == 0) {
+            o->paired = 0;
+        }
+    }
+    slot_rec_t *s = &store.slots[slot];
+    s->paired = 1;
+    s->peer_addr_type = (uint8_t)type;
+    memcpy(s->peer_addr, addr, 6);
+    if (!s->name[0]) snprintf(s->name, sizeof(s->name), "slot-%d", slot);
+    store_mark_dirty();
+
+    pairing = false;
+    stop_pairing_timer();
+    adv_mode = ADV_RECONNECT;
+    con_verified = true;
+    btstack_run_loop_remove_timer(&verify_timer);
+}
+
+//--------------------------------------------------------------------+
+// BTstack callbacks (run in the async context with the lock held)
+//--------------------------------------------------------------------+
+static uint16_t att_read_callback(hci_con_handle_t handle, uint16_t att_handle, uint16_t offset,
+                                  uint8_t *buffer, uint16_t buffer_size) {
+    (void)handle;
+    if (att_handle == ATT_CHARACTERISTIC_GAP_DEVICE_NAME_01_VALUE_HANDLE) {
+        return att_read_callback_handle_blob((const uint8_t *)device_name, (uint16_t)strlen(device_name),
+                                             offset, buffer, buffer_size);
+    }
+    return 0;
+}
+
+static void send_pending_report(hci_con_handle_t handle) {
+    if (!report_pending || handle != con_handle) return;
+    hids_device_send_input_report_for_id(con_handle, pending_report_id, pending_report, pending_report_len);
+    report_pending = false;
+}
+
+static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
+    (void)channel;
+    (void)size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+
+    switch (hci_event_packet_get_type(packet)) {
+        case BTSTACK_EVENT_STATE:
+            if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
+                hci_working = true;
+                if (con_handle == HCI_CON_HANDLE_INVALID) apply_advertising();
+            } else {
+                hci_working = false;
+            }
+            break;
+
+        case HCI_EVENT_META_GAP:
+            if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE) break;
+            if (gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
+            if (gap_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_SLAVE) break;
+            reset_connection_state();
+            con_handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
+            if (adv_mode == ADV_OFF) {
+                // Raced with disconnect/forget: nobody should be connected.
+                gap_disconnect(con_handle);
+                break;
+            }
+            if (!pairing) {
+                btstack_run_loop_set_timer_handler(&verify_timer, verify_timeout_handler);
+                btstack_run_loop_set_timer(&verify_timer, VERIFY_TIMEOUT_MS);
+                btstack_run_loop_add_timer(&verify_timer);
+            }
+            // Ask the host to encrypt (bonded host) or pair (pairing mode).
+            sm_request_pairing(con_handle);
+            break;
+
+        case HCI_EVENT_DISCONNECTION_COMPLETE:
+            if (hci_event_disconnection_complete_get_connection_handle(packet) != con_handle) break;
+            reset_connection_state();
+            if (hci_working) apply_advertising();
+            break;
+
+        case HCI_EVENT_ENCRYPTION_CHANGE:
+            if (hci_event_encryption_change_get_status(packet) == ERROR_CODE_SUCCESS &&
+                hci_event_encryption_change_get_encryption_enabled(packet)) {
+                verify_peer(hci_event_encryption_change_get_connection_handle(packet));
+            }
+            break;
+
+        case HCI_EVENT_ENCRYPTION_CHANGE_V2:
+            if (hci_event_encryption_change_v2_get_status(packet) == ERROR_CODE_SUCCESS &&
+                hci_event_encryption_change_v2_get_encryption_enabled(packet)) {
+                verify_peer(hci_event_encryption_change_v2_get_connection_handle(packet));
+            }
+            break;
+
+        case SM_EVENT_REENCRYPTION_COMPLETE:
+            if (sm_event_reencryption_complete_get_status(packet) == ERROR_CODE_SUCCESS) {
+                verify_peer(sm_event_reencryption_complete_get_handle(packet));
+            }
+            break;
+
+        case SM_EVENT_JUST_WORKS_REQUEST:
+            if (pairing) {
+                sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
+            } else {
+                sm_bonding_decline(sm_event_just_works_request_get_handle(packet));
+            }
+            break;
+
+        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
+            if (pairing) {
+                sm_numeric_comparison_confirm(sm_event_numeric_comparison_request_get_handle(packet));
+            } else {
+                sm_bonding_decline(sm_event_numeric_comparison_request_get_handle(packet));
+            }
+            break;
+
+        case SM_EVENT_PAIRING_COMPLETE: {
+            hci_con_handle_t handle = sm_event_pairing_complete_get_handle(packet);
+            if (handle != con_handle) break;
+            if (sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
+            bd_addr_t addr;
+            sm_event_pairing_complete_get_address(packet, addr);
+            if (pairing) {
+                pairing_complete(handle, sm_event_pairing_complete_get_addr_type(packet), addr);
+            } else {
+                // A bond outside pairing mode belongs to no slot: drop it.
+                int type = sm_event_pairing_complete_get_addr_type(packet);
+                uint8_t id_addr[6];
+                memcpy(id_addr, addr, 6);
+                lookup_identity(handle, &type, id_addr);
+                bool owned = false;
+                for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+                    const slot_rec_t *o = &store.slots[i];
+                    if (o->paired && o->peer_addr_type == (uint8_t)type && memcmp(o->peer_addr, id_addr, 6) == 0) {
+                        owned = true;
+                    }
+                }
+                if (!owned) {
+                    bd_addr_t del;
+                    memcpy(del, id_addr, 6);
+                    gap_delete_bonding((bd_addr_type_t)type, del);
+                }
+                gap_disconnect(handle);
+            }
+            break;
+        }
+
+        case HCI_EVENT_HIDS_META:
+            switch (hci_event_hids_meta_get_subevent_code(packet)) {
+                case HIDS_SUBEVENT_CAN_SEND_NOW:
+                    send_pending_report(hids_subevent_can_send_now_get_con_handle(packet));
+                    break;
+                case HIDS_SUBEVENT_SET_REPORT:
+                    if (hids_subevent_set_report_get_report_id(packet) == REPORT_ID_KEYBOARD &&
+                        hids_subevent_set_report_get_report_type(packet) == HID_REPORT_TYPE_OUTPUT &&
+                        hids_subevent_set_report_get_report_length(packet) >= 1) {
+                        kbd_leds = hids_subevent_set_report_get_report_data(packet)[0];
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+//--------------------------------------------------------------------+
+// Public API
+//--------------------------------------------------------------------+
+bool ble_hid_init(void) {
+    if (ble_up) return true;
+
+    for (int i = 0; i < BLE_SLOT_COUNT; i++) derive_slot_addr(i, slot_addr[i]);
+
+    store_load();
+    extern char __flash_binary_end;
+    uintptr_t binary_end = (uintptr_t)&__flash_binary_end - XIP_BASE;
+    store_writable = binary_end <= SLOT_STORE_OFFSET;
+    if (!store_writable) last_error = "firmware image overlaps slot flash sector";
+
+    ctx_lock();
+    l2cap_init();
+    sm_init();
+    sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
+    sm_set_authentication_requirements(SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING);
+
+    att_server_init(profile_data, att_read_callback, NULL);
+    battery_service_server_init(100);
+    device_information_service_server_init();
+    device_information_service_server_set_manufacturer_name(HID_USB_MANUFACTURER);
+    device_information_service_server_set_model_number(HID_USB_PRODUCT);
+    device_information_service_server_set_firmware_revision(HID_FW_VERSION_STRING);
+    // Vendor ID source 0x02 = USB Implementer's Forum (same VID/PID as USB).
+    device_information_service_server_set_pnp_id(0x02, HID_USB_VID, HID_USB_PID, HID_FW_VERSION_BCD);
+    hids_device_init_with_storage(0, hid_report_map, sizeof(hid_report_map),
+                                  HID_REPORT_COUNT, hid_report_storage);
+
+    hci_event_cb.callback = &packet_handler;
+    hci_add_event_handler(&hci_event_cb);
+    sm_event_cb.callback = &packet_handler;
+    sm_add_event_handler(&sm_event_cb);
+    hids_device_register_packet_handler(packet_handler);
+
+    btstack_run_loop_set_timer_handler(&pairing_timer, pairing_timeout_handler);
+    btstack_run_loop_set_timer_handler(&verify_timer, verify_timeout_handler);
+
+    build_adv_data(store.active_slot);
+    adv_mode = store.slots[store.active_slot].paired ? ADV_RECONNECT : ADV_OFF;
+    ble_up = true;
+    hci_power_control(HCI_POWER_ON);
+    ctx_unlock();
+    return true;
+}
+
+bool ble_hid_enabled(void) {
+    return ble_up;
+}
+
+bool ble_hid_is_connected(void) {
+    if (!ble_up) return false;
+    ctx_lock();
+    bool r = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
+    ctx_unlock();
+    return r;
+}
+
+bool ble_hid_is_pairing(void) {
+    return ble_up && pairing;
+}
+
+int ble_hid_active_slot(void) {
+    return ble_up ? (int)store.active_slot : -1;
+}
+
+const char *ble_hid_state_name(void) {
+    if (!ble_up) return "off";
+    const char *s;
+    ctx_lock();
+    if (con_handle != HCI_CON_HANDLE_INVALID) {
+        s = con_verified ? "ready" : "connected";
+    } else if (pairing) {
+        s = "pairing";
+    } else if (adv_mode != ADV_OFF) {
+        s = "advertising";
+    } else {
+        s = "idle";
+    }
+    ctx_unlock();
+    return s;
+}
+
+const char *ble_hid_last_error(void) {
+    return last_error;
+}
+
+bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) {
+    if (slot < 0 || slot >= BLE_SLOT_COUNT || !out) return false;
+    ctx_lock();
+    const slot_rec_t *s = &store.slots[slot];
+    memcpy(out->name, s->name, sizeof(out->name));
+    out->paired = s->paired != 0;
+    out->peer_addr_type = s->peer_addr_type;
+    memcpy(out->peer_addr, s->peer_addr, 6);
+    memcpy(out->local_addr, slot_addr[slot], 6);
+    ctx_unlock();
+    return true;
+}
+
+int ble_hid_find_slot(const char *name) {
+    if (!name || !name[0]) return -1;
+    int found = -1;
+    ctx_lock();
+    for (int i = 0; i < BLE_SLOT_COUNT && found < 0; i++) {
+        if (store.slots[i].name[0] && strcmp(store.slots[i].name, name) == 0) found = i;
+    }
+    ctx_unlock();
+    return found;
+}
+
+ble_hid_result_t ble_hid_select_slot(int slot) {
+    if (!ble_up) return BLE_HID_ERR_DISABLED;
+    if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_ERR_BAD_SLOT;
+    ble_hid_result_t r = BLE_HID_OK;
+    ctx_lock();
+    if (!store.slots[slot].paired) {
+        r = BLE_HID_ERR_NOT_PAIRED;
+    } else if (slot == store.active_slot && !pairing && con_handle != HCI_CON_HANDLE_INVALID) {
+        // Already on this slot with a live link: nothing to do.
+    } else {
+        pairing = false;
+        stop_pairing_timer();
+        if (store.active_slot != slot) {
+            store.active_slot = (uint8_t)slot;
+            store_mark_dirty();
+        }
+        adv_mode = ADV_RECONNECT;
+        restart_link();
+    }
+    ctx_unlock();
+    return r;
+}
+
+ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t timeout_s) {
+    if (!ble_up) return BLE_HID_ERR_DISABLED;
+    if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_ERR_BAD_SLOT;
+    if (name && name[0] && !valid_name(name)) return BLE_HID_ERR_BAD_NAME;
+    if (timeout_s == 0) timeout_s = BLE_PAIR_TIMEOUT_DEFAULT_S;
+    if (timeout_s > BLE_PAIR_TIMEOUT_MAX_S) timeout_s = BLE_PAIR_TIMEOUT_MAX_S;
+
+    ble_hid_result_t r = BLE_HID_OK;
+    ctx_lock();
+    if (name && name[0]) {
+        for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+            if (i != slot && strcmp(store.slots[i].name, name) == 0) r = BLE_HID_ERR_NAME_IN_USE;
+        }
+    }
+    if (r == BLE_HID_OK) {
+        slot_rec_t *s = &store.slots[slot];
+        // Drop the link first so the old host's bond is not in use.
+        if (con_handle != HCI_CON_HANDLE_INVALID) {
+            gap_advertisements_enable(0);
+            gap_disconnect(con_handle);
+        }
+        remove_bond(s);
+        s->paired = 0;
+        s->peer_addr_type = 0;
+        memset(s->peer_addr, 0, sizeof(s->peer_addr));
+        if (name && name[0]) snprintf(s->name, sizeof(s->name), "%s", name);
+        store.active_slot = (uint8_t)slot;
+        store_mark_dirty();
+
+        pairing = true;
+        pairing_deadline = make_timeout_time_ms(timeout_s * 1000u);
+        stop_pairing_timer();
+        btstack_run_loop_set_timer(&pairing_timer, timeout_s * 1000u);
+        btstack_run_loop_add_timer(&pairing_timer);
+        adv_mode = ADV_PAIRING;
+        if (con_handle == HCI_CON_HANDLE_INVALID && hci_working) apply_advertising();
+    }
+    ctx_unlock();
+    return r;
+}
+
+ble_hid_result_t ble_hid_disconnect(void) {
+    if (!ble_up) return BLE_HID_ERR_DISABLED;
+    ctx_lock();
+    pairing = false;
+    stop_pairing_timer();
+    adv_mode = ADV_OFF;
+    gap_advertisements_enable(0);
+    if (con_handle != HCI_CON_HANDLE_INVALID) gap_disconnect(con_handle);
+    ctx_unlock();
+    return BLE_HID_OK;
+}
+
+ble_hid_result_t ble_hid_forget_slot(int slot) {
+    if (!ble_up) return BLE_HID_ERR_DISABLED;
+    if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_ERR_BAD_SLOT;
+    ctx_lock();
+    slot_rec_t *s = &store.slots[slot];
+    if (slot == store.active_slot) {
+        pairing = false;
+        stop_pairing_timer();
+        adv_mode = ADV_OFF;
+        gap_advertisements_enable(0);
+        if (con_handle != HCI_CON_HANDLE_INVALID) gap_disconnect(con_handle);
+    }
+    remove_bond(s);
+    memset(s, 0, sizeof(*s));
+    store_mark_dirty();
+    ctx_unlock();
+    return BLE_HID_OK;
+}
+
+static bool submit_report(uint8_t report_id, const uint8_t *data, uint8_t len) {
+    if (!ble_up) return false;
+    bool ok = false;
+    ctx_lock();
+    if (con_handle != HCI_CON_HANDLE_INVALID && con_verified) {
+        if (report_pending && absolute_time_diff_us(pending_since, get_absolute_time()) > REPORT_STALE_MS * 1000) {
+            report_pending = false; // can-send-now never arrived; drop the stale report
+        }
+        if (!report_pending) {
+            pending_report_id = report_id;
+            memcpy(pending_report, data, len);
+            pending_report_len = len;
+            pending_since = get_absolute_time();
+            report_pending = true;
+            hids_device_request_can_send_now_event(con_handle);
+            ok = true;
+        }
+    }
+    ctx_unlock();
+    return ok;
+}
+
+bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]) {
+    uint8_t r[8] = {modifiers, 0, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5]};
+    return submit_report(REPORT_ID_KEYBOARD, r, sizeof(r));
+}
+
+bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan) {
+    uint8_t r[5] = {(uint8_t)(buttons & 0x1F), (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel, (uint8_t)pan};
+    return submit_report(REPORT_ID_MOUSE, r, sizeof(r));
+}
+
+bool ble_hid_send_consumer(uint16_t usage) {
+    uint8_t r[2] = {(uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
+    return submit_report(REPORT_ID_CONSUMER, r, sizeof(r));
+}
+
+uint8_t ble_hid_kbd_leds(void) {
+    return kbd_leds;
+}
+
+int ble_hid_slots_json(char *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+    if (!ble_up) {
+        int n = snprintf(buf, cap,
+                         "{\"ok\":true,\"enabled\":false,\"active_slot\":-1,\"connected\":false,"
+                         "\"pairing\":false,\"state\":\"off\",\"slots\":[]}");
+        return (n < 0 || (size_t)n >= cap) ? -1 : n;
+    }
+    const char *state = ble_hid_state_name();
+    ctx_lock();
+    bool connected = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
+    uint32_t remaining_s = 0;
+    if (pairing) {
+        int64_t us = absolute_time_diff_us(get_absolute_time(), pairing_deadline);
+        remaining_s = us > 0 ? (uint32_t)((us + 999999) / 1000000) : 0;
+    }
+    size_t pos = 0;
+    int n = snprintf(buf, cap,
+                     "{\"ok\":true,\"enabled\":true,\"active_slot\":%u,\"connected\":%s,"
+                     "\"pairing\":%s,\"pairing_remaining_s\":%lu,\"state\":\"%s\",\"error\":\"%s\",\"slots\":[",
+                     (unsigned)store.active_slot, connected ? "true" : "false",
+                     pairing ? "true" : "false", (unsigned long)remaining_s, state, last_error);
+    if (n < 0 || (size_t)n >= cap) {
+        ctx_unlock();
+        return -1;
+    }
+    pos = (size_t)n;
+    for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+        char addr[18];
+        format_addr(slot_addr[i], addr);
+        // Names are restricted to [A-Za-z0-9 ._-], so they need no JSON escaping.
+        n = snprintf(buf + pos, cap - pos, "%s{\"slot\":%d,\"name\":\"%s\",\"paired\":%s,\"active\":%s,\"addr\":\"%s\"}",
+                     i ? "," : "", i, store.slots[i].name, store.slots[i].paired ? "true" : "false",
+                     i == store.active_slot ? "true" : "false", addr);
+        if (n < 0 || (size_t)n >= cap - pos) {
+            ctx_unlock();
+            return -1;
+        }
+        pos += (size_t)n;
+    }
+    ctx_unlock();
+    n = snprintf(buf + pos, cap - pos, "]}");
+    if (n < 0 || (size_t)n >= cap - pos) return -1;
+    return (int)(pos + (size_t)n);
+}
+
+const char *ble_hid_result_message(ble_hid_result_t r) {
+    switch (r) {
+        case BLE_HID_OK:              return "ok";
+        case BLE_HID_ERR_DISABLED:    return "ble unavailable";
+        case BLE_HID_ERR_BAD_SLOT:    return "slot out of range (0-5)";
+        case BLE_HID_ERR_BAD_NAME:    return "invalid name (1-31 of A-Z a-z 0-9 space . _ -, not all digits)";
+        case BLE_HID_ERR_NOT_PAIRED:  return "slot not paired";
+        case BLE_HID_ERR_NAME_IN_USE: return "name already used by another slot";
+        default:                      return "error";
+    }
+}

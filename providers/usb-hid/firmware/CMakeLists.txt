@@ -16,6 +16,7 @@ add_executable(pico_wireless_hid
     main.c
     relay_client.c
     usb_descriptors.c
+    ble_hid.c
 )
 
 target_include_directories(pico_wireless_hid PRIVATE
@@ -27,6 +28,7 @@ target_link_libraries(pico_wireless_hid
     pico_stdlib
     pico_unique_id
     pico_rand
+    pico_flash
     pico_cyw43_arch_lwip_threadsafe_background
     pico_lwip_mdns
     # Outbound wss:// relay client (lwIP altcp_tls over Mbed TLS; config in
@@ -34,9 +36,20 @@ target_link_libraries(pico_wireless_hid
     # relay is not configured.
     pico_lwip_mbedtls
     pico_mbedtls
+    # BLE HID-over-GATT peripheral (btstack_config.h) sharing the CYW43439
+    # with Wi-Fi; bonds live in BTstack's TLV flash bank.
+    pico_btstack_ble
+    pico_btstack_cyw43
     hardware_watchdog
     tinyusb_device
 )
+
+# GATT database. The profile is compiled under a distinct name (ble_hid_db.h)
+# so the generated header does not shadow the ble_hid.h API header.
+configure_file(${CMAKE_CURRENT_LIST_DIR}/ble_hid.gatt
+               ${CMAKE_CURRENT_BINARY_DIR}/gatt/ble_hid_db.gatt COPYONLY)
+pico_btstack_make_gatt_header(pico_wireless_hid PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/gatt/ble_hid_db.gatt)
 
 # Pure USB HID only — no USB CDC or mass-storage interface on target hosts.
 pico_enable_stdio_usb(pico_wireless_hid 0)

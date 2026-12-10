@@ -314,6 +314,162 @@ class DispatchPayloadTests(unittest.TestCase):
         self.assertEqual(self.run_cmd("reboot"), [("POST", "/reboot", {})])
 
 
+class TransportFlagTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("USB_HID_TRANSPORT", None)
+
+    def run_cmd(self, *argv: str) -> list[tuple]:
+        calls = []
+        args = hidctl.build_parser().parse_args(list(argv))
+        hidctl.dispatch(args, lambda m, p, b: calls.append((m, p, b)) or {"ok": True})
+        return calls
+
+    def test_default_omits_transport(self) -> None:
+        for argv in (("type", "hi"), ("key", "enter"), ("consumer", "home"), ("release",),
+                     ("move", "1", "2"), ("scroll", "-3"), ("click",), ("abs", "1", "2")):
+            with self.subTest(argv=argv):
+                for _, _, body in self.run_cmd(*argv):
+                    self.assertNotIn("transport", body)
+
+    def test_global_transport_added_to_hid_commands(self) -> None:
+        cases = {
+            ("type", "hi"): ("/kbd/type", {"text": "hi", "delay_ms": 12, "transport": "ble"}),
+            ("key", "enter"): ("/kbd/key", {"modifiers": 0, "keys": [0x28], "action": "tap",
+                                            "hold_ms": 20, "transport": "ble"}),
+            ("consumer", "home"): ("/consumer/key", {"usage": 0x0223, "hold_ms": 40, "transport": "ble"}),
+            ("release",): ("/kbd/release", {"transport": "ble"}),
+            ("move", "5", "-5"): ("/mouse/move", {"dx": 5, "dy": -5, "transport": "ble"}),
+            ("scroll", "-3", "--pan", "1"): ("/mouse/scroll", {"wheel": -3, "pan": 1, "transport": "ble"}),
+            ("click", "--button", "right"): ("/mouse/click", {"button": 2, "count": 1, "transport": "ble"}),
+        }
+        for argv, (path, body) in cases.items():
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cmd("--transport", "ble", *argv), [("POST", path, body)])
+
+    def test_explicit_auto_is_sent(self) -> None:
+        self.assertEqual(self.run_cmd("--transport", "auto", "type", "a"),
+                         [("POST", "/kbd/type", {"text": "a", "delay_ms": 12, "transport": "auto"})])
+
+    def test_subcommand_flag_and_override(self) -> None:
+        self.assertEqual(self.run_cmd("type", "a", "--transport", "usb")[0][2]["transport"], "usb")
+        self.assertEqual(self.run_cmd("--transport", "usb", "move", "1", "1", "--transport", "ble")[0][2]["transport"],
+                         "ble")
+        # The global value survives when the subcommand does not repeat it.
+        self.assertEqual(self.run_cmd("--transport", "usb", "consumer", "mute")[0][2]["transport"], "usb")
+
+    def test_env_default(self) -> None:
+        os.environ["USB_HID_TRANSPORT"] = "ble"
+        self.assertEqual(self.run_cmd("key", "esc")[0][2]["transport"], "ble")
+        os.environ["USB_HID_TRANSPORT"] = "bogus"
+        with self.assertRaises(ValueError):
+            self.run_cmd("key", "esc")
+
+    def test_invalid_choice_rejected_by_parser(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hidctl.build_parser().parse_args(["--transport", "bluetooth", "type", "x"])
+
+    def test_absolute_commands_refuse_ble(self) -> None:
+        for argv in (("abs", "1", "2"), ("click", "--x", "1", "--y", "2"),
+                     ("drag", "--from-x", "0", "--from-y", "0", "--to-x", "9", "--to-y", "9")):
+            with self.subTest(argv=argv):
+                calls = []
+                args = hidctl.build_parser().parse_args(["--transport", "ble", *argv])
+                with self.assertRaisesRegex(ValueError, "only exists on USB"):
+                    hidctl.dispatch(args, lambda m, p, b: calls.append((m, p, b)) or {"ok": True})
+                self.assertEqual(calls, [])
+
+    def test_absolute_commands_carry_usb(self) -> None:
+        self.assertEqual(self.run_cmd("--transport", "usb", "abs", "1", "2"),
+                         [("POST", "/mouse/abs", {"x": 1, "y": 2, "transport": "usb"})])
+        drag = self.run_cmd("--transport", "usb", "drag", "--from-x", "0", "--from-y", "0",
+                            "--to-x", "9", "--to-y", "9", "--steps", "2")
+        self.assertEqual(len(drag), 5)
+        self.assertTrue(all(body["transport"] == "usb" for _, _, body in drag))
+
+    def test_drag_failure_release_keeps_transport(self) -> None:
+        calls = []
+
+        def call(method, path, body):
+            calls.append(body)
+            if len(calls) == 3:
+                raise hidctl.HidctlError("boom")
+            return {"ok": True}
+
+        seq = [dict(p, transport="usb") for p in hidctl.drag_sequence(0, 0, 10, 10, 1, 4)]
+        with self.assertRaises(hidctl.HidctlError):
+            hidctl.run_drag(call, seq)
+        self.assertEqual(calls[-1]["buttons"], 0)
+        self.assertEqual(calls[-1]["transport"], "usb")
+
+
+class BleCommandTests(unittest.TestCase):
+    def run_cmd(self, *argv: str) -> list[tuple]:
+        calls = []
+        args = hidctl.build_parser().parse_args(list(argv))
+        hidctl.dispatch(args, lambda m, p, b: calls.append((m, p, b)) or {"ok": True})
+        return calls
+
+    def test_slots(self) -> None:
+        self.assertEqual(self.run_cmd("ble", "slots"), [("GET", "/ble/slots", None)])
+
+    def test_pair_payloads(self) -> None:
+        self.assertEqual(self.run_cmd("ble", "pair", "0"),
+                         [("POST", "/ble/pair", {"slot": 0, "timeout_s": 60})])
+        self.assertEqual(self.run_cmd("ble", "pair", "5", "--name", "office-tv", "--timeout-s", "120"),
+                         [("POST", "/ble/pair", {"slot": 5, "timeout_s": 120, "name": "office-tv"})])
+        self.assertEqual(self.run_cmd("ble", "pair", "2", "--name", "Living Room.TV_2")[0][2]["name"],
+                         "Living Room.TV_2")
+
+    def test_pair_validation(self) -> None:
+        bad = (
+            ("ble", "pair", "6"),
+            ("ble", "pair", "-1"),
+            ("ble", "pair", "tv"),
+            ("ble", "pair", "0", "--timeout-s", "0"),
+            ("ble", "pair", "0", "--timeout-s", "301"),
+            ("ble", "pair", "0", "--name", "bad/name"),
+            ("ble", "pair", "0", "--name", "\"quoted\""),
+            ("ble", "pair", "0", "--name", "123"),
+            ("ble", "pair", "0", "--name", "x" * 32),
+            ("ble", "pair", "0", "--name", ""),
+        )
+        for argv in bad:
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                self.run_cmd(*argv)
+
+    def test_select_by_slot_or_name(self) -> None:
+        self.assertEqual(self.run_cmd("ble", "select", "3"), [("POST", "/ble/select", {"slot": 3})])
+        self.assertEqual(self.run_cmd("ble", "select", "office-tv"),
+                         [("POST", "/ble/select", {"name": "office-tv"})])
+        for value in ("6", "-2", "no/slash", "x" * 32):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.run_cmd("ble", "select", value)
+
+    def test_disconnect_and_forget(self) -> None:
+        self.assertEqual(self.run_cmd("ble", "disconnect"), [("POST", "/ble/disconnect", {})])
+        self.assertEqual(self.run_cmd("ble", "forget", "1"), [("POST", "/ble/forget", {"slot": 1})])
+        self.assertEqual(self.run_cmd("ble", "forget", "iphone-se"),
+                         [("POST", "/ble/forget", {"name": "iphone-se"})])
+
+    def test_ble_requires_subcommand(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hidctl.build_parser().parse_args(["ble"])
+
+    def test_transport_flag_not_sent_for_ble_commands(self) -> None:
+        self.assertEqual(self.run_cmd("--transport", "ble", "ble", "select", "0"),
+                         [("POST", "/ble/select", {"slot": 0})])
+
+    def test_helpers(self) -> None:
+        self.assertEqual(hidctl.parse_ble_slot(" 4 "), 4)
+        self.assertEqual(hidctl.ble_slot_selector("+1"), {"slot": 1})
+        self.assertEqual(hidctl.validate_ble_name("tv 2"), "tv 2")
+        with self.assertRaises(ValueError):
+            hidctl.parse_ble_slot("1.5")
+
+
 class RegistryDiscoveryTests(TempWorld):
     def test_registry_env_and_explicit(self) -> None:
         reg = self.write_registry([])
@@ -607,6 +763,35 @@ class DoctorTests(TempWorld):
         self.assertEqual(calls, ["/health"])
         self.assertFalse(report["ready"])
 
+    def test_ready_over_ble_only(self) -> None:
+        status = dict(self.STATUS, usb_mounted=False, ble_enabled=True, ble_connected=True,
+                      ble_slot=2, ble_pairing=False, ble_state="ready")
+        call, _ = self.fake_call({"ok": True, "usb_mounted": False}, status)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["transports"], ["ble"])
+        self.assertEqual(report["ble_slot"], 2)
+        st = report["checks"]["status"]
+        self.assertTrue(st["ble_connected"])
+        self.assertEqual(st["ble_slot"], 2)
+        self.assertEqual(st["ble_state"], "ready")
+        self.assert_clean(report)
+
+    def test_not_ready_without_usb_or_ble(self) -> None:
+        status = dict(self.STATUS, usb_mounted=False, ble_enabled=True, ble_connected=False,
+                      ble_slot=0, ble_pairing=True, ble_state="pairing")
+        call, _ = self.fake_call({"ok": True, "usb_mounted": False}, status)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertFalse(report["ready"])
+        self.assertEqual(report["transports"], [])
+        self.assertTrue(report["checks"]["status"]["ble_pairing"])
+
+    def test_both_transports_listed(self) -> None:
+        status = dict(self.STATUS, ble_connected=True, ble_slot=1)
+        call, _ = self.fake_call({"ok": True, "usb_mounted": True}, status)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertEqual(report["transports"], ["usb", "ble"])
+
     def test_cli_doctor_prints_clean_json(self) -> None:
         d = self.dongle()
         out, err = io.StringIO(), io.StringIO()
@@ -685,7 +870,8 @@ class RelayRoutingTests(TempWorld):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch.dict(os.environ, {}, clear=False):
-            for key in ("USB_HID_REGISTRY", "USB_HID_DONGLE", "USB_HID_SECRETS_FILE", "USB_HID_VIA"):
+            for key in ("USB_HID_REGISTRY", "USB_HID_DONGLE", "USB_HID_SECRETS_FILE", "USB_HID_VIA",
+                        "USB_HID_TRANSPORT"):
                 os.environ.pop(key, None)
             rc = hidctl.main(list(argv))
         return rc, out.getvalue(), err.getvalue()
@@ -911,6 +1097,118 @@ class RelayRoutingTests(TempWorld):
         self.assertEqual(hidctl.check_relay(d, None), {"ok": True, "relay_configured": False})
 
 
+class BleEndToEndTests(TempWorld):
+    """hidctl ble/transport commands against a loopback HTTP server."""
+
+    SLOTS = {
+        "ok": True, "enabled": True, "active_slot": 1, "connected": True, "pairing": False,
+        "state": "ready", "slots": [
+            {"slot": i, "name": n, "paired": bool(n), "active": i == 1, "addr": f"c{i}:00:00:00:00:0{i}"}
+            for i, n in enumerate(["office-tv", "iphone-se", "", "", "", ""])
+        ],
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.servers: list[FakeServer] = []
+
+    def tearDown(self) -> None:
+        for server in self.servers:
+            server.close()
+        super().tearDown()
+
+    def server(self, routes: dict | None = None, default: tuple = (200, {"ok": True})) -> FakeServer:
+        s = FakeServer(routes, default)
+        self.servers.append(s)
+        return s
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("USB_HID_REGISTRY", "USB_HID_DONGLE", "USB_HID_SECRETS_FILE", "USB_HID_VIA",
+                        "USB_HID_TRANSPORT"):
+                os.environ.pop(key, None)
+            rc = hidctl.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def assert_no_tokens(self, text: str) -> None:
+        for secret in (FAKE_TOKEN, FAKE_RELAY_CLIENT_TOKEN, FAKE_RELAY_DEVICE_TOKEN, FAKE_WIFI_PASSWORD):
+            self.assertNotIn(secret, text)
+
+    def lan_args(self, lan: FakeServer) -> list[str]:
+        return ["--secrets", str(self.write_secrets()), "--host", "127.0.0.1", "--port", str(lan.port)]
+
+    def test_slots_over_lan(self) -> None:
+        lan = self.server({("GET", "/ble/slots"): (200, self.SLOTS)})
+        rc, out, err = self.run_cli(*self.lan_args(lan), "ble", "slots")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["slots"][0]["name"], "office-tv")
+        self.assertEqual(lan.requests, [{"method": "GET", "path": "/ble/slots",
+                                         "auth": f"Bearer {FAKE_TOKEN}", "body": None}])
+        self.assert_no_tokens(out + err)
+
+    def test_pair_select_forget_disconnect_over_lan(self) -> None:
+        lan = self.server()
+        args = self.lan_args(lan)
+        for argv in (("ble", "pair", "0", "--name", "office-tv"), ("ble", "select", "office-tv"),
+                     ("ble", "forget", "4"), ("ble", "disconnect")):
+            rc, _, err = self.run_cli(*args, *argv)
+            self.assertEqual(rc, 0, err)
+        self.assertEqual([(r["path"], r["body"]) for r in lan.requests], [
+            ("/ble/pair", {"slot": 0, "timeout_s": 60, "name": "office-tv"}),
+            ("/ble/select", {"name": "office-tv"}),
+            ("/ble/forget", {"slot": 4}),
+            ("/ble/disconnect", {}),
+        ])
+
+    def test_select_via_relay(self) -> None:
+        relay = self.server(default=(200, {"ok": True, "slot": 1, "selected": True}))
+        secrets = self.write_secrets(relay_url=relay.url, device_id="pico-test-1",
+                                     relay_client_token=FAKE_RELAY_CLIENT_TOKEN)
+        rc, out, err = self.run_cli("--secrets", str(secrets), "--via", "relay", "ble", "select", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(relay.requests, [{
+            "method": "POST", "path": "/d/pico-test-1/ble/select",
+            "auth": f"Bearer {FAKE_RELAY_CLIENT_TOKEN}", "body": {"slot": 1},
+        }])
+        self.assert_no_tokens(out + err)
+
+    def test_firmware_errors_are_reported(self) -> None:
+        cases = {
+            ("ble", "select", "2"): (("POST", "/ble/select"), 409, "slot not paired"),
+            ("ble", "select", "nope"): (("POST", "/ble/select"), 404, "no slot with that name"),
+            ("ble", "pair", "0"): (("POST", "/ble/pair"), 503, "ble unavailable"),
+            ("--transport", "ble", "type", "hi"): (("POST", "/kbd/type"), 409, "ble not connected"),
+        }
+        for argv, (route, status, message) in cases.items():
+            with self.subTest(argv=argv):
+                lan = self.server({route: (status, {"ok": False, "error": message})})
+                rc, out, err = self.run_cli(*self.lan_args(lan), *argv)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"HTTP {status}", err)
+                self.assertIn(message, err)
+                self.assertEqual(out, "")
+                self.assert_no_tokens(out + err)
+
+    def test_client_side_validation_sends_nothing(self) -> None:
+        lan = self.server()
+        for argv in (("ble", "pair", "9"), ("ble", "select", "bad/name"),
+                     ("--transport", "ble", "abs", "1", "1")):
+            with self.subTest(argv=argv):
+                rc, out, err = self.run_cli(*self.lan_args(lan), *argv)
+                self.assertEqual(rc, 1)
+                self.assertTrue(err.startswith("error: "), err)
+        self.assertEqual(lan.requests, [])
+
+    def test_transport_sent_over_lan(self) -> None:
+        lan = self.server(default=(200, {"ok": True, "transport": "ble"}))
+        rc, out, err = self.run_cli(*self.lan_args(lan), "--transport", "ble", "consumer", "play_pause")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lan.requests[0]["body"], {"usage": 0xCD, "hold_ms": 40, "transport": "ble"})
+        self.assertEqual(json.loads(out)["transport"], "ble")
+
+
 class BuildScriptRelayTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1067,3 +1365,94 @@ class FirmwareTlsConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FirmwareBleConfigTests(unittest.TestCase):
+    """Static guards for the BLE HID firmware (no hardware): report map sizes
+    match what ble_hid_send_* transmits, the GATT profile requires encryption,
+    and the slot sector stays clear of BTstack's TLV flash bank."""
+
+    FIRMWARE = SCRIPTS.parent / "firmware"
+
+    def report_map(self) -> list[int]:
+        import re
+        text = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        body = re.search(r"hid_report_map\[\]\s*=\s*\{(.*?)\n\};", text, re.S).group(1)
+        body = re.sub(r"//[^\n]*", "", body)
+        consts = {"REPORT_ID_KEYBOARD": 1, "REPORT_ID_MOUSE": 2, "REPORT_ID_CONSUMER": 3}
+        out = []
+        for tok in (t.strip() for t in body.split(",")):
+            if tok:
+                out.append(consts[tok] if tok in consts else int(tok, 16))
+        return out
+
+    @staticmethod
+    def report_bits(desc: list[int]) -> dict:
+        """Minimal HID short-item parser: bits per (main item kind, report id)."""
+        bits: dict = {}
+        size = count = rid = 0
+        i = 0
+        while i < len(desc):
+            prefix = desc[i]
+            n = (0, 1, 2, 4)[prefix & 0x03]
+            data = int.from_bytes(bytes(desc[i + 1:i + 1 + n]), "little") if n else 0
+            tag_type = prefix & 0xFC
+            if tag_type == 0x74:
+                size = data
+            elif tag_type == 0x94:
+                count = data
+            elif tag_type == 0x84:
+                rid = data
+            elif tag_type in (0x80, 0x90):  # Input, Output
+                key = ("in" if tag_type == 0x80 else "out", rid)
+                bits[key] = bits.get(key, 0) + size * count
+            i += 1 + n
+        return bits
+
+    def test_report_sizes_match_sent_reports(self) -> None:
+        bits = self.report_bits(self.report_map())
+        self.assertEqual(bits, {("in", 1): 64, ("out", 1): 8, ("in", 2): 40, ("in", 3): 16})
+        src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        self.assertIn("uint8_t r[8] = {modifiers, 0,", src)
+        self.assertIn("uint8_t r[5] = {(uint8_t)(buttons & 0x1F)", src)
+        self.assertIn("uint8_t r[2] = {(uint8_t)(usage & 0xFF)", src)
+
+    def test_gatt_profile(self) -> None:
+        import re
+        gatt = (self.FIRMWARE / "ble_hid.gatt").read_text(encoding="utf-8")
+        self.assertIn("PRIMARY_SERVICE, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE", gatt)
+        self.assertIn("#import <battery_service.gatt>", gatt)
+        self.assertIn("#import <device_information_service.gatt>", gatt)
+        refs = re.findall(r"^REPORT_REFERENCE, READ, (\d+), (\d+)", gatt, re.M)
+        self.assertEqual(refs, [("1", "1"), ("1", "2"), ("2", "1"), ("3", "1")])
+        reports = [line for line in gatt.splitlines()
+                   if line.startswith("CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT,")]
+        self.assertEqual(len(reports), 4)
+        self.assertTrue(all("ENCRYPTION_KEY_SIZE_16" in line for line in reports))
+        src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        self.assertIn("#define HID_REPORT_COUNT 4", src)
+        self.assertIn("SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING", src)
+        self.assertIn("IO_CAPABILITY_NO_INPUT_NO_OUTPUT", src)
+
+    def test_slot_sector_below_btstack_bank(self) -> None:
+        src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        self.assertIn("#define SLOT_STORE_OFFSET (PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE)", src)
+        self.assertIn("SLOT_STORE_OFFSET + FLASH_SECTOR_SIZE <= PICO_FLASH_BANK_STORAGE_OFFSET", src)
+        self.assertIn("flash_safe_execute(flash_write_slot_sector", src)
+        # Defaults for pico2_w (4 MiB, RP2350 A2 support): TLV bank at
+        # 0x3FD000..0x3FEFFF, last sector reserved for erratum RP2350-E10.
+        flash, sector = 4 * 1024 * 1024, 4096
+        bank_offset = flash - sector - 2 * sector
+        slot_offset = bank_offset - sector
+        self.assertEqual((slot_offset, bank_offset), (0x3FC000, 0x3FD000))
+
+    def test_ble_slot_constants_match_hidctl(self) -> None:
+        import re
+        header = (self.FIRMWARE / "ble_hid.h").read_text(encoding="utf-8")
+        self.assertEqual(int(re.search(r"#define BLE_SLOT_COUNT (\d+)", header).group(1)), hidctl.BLE_SLOT_COUNT)
+        self.assertEqual(int(re.search(r"#define BLE_PAIR_TIMEOUT_MAX_S (\d+)", header).group(1)),
+                         hidctl.BLE_PAIR_TIMEOUT_MAX)
+        self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
+        main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
+        self.assertIn('#define FW_VERSION "0.4.0"', main_c)
+        self.assertIn('{\\"ok\\":false,\\"error\\":\\"absolute mouse requires usb transport\\"}', main_c)

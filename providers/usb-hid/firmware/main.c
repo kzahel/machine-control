@@ -20,8 +20,9 @@
 #include "tusb.h"
 #include "generated_config.h"
 #include "relay_client.h"
+#include "ble_hid.h"
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -39,8 +40,17 @@ typedef enum {
     EV_CONSUMER = 4,
 } hid_ev_type_t;
 
+// Output route for a queued HID event. AUTO resolves at send time: USB when
+// mounted, otherwise the BLE host on the active slot.
+typedef enum {
+    HID_TRANSPORT_AUTO = 0,
+    HID_TRANSPORT_USB = 1,
+    HID_TRANSPORT_BLE = 2,
+} hid_transport_t;
+
 typedef struct {
     hid_ev_type_t type;
+    uint8_t transport; // hid_transport_t
     uint16_t delay_ms;
     union {
         struct {
@@ -421,8 +431,8 @@ static bool check_auth_header(const char *headers) {
 // HTTP Server (lwIP Raw TCP)
 //--------------------------------------------------------------------+
 #define HTTP_REQ_BUF_SIZE 2048
-#define HTTP_RESP_BUF_SIZE 1024
-#define API_RESP_BUF_SIZE 768
+#define HTTP_RESP_BUF_SIZE 1536
+#define API_RESP_BUF_SIZE 1280
 
 typedef struct {
     struct tcp_pcb *pcb;
@@ -490,6 +500,213 @@ static int api_reply(char *resp_buf, size_t resp_cap, int code, const char *body
     return code;
 }
 
+static int8_t clamp_i8(int32_t v) {
+    return (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
+}
+
+//--------------------------------------------------------------------+
+// Transport selection ("transport": "auto" | "usb" | "ble")
+//--------------------------------------------------------------------+
+// Parses the optional "transport" field. Returns false (and writes a 400
+// reply) when the field is present but invalid.
+static bool parse_transport(const char *body, hid_transport_t *out, bool *explicit_out,
+                            char *resp_buf, size_t resp_cap, int *code) {
+    *out = HID_TRANSPORT_AUTO;
+    *explicit_out = false;
+    if (!json_find_value(body, "transport")) return true;
+    char t[8];
+    if (json_get_string(body, "transport", t, sizeof(t))) {
+        if (strcmp(t, "auto") == 0) {
+            *explicit_out = true;
+            return true;
+        }
+        if (strcmp(t, "usb") == 0) {
+            *out = HID_TRANSPORT_USB;
+            *explicit_out = true;
+            return true;
+        }
+        if (strcmp(t, "ble") == 0) {
+            *out = HID_TRANSPORT_BLE;
+            *explicit_out = true;
+            return true;
+        }
+    }
+    *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid transport (auto|usb|ble)\"}\n");
+    return false;
+}
+
+// Resolves the requested transport to a connected one. "auto" prefers USB
+// when mounted, then the BLE host on the active slot. Returns false (and
+// writes a 409 reply) when the requested route cannot deliver input now.
+static bool resolve_transport(hid_transport_t req, hid_transport_t *out,
+                              char *resp_buf, size_t resp_cap, int *code) {
+    bool usb = tud_mounted();
+    switch (req) {
+        case HID_TRANSPORT_USB:
+            if (usb) {
+                *out = HID_TRANSPORT_USB;
+                return true;
+            }
+            *code = api_reply(resp_buf, resp_cap, 409, "{\"ok\":false,\"error\":\"usb not mounted\"}\n");
+            return false;
+        case HID_TRANSPORT_BLE:
+            if (ble_hid_is_connected()) {
+                *out = HID_TRANSPORT_BLE;
+                return true;
+            }
+            *code = api_reply(resp_buf, resp_cap, 409, "{\"ok\":false,\"error\":\"ble not connected\"}\n");
+            return false;
+        default:
+            if (usb) {
+                *out = HID_TRANSPORT_USB;
+                return true;
+            }
+            if (ble_hid_is_connected()) {
+                *out = HID_TRANSPORT_BLE;
+                return true;
+            }
+            *code = api_reply(resp_buf, resp_cap, 409,
+                              "{\"ok\":false,\"error\":\"no hid transport (usb not mounted, ble not connected)\"}\n");
+            return false;
+    }
+}
+
+static const char *transport_name(hid_transport_t t) {
+    return t == HID_TRANSPORT_BLE ? "ble" : (t == HID_TRANSPORT_USB ? "usb" : "auto");
+}
+
+// Absolute pointer input exists only on the USB interface.
+static bool resolve_abs_transport(const char *body, char *resp_buf, size_t resp_cap, int *code) {
+    hid_transport_t req;
+    bool explicit_t;
+    if (!parse_transport(body, &req, &explicit_t, resp_buf, resp_cap, code)) return false;
+    if (req == HID_TRANSPORT_BLE) {
+        *code = api_reply(resp_buf, resp_cap, 400,
+                          "{\"ok\":false,\"error\":\"absolute mouse requires usb transport\"}\n");
+        return false;
+    }
+    if (!tud_mounted()) {
+        *code = api_reply(resp_buf, resp_cap, 409,
+                          "{\"ok\":false,\"error\":\"absolute mouse requires usb transport (usb not mounted)\"}\n");
+        return false;
+    }
+    return true;
+}
+
+//--------------------------------------------------------------------+
+// BLE slot endpoints
+//--------------------------------------------------------------------+
+static int ble_error_reply(ble_hid_result_t r, char *resp_buf, size_t resp_cap) {
+    int code = 400;
+    if (r == BLE_HID_ERR_DISABLED) code = 503;
+    else if (r == BLE_HID_ERR_NOT_PAIRED || r == BLE_HID_ERR_NAME_IN_USE) code = 409;
+    snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n", ble_hid_result_message(r));
+    return code;
+}
+
+// Reads {"slot": n} or {"name": "..."}; returns the slot or -1 with a reply.
+static int ble_slot_from_body(const char *body, char *resp_buf, size_t resp_cap, int *code) {
+    int32_t slot = -1;
+    if (json_get_int(body, "slot", &slot)) {
+        if (slot < 0 || slot >= BLE_SLOT_COUNT) {
+            *code = ble_error_reply(BLE_HID_ERR_BAD_SLOT, resp_buf, resp_cap);
+            return -1;
+        }
+        return (int)slot;
+    }
+    char name[BLE_SLOT_NAME_MAX + 1];
+    if (json_get_string(body, "name", name, sizeof(name)) && name[0]) {
+        int found = ble_hid_find_slot(name);
+        if (found < 0) {
+            *code = api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"no slot with that name\"}\n");
+        }
+        return found;
+    }
+    *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing slot or name\"}\n");
+    return -1;
+}
+
+static int ble_slot_reply(char *resp_buf, size_t resp_cap, int slot, const char *extra) {
+    ble_hid_slot_info_t info;
+    ble_hid_get_slot(slot, &info);
+    snprintf(resp_buf, resp_cap,
+             "{\"ok\":true,\"slot\":%d,\"name\":\"%s\",\"paired\":%s,"
+             "\"addr\":\"%02x:%02x:%02x:%02x:%02x:%02x\"%s}\n",
+             slot, info.name, info.paired ? "true" : "false",
+             info.local_addr[0], info.local_addr[1], info.local_addr[2],
+             info.local_addr[3], info.local_addr[4], info.local_addr[5], extra ? extra : "");
+    return 200;
+}
+
+static int dispatch_ble(const char *method, const char *path, const char *body,
+                        char *resp_buf, size_t resp_cap) {
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/ble/slots") == 0) {
+        int n = ble_hid_slots_json(resp_buf, resp_cap - 1);
+        if (n < 0) return api_reply(resp_buf, resp_cap, 500, "{\"ok\":false,\"error\":\"response too large\"}\n");
+        resp_buf[n] = '\n';
+        resp_buf[n + 1] = '\0';
+        return 200;
+    }
+    if (strcmp(method, "POST") != 0) {
+        return api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"not found\"}\n");
+    }
+    if (!ble_hid_enabled()) {
+        return ble_error_reply(BLE_HID_ERR_DISABLED, resp_buf, resp_cap);
+    }
+
+    int code = 400;
+    if (strcmp(path, "/ble/pair") == 0) {
+        int32_t slot = -1;
+        if (!json_get_int(body, "slot", &slot)) {
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing slot\"}\n");
+        }
+        if (slot < 0 || slot >= BLE_SLOT_COUNT) return ble_error_reply(BLE_HID_ERR_BAD_SLOT, resp_buf, resp_cap);
+        char name[BLE_SLOT_NAME_MAX + 1] = "";
+        if (json_find_value(body, "name") && !json_get_string(body, "name", name, sizeof(name))) {
+            return ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
+        }
+        if (strlen(name) >= BLE_SLOT_NAME_MAX) return ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
+        int32_t timeout_s = BLE_PAIR_TIMEOUT_DEFAULT_S;
+        if (json_find_value(body, "timeout_s") && !json_get_int(body, "timeout_s", &timeout_s)) {
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid timeout_s\"}\n");
+        }
+        if (timeout_s < 1 || timeout_s > BLE_PAIR_TIMEOUT_MAX_S) {
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"timeout_s must be 1-300\"}\n");
+        }
+        ble_hid_result_t r = ble_hid_start_pairing((int)slot, name, (uint32_t)timeout_s);
+        if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
+        char extra[96];
+        snprintf(extra, sizeof(extra), ",\"pairing\":true,\"timeout_s\":%ld,\"advertising_as\":\"" HID_BLE_NAME_PREFIX "-%ld\"",
+                 (long)timeout_s, (long)slot);
+        return ble_slot_reply(resp_buf, resp_cap, (int)slot, extra);
+    }
+
+    if (strcmp(path, "/ble/select") == 0) {
+        int slot = ble_slot_from_body(body, resp_buf, resp_cap, &code);
+        if (slot < 0) return code;
+        ble_hid_result_t r = ble_hid_select_slot(slot);
+        if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
+        return ble_slot_reply(resp_buf, resp_cap, slot, ",\"selected\":true");
+    }
+
+    if (strcmp(path, "/ble/disconnect") == 0) {
+        ble_hid_result_t r = ble_hid_disconnect();
+        if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true,\"advertising\":false}\n");
+    }
+
+    if (strcmp(path, "/ble/forget") == 0) {
+        int slot = ble_slot_from_body(body, resp_buf, resp_cap, &code);
+        if (slot < 0) return code;
+        ble_hid_result_t r = ble_hid_forget_slot(slot);
+        if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"slot\":%d,\"forgotten\":true}\n", slot);
+        return 200;
+    }
+
+    return api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"not found\"}\n");
+}
+
 int dispatch_api_request(const char *method, const char *path, const char *body,
                          bool authenticated, char *resp_buf, size_t resp_cap) {
     if (!body) body = "";
@@ -527,7 +744,9 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  "\"usb_mounted\":%s,\"usb_suspended\":%s,"
                  "\"kbd_leds\":%u,\"queue_depth\":%u,\"events_sent\":%lu,\"uptime_ms\":%llu,"
                  "\"relay_configured\":%s,\"relay_connected\":%s,"
-                 "\"relay_state\":\"%s\",\"relay_error\":\"%s\"}\n",
+                 "\"relay_state\":\"%s\",\"relay_error\":\"%s\","
+                 "\"ble_enabled\":%s,\"ble_connected\":%s,\"ble_slot\":%d,"
+                 "\"ble_pairing\":%s,\"ble_state\":\"%s\"}\n",
                  HID_HOSTNAME, FW_VERSION,
                  uid_str, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  wifi_connected_ssid, ip_str, (long)rssi,
@@ -540,15 +759,31 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  relay_client_enabled() ? "true" : "false",
                  relay_client_connected() ? "true" : "false",
                  relay_client_state_name(),
-                 relay_client_last_error());
+                 relay_client_last_error(),
+                 ble_hid_enabled() ? "true" : "false",
+                 ble_hid_is_connected() ? "true" : "false",
+                 ble_hid_active_slot(),
+                 ble_hid_is_pairing() ? "true" : "false",
+                 ble_hid_state_name());
         return 200;
     }
+
+    if (strncmp(path, "/ble/", 5) == 0) {
+        return dispatch_ble(method, path, body, resp_buf, resp_cap);
+    }
+
+    int code = 400;
+    hid_transport_t req_t = HID_TRANSPORT_AUTO;
+    bool explicit_t = false;
+    hid_transport_t tr = HID_TRANSPORT_AUTO;
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/type") == 0) {
         char text[240];
         if (!json_get_string(body, "text", text, sizeof(text))) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing text\"}\n");
         }
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+        if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
         int32_t delay_ms = 12;
         json_get_int(body, "delay_ms", &delay_ms);
         if (delay_ms < 4) delay_ms = 4;
@@ -567,19 +802,22 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
             uint8_t kc = ascii_to_hid[ch][1];
             if (kc == 0) continue;
 
-            hid_event_t down = {.type = EV_KBD, .delay_ms = (uint16_t)delay_ms};
+            hid_event_t down = {.type = EV_KBD, .transport = tr, .delay_ms = (uint16_t)delay_ms};
             down.u.kbd.modifiers = mod;
             down.u.kbd.keys[0] = kc;
-            hid_event_t up = {.type = EV_KBD, .delay_ms = (uint16_t)delay_ms};
+            hid_event_t up = {.type = EV_KBD, .transport = tr, .delay_ms = (uint16_t)delay_ms};
             hid_queue_push(&down);
             hid_queue_push(&up);
             queued++;
         }
-        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"chars\":%d}\n", queued);
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"chars\":%d,\"transport\":\"%s\"}\n",
+                 queued, transport_name(tr));
         return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/key") == 0) {
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+        if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
         int32_t modifiers = 0;
         int32_t hold_ms = 20;
         int32_t keys_i[6] = {0};
@@ -593,37 +831,49 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         if (hold_ms < 4) hold_ms = 4;
         if (hold_ms > 2000) hold_ms = 2000;
 
-        hid_event_t ev = {.type = EV_KBD, .delay_ms = (uint16_t)hold_ms};
+        hid_event_t ev = {.type = EV_KBD, .transport = tr, .delay_ms = (uint16_t)hold_ms};
         ev.u.kbd.modifiers = (uint8_t)(modifiers & 0xFF);
         for (int i = 0; i < nkeys && i < 6; i++) {
             ev.u.kbd.keys[i] = (uint8_t)(keys_i[i] & 0xFF);
         }
 
         if (strcmp(action, "up") == 0) {
-            hid_event_t up = {.type = EV_KBD, .delay_ms = 10};
+            hid_event_t up = {.type = EV_KBD, .transport = tr, .delay_ms = 10};
             hid_queue_push(&up);
         } else if (strcmp(action, "down") == 0) {
             ev.delay_ms = 10;
             hid_queue_push(&ev);
         } else {
-            hid_event_t up = {.type = EV_KBD, .delay_ms = 12};
+            hid_event_t up = {.type = EV_KBD, .transport = tr, .delay_ms = 12};
             hid_queue_push(&ev);
             hid_queue_push(&up);
         }
-        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"transport\":\"%s\"}\n", transport_name(tr));
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/release") == 0) {
+        // Release on the requested transport; "auto" releases on every
+        // connected transport so nothing stays held anywhere.
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
         hid_queue_clear();
-        hid_event_t kbd_up = {.type = EV_KBD, .delay_ms = 5};
-        hid_event_t m_up = {.type = EV_MOUSE_REL, .delay_ms = 5};
-        hid_event_t cc_up = {.type = EV_CONSUMER, .delay_ms = 5};
-        cc_up.u.consumer.usage = 0;
         current_mouse_buttons = 0;
-        hid_queue_push(&kbd_up);
-        hid_queue_push(&m_up);
-        hid_queue_push(&cc_up);
-        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
+        bool usb = (req_t != HID_TRANSPORT_BLE) && tud_mounted();
+        bool ble = (req_t != HID_TRANSPORT_USB) && ble_hid_is_connected();
+        for (int i = 0; i < 2; i++) {
+            hid_transport_t t = (i == 0) ? HID_TRANSPORT_USB : HID_TRANSPORT_BLE;
+            if ((i == 0 && !usb) || (i == 1 && !ble)) continue;
+            hid_event_t kbd_up = {.type = EV_KBD, .transport = t, .delay_ms = 5};
+            hid_event_t m_up = {.type = EV_MOUSE_REL, .transport = t, .delay_ms = 5};
+            hid_event_t cc_up = {.type = EV_CONSUMER, .transport = t, .delay_ms = 5};
+            cc_up.u.consumer.usage = 0;
+            hid_queue_push(&kbd_up);
+            hid_queue_push(&m_up);
+            hid_queue_push(&cc_up);
+        }
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usb\":%s,\"ble\":%s}\n",
+                 usb ? "true" : "false", ble ? "true" : "false");
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/consumer/key") == 0) {
@@ -636,6 +886,8 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         if (usage < 1 || usage > 0x03FF) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"usage out of range\"}\n");
         }
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+        if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
         json_get_int(body, "hold_ms", &hold_ms);
         if (hold_ms < 4) hold_ms = 4;
         if (hold_ms > 2000) hold_ms = 2000;
@@ -643,17 +895,20 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         if (hid_queue_free() < 2) {
             return api_reply(resp_buf, resp_cap, 429, "{\"ok\":false,\"error\":\"queue full\"}\n");
         }
-        hid_event_t down = {.type = EV_CONSUMER, .delay_ms = (uint16_t)hold_ms};
+        hid_event_t down = {.type = EV_CONSUMER, .transport = tr, .delay_ms = (uint16_t)hold_ms};
         down.u.consumer.usage = (uint16_t)usage;
-        hid_event_t up = {.type = EV_CONSUMER, .delay_ms = 12};
+        hid_event_t up = {.type = EV_CONSUMER, .transport = tr, .delay_ms = 12};
         up.u.consumer.usage = 0;
         hid_queue_push(&down);
         hid_queue_push(&up);
-        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usage\":%ld}\n", (long)usage);
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usage\":%ld,\"transport\":\"%s\"}\n",
+                 (long)usage, transport_name(tr));
         return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/move") == 0) {
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+        if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
         int32_t dx = 0, dy = 0, wheel = 0, pan = 0, buttons = (int32_t)current_mouse_buttons;
         json_get_int(body, "dx", &dx);
         json_get_int(body, "dy", &dy);
@@ -665,12 +920,12 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
 
         int steps = 0;
         do {
-            int8_t sx = (dx > 127) ? 127 : (dx < -127 ? -127 : (int8_t)dx);
-            int8_t sy = (dy > 127) ? 127 : (dy < -127 ? -127 : (int8_t)dy);
-            int8_t sw = (wheel > 127) ? 127 : (wheel < -127 ? -127 : (int8_t)wheel);
-            int8_t sp = (pan > 127) ? 127 : (pan < -127 ? -127 : (int8_t)pan);
+            int8_t sx = clamp_i8(dx);
+            int8_t sy = clamp_i8(dy);
+            int8_t sw = clamp_i8(wheel);
+            int8_t sp = clamp_i8(pan);
 
-            hid_event_t ev = {.type = EV_MOUSE_REL, .delay_ms = 6};
+            hid_event_t ev = {.type = EV_MOUSE_REL, .transport = tr, .delay_ms = 6};
             ev.u.rel.buttons = current_mouse_buttons;
             ev.u.rel.dx = sx;
             ev.u.rel.dy = sy;
@@ -685,11 +940,13 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
             steps++;
         } while ((dx != 0 || dy != 0 || wheel != 0 || pan != 0) && steps < 64);
 
-        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"steps\":%d}\n", steps);
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"steps\":%d,\"transport\":\"%s\"}\n",
+                 steps, transport_name(tr));
         return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/abs") == 0) {
+        if (!resolve_abs_transport(body, resp_buf, resp_cap, &code)) return code;
         int32_t x = current_abs_x, y = current_abs_y, wheel = 0, pan = 0;
         int32_t buttons = (int32_t)current_mouse_buttons;
         json_get_int(body, "x", &x);
@@ -706,15 +963,15 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         current_abs_x = (int16_t)x;
         current_abs_y = (int16_t)y;
 
-        hid_event_t ev = {.type = EV_MOUSE_ABS, .delay_ms = 8};
+        hid_event_t ev = {.type = EV_MOUSE_ABS, .transport = HID_TRANSPORT_USB, .delay_ms = 8};
         ev.u.abs.buttons = current_mouse_buttons;
         ev.u.abs.x = (int16_t)x;
         ev.u.abs.y = (int16_t)y;
-        ev.u.abs.wheel = (int8_t)(wheel > 127 ? 127 : (wheel < -127 ? -127 : wheel));
-        ev.u.abs.pan = (int8_t)(pan > 127 ? 127 : (pan < -127 ? -127 : pan));
+        ev.u.abs.wheel = clamp_i8(wheel);
+        ev.u.abs.pan = clamp_i8(pan);
         hid_queue_push(&ev);
 
-        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true,\"transport\":\"usb\"}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/click") == 0) {
@@ -723,18 +980,26 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         json_get_int(body, "count", &count);
         bool has_x = json_get_int(body, "x", &x);
         bool has_y = json_get_int(body, "y", &y);
+        bool absolute = has_x && has_y;
+        if (absolute) {
+            if (!resolve_abs_transport(body, resp_buf, resp_cap, &code)) return code;
+            tr = HID_TRANSPORT_USB;
+        } else {
+            if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+            if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
+        }
         if (count < 1) count = 1;
         if (count > 3) count = 3;
         uint8_t btn_mask = (uint8_t)(button & 0x1F);
 
-        if (has_x && has_y) {
+        if (absolute) {
             if (x < 0) x = 0;
             if (x > 32767) x = 32767;
             if (y < 0) y = 0;
             if (y > 32767) y = 32767;
             current_abs_x = (int16_t)x;
             current_abs_y = (int16_t)y;
-            hid_event_t move = {.type = EV_MOUSE_ABS, .delay_ms = 15};
+            hid_event_t move = {.type = EV_MOUSE_ABS, .transport = tr, .delay_ms = 15};
             move.u.abs.buttons = 0;
             move.u.abs.x = (int16_t)x;
             move.u.abs.y = (int16_t)y;
@@ -742,40 +1007,44 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         }
 
         for (int i = 0; i < count; i++) {
-            if (has_x && has_y) {
-                hid_event_t down = {.type = EV_MOUSE_ABS, .delay_ms = 25};
+            if (absolute) {
+                hid_event_t down = {.type = EV_MOUSE_ABS, .transport = tr, .delay_ms = 25};
                 down.u.abs.buttons = btn_mask;
                 down.u.abs.x = current_abs_x;
                 down.u.abs.y = current_abs_y;
-                hid_event_t up = {.type = EV_MOUSE_ABS, .delay_ms = 35};
+                hid_event_t up = {.type = EV_MOUSE_ABS, .transport = tr, .delay_ms = 35};
                 up.u.abs.buttons = 0;
                 up.u.abs.x = current_abs_x;
                 up.u.abs.y = current_abs_y;
                 hid_queue_push(&down);
                 hid_queue_push(&up);
             } else {
-                hid_event_t down = {.type = EV_MOUSE_REL, .delay_ms = 25};
+                hid_event_t down = {.type = EV_MOUSE_REL, .transport = tr, .delay_ms = 25};
                 down.u.rel.buttons = btn_mask;
-                hid_event_t up = {.type = EV_MOUSE_REL, .delay_ms = 35};
+                hid_event_t up = {.type = EV_MOUSE_REL, .transport = tr, .delay_ms = 35};
                 up.u.rel.buttons = 0;
                 hid_queue_push(&down);
                 hid_queue_push(&up);
             }
         }
         current_mouse_buttons = 0;
-        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"transport\":\"%s\"}\n", transport_name(tr));
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/scroll") == 0) {
+        if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
+        if (!resolve_transport(req_t, &tr, resp_buf, resp_cap, &code)) return code;
         int32_t wheel = 0, pan = 0;
         json_get_int(body, "wheel", &wheel);
         json_get_int(body, "pan", &pan);
-        hid_event_t ev = {.type = EV_MOUSE_REL, .delay_ms = 10};
+        hid_event_t ev = {.type = EV_MOUSE_REL, .transport = tr, .delay_ms = 10};
         ev.u.rel.buttons = current_mouse_buttons;
-        ev.u.rel.wheel = (int8_t)(wheel > 127 ? 127 : (wheel < -127 ? -127 : wheel));
-        ev.u.rel.pan = (int8_t)(pan > 127 ? 127 : (pan < -127 ? -127 : pan));
+        ev.u.rel.wheel = clamp_i8(wheel);
+        ev.u.rel.pan = clamp_i8(pan);
         hid_queue_push(&ev);
-        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"transport\":\"%s\"}\n", transport_name(tr));
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/reboot/bootsel") == 0) {
@@ -799,15 +1068,19 @@ static const char *http_reason(int code) {
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
         case 404: return "Not Found";
+        case 409: return "Conflict";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
+        case 503: return "Service Unavailable";
         default:  return "Internal Server Error";
     }
 }
 
 static void handle_http_request(http_conn_t *c, const char *method, const char *path,
                                 const char *headers, const char *body) {
-    char resp_body[API_RESP_BUF_SIZE];
+    // Static: requests are serialised in the lwIP/async context, and the
+    // reply is copied into the connection buffer before returning.
+    static char resp_body[API_RESP_BUF_SIZE];
     int code = dispatch_api_request(method, path, body, check_auth_header(headers),
                                     resp_body, sizeof(resp_body));
     http_send_json(c, code, http_reason(code), resp_body);
@@ -1056,6 +1329,42 @@ static bool has_active_ev = false;
 static hid_event_t active_ev;
 static absolute_time_t next_hid_send_at;
 
+static bool usb_send_event(const hid_event_t *ev) {
+    switch (ev->type) {
+        case EV_KBD:
+            if (!tud_hid_n_ready(HID_ITF_KBD)) return false;
+            return tud_hid_n_keyboard_report(HID_ITF_KBD, 0, ev->u.kbd.modifiers, ev->u.kbd.keys);
+        case EV_MOUSE_REL:
+            if (!tud_hid_n_ready(HID_ITF_MOUSE)) return false;
+            return tud_hid_n_mouse_report(HID_ITF_MOUSE, 0, ev->u.rel.buttons, ev->u.rel.dx,
+                                          ev->u.rel.dy, ev->u.rel.wheel, ev->u.rel.pan);
+        case EV_MOUSE_ABS:
+            if (!tud_hid_n_ready(HID_ITF_ABSMOUSE)) return false;
+            return tud_hid_n_abs_mouse_report(HID_ITF_ABSMOUSE, 0, ev->u.abs.buttons, ev->u.abs.x,
+                                              ev->u.abs.y, ev->u.abs.wheel, ev->u.abs.pan);
+        case EV_CONSUMER: {
+            if (!tud_hid_n_ready(HID_ITF_CONSUMER)) return false;
+            uint16_t usage = ev->u.consumer.usage;
+            return tud_hid_n_report(HID_ITF_CONSUMER, 0, &usage, 2);
+        }
+    }
+    return false;
+}
+
+static bool ble_send_event(const hid_event_t *ev) {
+    switch (ev->type) {
+        case EV_KBD:
+            return ble_hid_send_keyboard(ev->u.kbd.modifiers, ev->u.kbd.keys);
+        case EV_MOUSE_REL:
+            return ble_hid_send_mouse(ev->u.rel.buttons, ev->u.rel.dx, ev->u.rel.dy,
+                                      ev->u.rel.wheel, ev->u.rel.pan);
+        case EV_CONSUMER:
+            return ble_hid_send_consumer(ev->u.consumer.usage);
+        default:
+            return false; // no absolute pointer over BLE
+    }
+}
+
 static void hid_task(void) {
     if (!has_active_ev) {
         if (!hid_queue_pop(&active_ev)) return;
@@ -1066,54 +1375,31 @@ static void hid_task(void) {
         return;
     }
 
-    if (tud_suspended()) {
-        tud_remote_wakeup();
-        next_hid_send_at = make_timeout_time_ms(20);
-        return;
-    }
-
-    if (!tud_mounted()) {
-        // Drop queued HID events if unplugged so stale input doesn't fire later
-        has_active_ev = false;
-        hid_queue_clear();
-        return;
+    hid_transport_t t = (hid_transport_t)active_ev.transport;
+    if (t == HID_TRANSPORT_AUTO) {
+        t = tud_mounted() ? HID_TRANSPORT_USB : HID_TRANSPORT_BLE;
     }
 
     bool sent = false;
-    switch (active_ev.type) {
-        case EV_KBD:
-            if (tud_hid_n_ready(HID_ITF_KBD)) {
-                sent = tud_hid_n_keyboard_report(HID_ITF_KBD, 0,
-                                                 active_ev.u.kbd.modifiers,
-                                                 active_ev.u.kbd.keys);
-            }
-            break;
-        case EV_MOUSE_REL:
-            if (tud_hid_n_ready(HID_ITF_MOUSE)) {
-                sent = tud_hid_n_mouse_report(HID_ITF_MOUSE, 0,
-                                              active_ev.u.rel.buttons,
-                                              active_ev.u.rel.dx,
-                                              active_ev.u.rel.dy,
-                                              active_ev.u.rel.wheel,
-                                              active_ev.u.rel.pan);
-            }
-            break;
-        case EV_MOUSE_ABS:
-            if (tud_hid_n_ready(HID_ITF_ABSMOUSE)) {
-                sent = tud_hid_n_abs_mouse_report(HID_ITF_ABSMOUSE, 0,
-                                                  active_ev.u.abs.buttons,
-                                                  active_ev.u.abs.x,
-                                                  active_ev.u.abs.y,
-                                                  active_ev.u.abs.wheel,
-                                                  active_ev.u.abs.pan);
-            }
-            break;
-        case EV_CONSUMER:
-            if (tud_hid_n_ready(HID_ITF_CONSUMER)) {
-                uint16_t usage = active_ev.u.consumer.usage;
-                sent = tud_hid_n_report(HID_ITF_CONSUMER, 0, &usage, 2);
-            }
-            break;
+    if (t == HID_TRANSPORT_USB) {
+        if (!tud_mounted()) {
+            // Unplugged: drop the event so stale input does not fire later.
+            has_active_ev = false;
+            return;
+        }
+        if (tud_suspended()) {
+            tud_remote_wakeup();
+            next_hid_send_at = make_timeout_time_ms(20);
+            return;
+        }
+        sent = usb_send_event(&active_ev);
+    } else {
+        if (active_ev.type == EV_MOUSE_ABS || !ble_hid_is_connected()) {
+            // BLE link gone (or slot switched): drop rather than replay later.
+            has_active_ev = false;
+            return;
+        }
+        sent = ble_send_event(&active_ev);
     }
 
     if (sent) {
@@ -1129,14 +1415,18 @@ static void led_task(void) {
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
     bool desired = false;
 
-    if (wifi_state != WIFI_STATE_CONNECTED) {
+    if (ble_hid_is_pairing()) {
+        // BLE pairing mode: rapid double-blink once per second
+        uint32_t phase = now_ms % 1000;
+        desired = phase < 80 || (phase >= 160 && phase < 240);
+    } else if (wifi_state != WIFI_STATE_CONNECTED) {
         // Fast blink while connecting / searching Wi-Fi
         desired = ((now_ms / 150) % 2) == 0;
-    } else if (!tud_mounted()) {
-        // Slow blink: Wi-Fi connected, USB host not mounted
+    } else if (!tud_mounted() && !ble_hid_is_connected()) {
+        // Slow blink: Wi-Fi connected, neither USB host nor BLE host connected
         desired = ((now_ms / 900) % 2) == 0;
     } else {
-        // Ready (Wi-Fi + USB mounted): solid ON, brief dip off during HID activity
+        // Ready (Wi-Fi + USB or BLE): solid ON, brief dip off during HID activity
         desired = (now_ms - last_hid_activity_ms) >= 40;
     }
 
@@ -1159,6 +1449,8 @@ int main(void) {
     if (cyw43_arch_init_with_country(HID_WIFI_COUNTRY) == 0) {
         cyw43_arch_enable_sta_mode();
         netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], HID_HOSTNAME);
+        // BLE HID shares the CYW43439 (BTstack runs in the same async context).
+        ble_hid_init();
     }
 
     absolute_time_t next_wifi_poll = get_absolute_time();
@@ -1173,6 +1465,9 @@ int main(void) {
             led_task();
             next_wifi_poll = make_timeout_time_ms(50);
         }
+
+        // Persists BLE slot changes (flash writes stay out of the async context).
+        ble_hid_task();
 
         if (pending_bootsel && absolute_time_diff_us(get_absolute_time(), pending_action_at) <= 0) {
             reset_usb_boot(0, 0);
