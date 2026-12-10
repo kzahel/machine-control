@@ -542,11 +542,17 @@ static void verify_peer(hci_con_handle_t handle) {
     gap_disconnect(handle);
 }
 
-static void pairing_complete(hci_con_handle_t handle, uint8_t ev_addr_type, const uint8_t ev_addr[6]) {
-    int type = ev_addr_type;
+static void pairing_complete(hci_con_handle_t handle) {
+    int type = 0;
     uint8_t addr[6];
-    memcpy(addr, ev_addr, 6);
-    lookup_identity(handle, &type, addr);
+    // Require an actual LE Device DB bond for this connection. Never fall back
+    // to SM_EVENT_PAIRING_COMPLETE's address field: BTstack populates it from
+    // the shared sm_setup context, which can hold a previous peer's identity if
+    // no bond was created on this connection.
+    if (!lookup_identity(handle, &type, addr)) {
+        gap_disconnect(handle);
+        return;
+    }
 
     int slot = store.active_slot;
     // BTstack keeps one bond per host identity: pairing the same host on
@@ -672,27 +678,26 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             hci_con_handle_t handle = sm_event_pairing_complete_get_handle(packet);
             if (handle != con_handle) break;
             if (sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
-            bd_addr_t addr;
-            sm_event_pairing_complete_get_address(packet, addr);
             if (pairing) {
-                pairing_complete(handle, sm_event_pairing_complete_get_addr_type(packet), addr);
+                pairing_complete(handle);
             } else {
                 // A bond outside pairing mode belongs to no slot: drop it.
-                int type = sm_event_pairing_complete_get_addr_type(packet);
+                int type = 0;
                 uint8_t id_addr[6];
-                memcpy(id_addr, addr, 6);
-                lookup_identity(handle, &type, id_addr);
-                bool owned = false;
-                for (int i = 0; i < BLE_SLOT_COUNT; i++) {
-                    const slot_rec_t *o = &store.slots[i];
-                    if (o->paired && o->peer_addr_type == (uint8_t)type && memcmp(o->peer_addr, id_addr, 6) == 0) {
-                        owned = true;
+                if (lookup_identity(handle, &type, id_addr)) {
+                    bool owned = false;
+                    for (int i = 0; i < BLE_SLOT_COUNT; i++) {
+                        const slot_rec_t *o = &store.slots[i];
+                        if (o->paired && o->peer_addr_type == (uint8_t)type &&
+                            memcmp(o->peer_addr, id_addr, 6) == 0) {
+                            owned = true;
+                        }
                     }
-                }
-                if (!owned) {
-                    bd_addr_t del;
-                    memcpy(del, id_addr, 6);
-                    gap_delete_bonding((bd_addr_type_t)type, del);
+                    if (!owned) {
+                        bd_addr_t del;
+                        memcpy(del, id_addr, 6);
+                        gap_delete_bonding((bd_addr_type_t)type, del);
+                    }
                 }
                 gap_disconnect(handle);
             }
