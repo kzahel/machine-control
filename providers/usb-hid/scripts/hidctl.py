@@ -13,19 +13,34 @@ Resolution order:
 * secrets file: ``--secrets``, ``$USB_HID_SECRETS_FILE``, the registry entry's
   ``USB_HID_SECRETS_FILE`` locator, then ``~/.secrets/wireless-hid-dongle.json``;
 * host: ``--host``, registry ``hardware.mdns_host``, ``<hostname>.local`` from
-  the secrets file, then ``pico-hid.local``.
+  the secrets file, then ``pico-hid.local``;
+* relay: registry ``hardware.relay_url``, then ``relay_url`` from the secrets
+  file; device ID ``device_id``, then ``hostname``, then ``pico-hid-1``;
+  client token ``relay_client_token``, ``client_token``, then ``token``.
+
+Routes (``--via``): ``lan`` talks to the dongle's HTTP API directly; ``relay``
+goes through ``<relay_url>/d/<device_id>/...``; ``auto`` (default) tries the
+LAN first with a short connect timeout and falls back to the relay only when
+the LAN request was certainly not delivered (name resolution, connect, or
+connect timeout failures; or any network failure of a GET). HTTP errors from
+the dongle such as 400/401/429 never trigger a fallback.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
+import socket
+import ssl
 import stat
 import sys
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -36,6 +51,12 @@ DEFAULT_REGISTRIES = (
 )
 DEFAULT_HOST = "pico-hid.local"
 DEFAULT_PORT = 80
+DEFAULT_RELAY_DEVICE_ID = "pico-hid-1"
+LAN_CONNECT_TIMEOUT = 2.5
+VIA_CHOICES = ("auto", "lan", "relay")
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+RELAY_PREFIX_RE = re.compile(r"^(/[A-Za-z0-9._~-]+)*$")
+TOKEN_RE = re.compile(r"^[\x21-\x7e]{16,512}$")
 PLATFORM = "usb-hid"
 ABS_MAX = 32767
 
@@ -228,25 +249,105 @@ def read_secrets(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+# --------------------------------------------------------------------------
+# Relay settings (shared with build-and-flash.py)
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class RelayUrl:
+    base_url: str      # scheme://host[:port][/prefix], no trailing slash
+    host: str
+    port: int
+    use_tls: bool
+    path_prefix: str   # "" or "/prefix"
+
+
+def parse_relay_url(url: str) -> RelayUrl:
+    """Parse ``http(s)://`` or ``ws(s)://`` relay URLs; raise ValueError if unusable."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("relay_url is empty")
+    parts = urllib.parse.urlsplit(url.strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https", "ws", "wss"):
+        raise ValueError("relay_url must start with https:// (or http://, wss://, ws://)")
+    if parts.username or parts.password:
+        raise ValueError("relay_url must not contain credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("relay_url must not contain a query or fragment")
+    host = parts.hostname or ""
+    if not host or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+        raise ValueError("relay_url has no valid host name")
+    use_tls = scheme in ("https", "wss")
+    try:
+        port = parts.port or (443 if use_tls else 80)
+    except ValueError:
+        raise ValueError("relay_url has an invalid port") from None
+    prefix = parts.path.rstrip("/")
+    if not RELAY_PREFIX_RE.fullmatch(prefix):
+        raise ValueError("relay_url path prefix may contain only A-Z a-z 0-9 . _ ~ - segments")
+    http_scheme = "https" if use_tls else "http"
+    default_port = 443 if use_tls else 80
+    netloc = host if port == default_port else f"{host}:{port}"
+    return RelayUrl(f"{http_scheme}://{netloc}{prefix}", host, port, use_tls, prefix)
+
+
+def _str(cfg: dict, *keys: str) -> str:
+    for key in keys:
+        val = cfg.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def relay_device_id_from(cfg: dict) -> str:
+    return _str(cfg, "device_id", "hostname") or DEFAULT_RELAY_DEVICE_ID
+
+
+def relay_client_token_from(cfg: dict) -> str:
+    return _str(cfg, "relay_client_token", "client_token", "token")
+
+
+def relay_device_token_from(cfg: dict) -> str:
+    return _str(cfg, "relay_device_token", "device_token", "token")
+
+
+def valid_device_id(device_id: str) -> bool:
+    return bool(DEVICE_ID_RE.fullmatch(device_id)) and device_id not in (".", "..")
+
+
 @dataclass
 class Dongle:
     id: str | None
     host: str
     port: int
     secrets_file: Path
-    token: str = ""
+    token: str = field(default="", repr=False)
     registry: Path | None = None
     profile: str | None = None
     board: str | None = None
     relay_url: str | None = None
     secrets_source: str = "default"
+    relay_device_id: str | None = None
+    relay_client_token: str = field(default="", repr=False)
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
+    @property
+    def relay_base(self) -> str | None:
+        if not self.relay_url:
+            return None
+        try:
+            return parse_relay_url(self.relay_url).base_url
+        except ValueError:
+            return None
+
+    @property
+    def relay_configured(self) -> bool:
+        return bool(self.relay_base and self.relay_device_id and self.relay_client_token)
+
     def public_view(self) -> dict:
-        """Metadata safe to print: never includes the token or Wi-Fi credentials."""
+        """Metadata safe to print: never includes tokens or Wi-Fi credentials."""
         return {
             "id": self.id,
             "host": self.host,
@@ -255,6 +356,9 @@ class Dongle:
             "profile": self.profile,
             "board": self.board,
             "relay_url": self.relay_url,
+            "relay_device_id": self.relay_device_id,
+            "relay_configured": self.relay_configured,
+            "relay_token_configured": bool(self.relay_client_token),
             "registry": str(self.registry) if self.registry else None,
             "secrets_file": str(self.secrets_file),
             "secrets_source": self.secrets_source,
@@ -286,6 +390,17 @@ def _build_dongle(entry: dict | None, registry: Path | None, secrets_override: s
     except (TypeError, ValueError):
         raise HidctlError(f"invalid port in secrets file {secrets_file}") from None
     token = cfg.get("token") or ""
+    relay_url = hardware.get("relay_url") or cfg.get("relay_url") or None
+    if relay_url is not None and not isinstance(relay_url, str):
+        relay_url = None
+    if relay_url:
+        try:
+            parse_relay_url(relay_url)
+        except ValueError as exc:
+            raise HidctlError(f"invalid relay_url for dongle: {exc}") from None
+    relay_device_id = relay_device_id_from(cfg)
+    if relay_url and not valid_device_id(relay_device_id):
+        raise HidctlError(f"invalid relay device_id in {secrets_file}; use 1-64 of A-Z a-z 0-9 . _ -")
     return Dongle(
         id=(entry or {}).get("id"),
         host=host,
@@ -295,8 +410,10 @@ def _build_dongle(entry: dict | None, registry: Path | None, secrets_override: s
         registry=registry if entry is not None else None,
         profile=mc.get("profile"),
         board=hardware.get("board"),
-        relay_url=hardware.get("relay_url"),
+        relay_url=relay_url,
         secrets_source=source if locator else "default",
+        relay_device_id=relay_device_id if relay_url else None,
+        relay_client_token=relay_client_token_from(cfg) if relay_url else "",
     )
 
 
@@ -346,26 +463,181 @@ def resolve_dongle(dongle_id: str | None = None, registry: str | None = None, se
 # --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
-def api_call(dongle: Dongle, method: str, path: str, payload: dict | None = None,
-             timeout: float = 5.0) -> dict:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {}
-    if dongle.token:
-        headers["Authorization"] = f"Bearer {dongle.token}"
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(f"{dongle.base_url}{path}", data=data, method=method, headers=headers)
+class HttpStatusError(HidctlError):
+    """The endpoint answered with a non-2xx HTTP status."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class UnreachableError(HidctlError):
+    """The request was certainly not acted on, so another route may retry it."""
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, socket.gaierror):
+        return "name resolution failed"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timed out"
+    text = str(getattr(exc, "reason", None) or exc) or exc.__class__.__name__
+    return text
+
+
+def _resolve(host: str, port: int, timeout: float) -> list:
+    """getaddrinfo with a deadline (mDNS lookups of absent .local names can take seconds)."""
+    result: dict = {}
+
+    def work() -> None:
+        try:
+            result["addrs"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=work, name="hidctl-resolve", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise socket.timeout("name resolution timed out")
+    if "error" in result:
+        raise result["error"]
+    return result["addrs"]
+
+
+def _connect(host: str, port: int, timeout: float) -> socket.socket:
+    deadline = time.monotonic() + timeout
+    last: OSError | None = None
+    for family, kind, proto, _canon, addr in _resolve(host, port, timeout):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, kind, proto)
+        sock.settimeout(remaining)
+        try:
+            sock.connect(addr)
+            return sock
+        except OSError as exc:
+            last = exc
+            sock.close()
+    raise last or socket.timeout("connect timed out")
+
+
+def http_json(url: str, method: str, payload: dict | None, headers: dict | None = None,
+              timeout: float = 5.0, connect_timeout: float | None = None) -> dict:
+    """One JSON HTTP(S) request. Raises UnreachableError when nothing was delivered,
+    HttpStatusError for non-2xx replies, and HidctlError otherwise. Messages never
+    include header values."""
+    parts = urllib.parse.urlsplit(url)
+    https = parts.scheme == "https"
+    host = parts.hostname or ""
+    port = parts.port or (443 if https else 80)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace").strip()
-        raise HidctlError(f"HTTP {exc.code} from {dongle.base_url}{path}: {body}") from None
-    except (urllib.error.URLError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise HidctlError(f"cannot reach {dongle.base_url}{path}: {reason}") from None
+        sock = _connect(host, port, connect_timeout or timeout)
+    except OSError as exc:
+        raise UnreachableError(f"cannot reach {url}: {_describe(exc)}") from None
+    if https:
+        try:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        except (ssl.SSLError, OSError) as exc:
+            sock.close()
+            raise HidctlError(f"TLS connection to {url} failed: {_describe(exc)}") from None
+    sock.settimeout(timeout)
+    conn_cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
+    conn.sock = sock
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    try:
+        conn.request(method, target, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        status, raw = resp.status, resp.read()
+    except (OSError, http.client.HTTPException) as exc:
+        if method == "GET":
+            raise UnreachableError(f"request to {url} failed: {_describe(exc)}") from None
+        raise HidctlError(f"request to {url} failed after connecting: {_describe(exc)} "
+                          "(it may have been delivered, so it was not retried)") from None
+    finally:
+        conn.close()
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not 200 <= status < 300:
+        raise HttpStatusError(status, f"HTTP {status} from {url}: {text}")
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
     except json.JSONDecodeError:
-        raise HidctlError(f"non-JSON response from {dongle.base_url}{path}") from None
+        raise HidctlError(f"non-JSON response from {url}") from None
+
+
+def api_call(dongle: Dongle, method: str, path: str, payload: dict | None = None,
+             timeout: float = 5.0, connect_timeout: float | None = None) -> dict:
+    """Call the dongle's HTTP API directly over the LAN."""
+    headers = {"Authorization": f"Bearer {dongle.token}"} if dongle.token else {}
+    return http_json(f"{dongle.base_url}{path}", method, payload, headers,
+                     timeout=timeout, connect_timeout=connect_timeout)
+
+
+def relay_request(dongle: Dongle, method: str, path: str, payload: dict | None = None,
+                  timeout: float = 5.0, auth: bool = True) -> dict:
+    """Call a relay endpoint such as /health or /devices."""
+    base = dongle.relay_base
+    if not base:
+        raise HidctlError("no relay configured (set relay_url in the secrets file or registry)")
+    headers = {}
+    if auth:
+        if not dongle.relay_client_token:
+            raise HidctlError("no relay client token configured (relay_client_token)")
+        headers["Authorization"] = f"Bearer {dongle.relay_client_token}"
+    return http_json(f"{base}{path}", method, payload, headers, timeout=timeout)
+
+
+def relay_call(dongle: Dongle, method: str, path: str, payload: dict | None = None,
+               timeout: float = 5.0) -> dict:
+    """Call the dongle's HTTP API through the relay at /d/<device_id><path>."""
+    if not dongle.relay_configured:
+        raise HidctlError("relay route not configured (need relay_url, device_id and a client token)")
+    return relay_request(dongle, method, f"/d/{dongle.relay_device_id}{path}", payload, timeout=timeout)
+
+
+class Router:
+    """Caller that sends each request over the LAN, the relay, or LAN-then-relay."""
+
+    def __init__(self, dongle: Dongle, via: str = "auto", timeout: float = 5.0,
+                 connect_timeout: float = LAN_CONNECT_TIMEOUT):
+        if via not in VIA_CHOICES:
+            raise ValueError(f"via must be one of {', '.join(VIA_CHOICES)}")
+        self.dongle = dongle
+        self.via = via
+        self.timeout = timeout
+        self.connect_timeout = min(connect_timeout, timeout)
+        self.route_used: str | None = None
+        self.lan_error: str | None = None
+
+    def __call__(self, method: str, path: str, payload: dict | None) -> dict:
+        if self.via == "relay":
+            return self._relay(method, path, payload)
+        if self.via == "lan" or not self.dongle.relay_configured:
+            self.route_used = "lan"
+            return api_call(self.dongle, method, path, payload, timeout=self.timeout)
+        if self.lan_error is None:
+            try:
+                res = api_call(self.dongle, method, path, payload, timeout=self.timeout,
+                               connect_timeout=self.connect_timeout)
+                self.route_used = "lan"
+                return res
+            except UnreachableError as exc:
+                # Sticky for the rest of this invocation (e.g. a drag sequence).
+                self.lan_error = str(exc)
+                print(f"note: LAN unreachable ({exc}); using relay {self.dongle.relay_base}",
+                      file=sys.stderr)
+        return self._relay(method, path, payload)
+
+    def _relay(self, method: str, path: str, payload: dict | None) -> dict:
+        self.route_used = "relay"
+        return relay_call(self.dongle, method, path, payload, timeout=self.timeout)
 
 
 Caller = Callable[[str, str, "dict | None"], dict]
@@ -393,7 +665,49 @@ def run_drag(call: Caller, seq: list[dict]) -> dict:
 # Doctor
 # --------------------------------------------------------------------------
 STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "rssi", "ip",
-                 "kbd_leds", "queue_depth", "events_sent", "uptime_ms")
+                 "kbd_leds", "queue_depth", "events_sent", "uptime_ms",
+                 "relay_configured", "relay_connected", "relay_state", "relay_error")
+
+RelayProbe = Callable[[str, bool], dict]
+
+
+def check_relay(dongle: Dongle, probe: RelayProbe | None) -> dict:
+    """Relay configuration and reachability. Never includes tokens."""
+    if not dongle.relay_url:
+        return {"ok": True, "relay_configured": False}
+    result: dict = {
+        "relay_configured": dongle.relay_configured,
+        "relay_url": dongle.relay_url,
+        "device_id": dongle.relay_device_id,
+        "client_token_configured": bool(dongle.relay_client_token),
+    }
+    if not dongle.relay_configured or probe is None:
+        result["ok"] = False
+        result["problem"] = "relay incomplete (need relay_url, device_id and a client token)"
+        return result
+    try:
+        health = probe("/health", False)
+        result["relay_health"] = {
+            "ok": bool(health.get("ok")),
+            "reachable": True,
+            "connected_devices": health.get("connected_devices"),
+        }
+    except HidctlError as exc:
+        result["relay_health"] = {"ok": False, "reachable": False, "error": str(exc)}
+        result["ok"] = False
+        return result
+    try:
+        listing = probe("/devices", True)
+        devices = listing.get("devices") if isinstance(listing, dict) else None
+        devices = devices if isinstance(devices, list) else []
+        result["device_connected"] = any(
+            isinstance(d, dict) and d.get("id") == dongle.relay_device_id and d.get("connected")
+            for d in devices)
+    except HidctlError as exc:
+        result["device_connected"] = None
+        result["devices_error"] = str(exc)
+    result["ok"] = bool(result["relay_health"]["ok"] and result.get("device_connected"))
+    return result
 
 
 def check_secrets_file(path: Path) -> dict:
@@ -432,8 +746,8 @@ def check_secrets_file(path: Path) -> dict:
     return result
 
 
-def run_doctor(dongle: Dongle, call: Caller) -> dict:
-    """Read-only readiness summary. Never includes the token, SSIDs or Wi-Fi passwords."""
+def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = None) -> dict:
+    """Read-only readiness summary. Never includes tokens, SSIDs or Wi-Fi passwords."""
     checks: dict = {}
     if dongle.registry is not None:
         checks["registry"] = {"ok": True, "path": str(dongle.registry), "id": dongle.id}
@@ -465,6 +779,11 @@ def run_doctor(dongle: Dongle, call: Caller) -> dict:
         except HidctlError as exc:
             checks["status"] = {"ok": False, "authenticated": False, "error": str(exc)}
 
+    route = getattr(call, "route_used", None)
+    if route:
+        checks["health"]["route"] = route
+    checks["relay"] = check_relay(dongle, relay_probe)
+
     usb_mounted = checks["status"].get("usb_mounted", checks["health"].get("usb_mounted"))
     return {
         "ok": all(c.get("ok") for c in checks.values()),
@@ -485,10 +804,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--host", default=None, help="Hostname or IP override")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--timeout", type=float, default=5.0)
+    ap.add_argument("--via", choices=VIA_CHOICES, default=os.environ.get("USB_HID_VIA") or "auto",
+                    help="Route: auto (LAN, then relay if unreachable), lan, or relay "
+                         "(default: $USB_HID_VIA or auto)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="Print discovered dongles as JSON (no secrets)")
-    sub.add_parser("doctor", help="Read-only readiness check (secrets file, /health, /status) as JSON")
+    sub.add_parser("doctor", help="Read-only readiness check (secrets file, /health, /status, relay) as JSON")
+    sub.add_parser("devices", help="List devices connected to the relay (GET <relay_url>/devices)")
     sub.add_parser("health", help="Unauthenticated liveness check")
     sub.add_parser("status", help="Authenticated device status")
 
@@ -604,15 +927,26 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             raise
 
-        def call(method: str, path: str, payload: dict | None) -> dict:
-            return api_call(dongle, method, path, payload, timeout=args.timeout)
+        call = Router(dongle, args.via, timeout=args.timeout)
+
+        def relay_probe(path: str, auth: bool) -> dict:
+            return relay_request(dongle, "GET", path, None, timeout=args.timeout, auth=auth)
 
         if args.cmd == "doctor":
-            report = run_doctor(dongle, call)
+            report = run_doctor(dongle, call, relay_probe)
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 1
 
-        if args.cmd != "health" and not dongle.token:
+        if args.cmd == "devices":
+            if not dongle.relay_url:
+                raise HidctlError("no relay configured (set relay_url in the secrets file or registry)")
+            res = relay_request(dongle, "GET", "/devices", None, timeout=args.timeout)
+            print(json.dumps(res, indent=2))
+            return 0
+
+        if args.via == "relay" and not dongle.relay_configured:
+            raise HidctlError("--via relay needs relay_url, device_id and a relay client token")
+        if args.via != "relay" and args.cmd != "health" and not dongle.token:
             print(f"warning: no token in {dongle.secrets_file}; authenticated calls will fail",
                   file=sys.stderr)
 

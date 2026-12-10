@@ -19,8 +19,9 @@
 
 #include "tusb.h"
 #include "generated_config.h"
+#include "relay_client.h"
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -421,6 +422,7 @@ static bool check_auth_header(const char *headers) {
 //--------------------------------------------------------------------+
 #define HTTP_REQ_BUF_SIZE 2048
 #define HTTP_RESP_BUF_SIZE 1024
+#define API_RESP_BUF_SIZE 768
 
 typedef struct {
     struct tcp_pcb *pcb;
@@ -483,21 +485,26 @@ static void http_send_json(http_conn_t *c, int code, const char *status, const c
     http_try_send(c);
 }
 
-static void handle_http_request(http_conn_t *c, const char *method, const char *path,
-                                const char *headers, const char *body) {
-    char resp_body[512];
+static int api_reply(char *resp_buf, size_t resp_cap, int code, const char *body) {
+    snprintf(resp_buf, resp_cap, "%s", body);
+    return code;
+}
+
+int dispatch_api_request(const char *method, const char *path, const char *body,
+                         bool authenticated, char *resp_buf, size_t resp_cap) {
+    if (!body) body = "";
+    if (resp_cap == 0) return 500;
+    resp_buf[0] = '\0';
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-        snprintf(resp_body, sizeof(resp_body),
+        snprintf(resp_buf, resp_cap,
                  "{\"ok\":true,\"hostname\":\"%s\",\"version\":\"%s\",\"usb_mounted\":%s}\n",
                  HID_HOSTNAME, FW_VERSION, tud_mounted() ? "true" : "false");
-        http_send_json(c, 200, "OK", resp_body);
-        return;
+        return 200;
     }
 
-    if (!check_auth_header(headers)) {
-        http_send_json(c, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n");
-        return;
+    if (!authenticated) {
+        return api_reply(resp_buf, resp_cap, 401, "{\"ok\":false,\"error\":\"unauthorized\"}\n");
     }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/status") == 0) {
@@ -513,12 +520,14 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
         char ip_str[20];
         ip4addr_ntoa_r(ip, ip_str, sizeof(ip_str));
 
-        snprintf(resp_body, sizeof(resp_body),
+        snprintf(resp_buf, resp_cap,
                  "{\"ok\":true,\"hostname\":\"%s\",\"version\":\"%s\","
                  "\"uid\":\"%s\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
                  "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%ld,"
                  "\"usb_mounted\":%s,\"usb_suspended\":%s,"
-                 "\"kbd_leds\":%u,\"queue_depth\":%u,\"events_sent\":%lu,\"uptime_ms\":%llu}\n",
+                 "\"kbd_leds\":%u,\"queue_depth\":%u,\"events_sent\":%lu,\"uptime_ms\":%llu,"
+                 "\"relay_configured\":%s,\"relay_connected\":%s,"
+                 "\"relay_state\":\"%s\",\"relay_error\":\"%s\"}\n",
                  HID_HOSTNAME, FW_VERSION,
                  uid_str, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  wifi_connected_ssid, ip_str, (long)rssi,
@@ -527,16 +536,18 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
                  (unsigned)current_kbd_leds,
                  (unsigned)hid_queue_count(),
                  (unsigned long)hid_events_sent,
-                 (unsigned long long)to_ms_since_boot(get_absolute_time()));
-        http_send_json(c, 200, "OK", resp_body);
-        return;
+                 (unsigned long long)to_ms_since_boot(get_absolute_time()),
+                 relay_client_enabled() ? "true" : "false",
+                 relay_client_connected() ? "true" : "false",
+                 relay_client_state_name(),
+                 relay_client_last_error());
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/type") == 0) {
         char text[240];
         if (!json_get_string(body, "text", text, sizeof(text))) {
-            http_send_json(c, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing text\"}\n");
-            return;
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing text\"}\n");
         }
         int32_t delay_ms = 12;
         json_get_int(body, "delay_ms", &delay_ms);
@@ -545,8 +556,7 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
 
         size_t tlen = strlen(text);
         if (tlen * 2 > hid_queue_free()) {
-            http_send_json(c, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"queue full\"}\n");
-            return;
+            return api_reply(resp_buf, resp_cap, 429, "{\"ok\":false,\"error\":\"queue full\"}\n");
         }
 
         int queued = 0;
@@ -565,9 +575,8 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
             hid_queue_push(&up);
             queued++;
         }
-        snprintf(resp_body, sizeof(resp_body), "{\"ok\":true,\"chars\":%d}\n", queued);
-        http_send_json(c, 200, "OK", resp_body);
-        return;
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"chars\":%d}\n", queued);
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/key") == 0) {
@@ -601,8 +610,7 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
             hid_queue_push(&ev);
             hid_queue_push(&up);
         }
-        http_send_json(c, 200, "OK", "{\"ok\":true}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/kbd/release") == 0) {
@@ -615,29 +623,25 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
         hid_queue_push(&kbd_up);
         hid_queue_push(&m_up);
         hid_queue_push(&cc_up);
-        http_send_json(c, 200, "OK", "{\"ok\":true}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/consumer/key") == 0) {
         int32_t usage = -1;
         int32_t hold_ms = 40;
         if (!json_get_int(body, "usage", &usage)) {
-            http_send_json(c, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing usage\"}\n");
-            return;
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing usage\"}\n");
         }
         // The report descriptor declares a logical/usage range of 0x000..0x3FF.
         if (usage < 1 || usage > 0x03FF) {
-            http_send_json(c, 400, "Bad Request", "{\"ok\":false,\"error\":\"usage out of range\"}\n");
-            return;
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"usage out of range\"}\n");
         }
         json_get_int(body, "hold_ms", &hold_ms);
         if (hold_ms < 4) hold_ms = 4;
         if (hold_ms > 2000) hold_ms = 2000;
 
         if (hid_queue_free() < 2) {
-            http_send_json(c, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"queue full\"}\n");
-            return;
+            return api_reply(resp_buf, resp_cap, 429, "{\"ok\":false,\"error\":\"queue full\"}\n");
         }
         hid_event_t down = {.type = EV_CONSUMER, .delay_ms = (uint16_t)hold_ms};
         down.u.consumer.usage = (uint16_t)usage;
@@ -645,9 +649,8 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
         up.u.consumer.usage = 0;
         hid_queue_push(&down);
         hid_queue_push(&up);
-        snprintf(resp_body, sizeof(resp_body), "{\"ok\":true,\"usage\":%ld}\n", (long)usage);
-        http_send_json(c, 200, "OK", resp_body);
-        return;
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usage\":%ld}\n", (long)usage);
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/move") == 0) {
@@ -682,9 +685,8 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
             steps++;
         } while ((dx != 0 || dy != 0 || wheel != 0 || pan != 0) && steps < 64);
 
-        snprintf(resp_body, sizeof(resp_body), "{\"ok\":true,\"steps\":%d}\n", steps);
-        http_send_json(c, 200, "OK", resp_body);
-        return;
+        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"steps\":%d}\n", steps);
+        return 200;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/abs") == 0) {
@@ -712,8 +714,7 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
         ev.u.abs.pan = (int8_t)(pan > 127 ? 127 : (pan < -127 ? -127 : pan));
         hid_queue_push(&ev);
 
-        http_send_json(c, 200, "OK", "{\"ok\":true}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/click") == 0) {
@@ -762,8 +763,7 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
             }
         }
         current_mouse_buttons = 0;
-        http_send_json(c, 200, "OK", "{\"ok\":true}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/mouse/scroll") == 0) {
@@ -775,25 +775,42 @@ static void handle_http_request(http_conn_t *c, const char *method, const char *
         ev.u.rel.wheel = (int8_t)(wheel > 127 ? 127 : (wheel < -127 ? -127 : wheel));
         ev.u.rel.pan = (int8_t)(pan > 127 ? 127 : (pan < -127 ? -127 : pan));
         hid_queue_push(&ev);
-        http_send_json(c, 200, "OK", "{\"ok\":true}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/reboot/bootsel") == 0) {
         pending_action_at = make_timeout_time_ms(200);
         pending_bootsel = true;
-        http_send_json(c, 200, "OK", "{\"ok\":true,\"rebooting\":\"bootsel\"}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true,\"rebooting\":\"bootsel\"}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/reboot") == 0) {
         pending_action_at = make_timeout_time_ms(200);
         pending_reboot = true;
-        http_send_json(c, 200, "OK", "{\"ok\":true,\"rebooting\":\"normal\"}\n");
-        return;
+        return api_reply(resp_buf, resp_cap, 200, "{\"ok\":true,\"rebooting\":\"normal\"}\n");
     }
 
-    http_send_json(c, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}\n");
+    return api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"not found\"}\n");
+}
+
+static const char *http_reason(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 404: return "Not Found";
+        case 413: return "Payload Too Large";
+        case 429: return "Too Many Requests";
+        default:  return "Internal Server Error";
+    }
+}
+
+static void handle_http_request(http_conn_t *c, const char *method, const char *path,
+                                const char *headers, const char *body) {
+    char resp_body[API_RESP_BUF_SIZE];
+    int code = dispatch_api_request(method, path, body, check_auth_header(headers),
+                                    resp_body, sizeof(resp_body));
+    http_send_json(c, code, http_reason(code), resp_body);
 }
 
 static int parse_content_length(const char *headers) {
@@ -1152,6 +1169,7 @@ int main(void) {
 
         if (absolute_time_diff_us(get_absolute_time(), next_wifi_poll) <= 0) {
             wifi_task();
+            relay_client_task(wifi_state == WIFI_STATE_CONNECTED);
             led_task();
             next_wifi_poll = make_timeout_time_ms(50);
         }

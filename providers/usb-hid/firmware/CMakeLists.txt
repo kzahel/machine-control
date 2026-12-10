@@ -14,6 +14,7 @@ pico_sdk_init()
 
 add_executable(pico_wireless_hid
     main.c
+    relay_client.c
     usb_descriptors.c
 )
 
@@ -28,6 +29,11 @@ target_link_libraries(pico_wireless_hid
     pico_rand
     pico_cyw43_arch_lwip_threadsafe_background
     pico_lwip_mdns
+    # Outbound wss:// relay client (lwIP altcp_tls over Mbed TLS; config in
+    # mbedtls_config.h). Unused code is dropped by --gc-sections when the
+    # relay is not configured.
+    pico_lwip_mbedtls
+    pico_mbedtls
     hardware_watchdog
     tinyusb_device
 )

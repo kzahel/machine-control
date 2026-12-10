@@ -1,8 +1,10 @@
 # USB HID Dongle Relay
 
 Status: **Current** — implemented and covered by the automated suite in
-`test/relay.test.mjs`. **Proposal** — no live deployment or firmware client
-evidence yet; the Pico 2 W relay client is the next milestone.
+`test/relay.test.mjs`. The Pico 2 W client is implemented in
+`../firmware/relay_client.c` and `hidctl --via relay|auto` uses the caller
+API; the client is tested on the host only (see the provider README).
+**Proposal** — no live deployment or hardware evidence yet.
 
 The relay lets a controller reach a wireless HID dongle that is not on its
 LAN. The dongle opens an outbound WebSocket to the relay and keeps it open.

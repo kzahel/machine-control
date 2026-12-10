@@ -4,7 +4,17 @@ Status: **Current** — firmware v0.1.0 (keyboard, relative and absolute mouse,
 Wi-Fi, mDNS, Bearer-authenticated HTTP) was live-tested on macOS and an
 iPhone. **Proposal** — v0.2.0 adds a USB Consumer Control interface,
 `POST /consumer/key`, and `hidctl consumer`/`drag`/`list`; it compiles and
-its client is unit-tested, but it has no live evidence yet.
+its client is unit-tested, but it has no live evidence yet. **Proposal** —
+v0.3.0 adds an outbound `wss://` relay client in the firmware and
+`hidctl --via auto|lan|relay` plus `hidctl devices`. The firmware compiles and
+links for `pico2_w`; the relay client's WebSocket upgrade, framing, request
+handling, and reconnect logic are tested on the host against stub lwIP
+(`tests/test_relay_client_host.py`). On the host, Mbed TLS built with the
+firmware's `mbedtls_config.h` and pinned roots completed a TLS 1.2 handshake
+with a live Let's Encrypt relay endpoint (4-certificate ECDSA chain: leaf,
+YE1, Root YE, and ISRG Root X2 cross-signed by X1); X1 alone and X2 alone
+each verified it, and an unrelated root and a wrong host name were rejected.
+It has not yet run against a live relay on hardware.
 
 This is an **outer route**. A Raspberry Pi Pico 2 W plugs into the target's USB
 port as an ordinary keyboard, mouse, and consumer-control device. It joins
@@ -22,10 +32,12 @@ healthy, use that inner route instead (see
 
 ```text
 controller (hidctl / agent)
-   │  HTTP/JSON + Bearer token over LAN (mDNS <hostname>.local)
+   │  LAN: HTTP/JSON + Bearer token (mDNS <hostname>.local)
+   │  or relay: HTTPS /d/<device_id>/... ──▶ relay ◀── outbound wss:// from the dongle
    ▼
 Pico 2 W firmware  (C / Pico SDK + TinyUSB + lwIP, no RTOS)
-   │  lwIP raw TCP server → HID event ring buffer (512 events)
+   │  LAN HTTP server and relay client → dispatch_api_request()
+   │  → HID event ring buffer (512 events)
    │  main loop drains the queue with per-event delays
    ▼
 USB device: 4 HID interfaces, nothing else
@@ -52,18 +64,27 @@ Design choices:
 - **Safe on unplug.** Queued events are dropped while USB is unmounted, so
   stale input is not replayed later. A suspended host is woken with
   remote-wakeup before input is sent.
+- **One dispatcher.** The LAN HTTP server and the relay client both call
+  `dispatch_api_request()`, so both routes run the same handlers against the
+  same queue.
+- **Optional relay.** When `relay_url` is configured, the firmware keeps an
+  outbound WebSocket to the relay (see [Relay client](#relay-client)), so the
+  dongle is reachable from outside its LAN without inbound ports.
 
 Files:
 
 | Path | Purpose |
 | --- | --- |
-| `firmware/main.c` | Wi-Fi state machine, mDNS, HTTP server, auth, HID queue, LED |
+| `firmware/main.c` | Wi-Fi state machine, mDNS, HTTP server, auth, `dispatch_api_request()`, HID queue, LED |
+| `firmware/relay_client.c`, `relay_client.h` | Outbound `wss://` relay client: DNS, TLS, WebSocket upgrade and framing, reconnect |
+| `firmware/mbedtls_config.h` | Lean Mbed TLS 3.6 configuration for the relay client |
 | `firmware/usb_descriptors.c` | Device, configuration, report, and string descriptors |
 | `firmware/tusb_config.h`, `lwipopts.h`, `CMakeLists.txt` | Build configuration |
 | `scripts/init-secrets.py` | Creates/updates the local secrets file (mode `0600`) |
 | `scripts/build-and-flash.py` | Generates the build-local config header, builds, flashes |
 | `scripts/hidctl.py`, `bin/hidctl` | Stdlib-only CLI client |
-| `tests/test_hidctl.py` | Client unit tests (no network or real secrets) |
+| `tests/test_hidctl.py` | Client and build-script unit tests (loopback servers only, no real secrets) |
+| `tests/test_relay_client_host.py`, `tests/firmware_host/` | Host build of `relay_client.c` against stub lwIP, driven through ctypes |
 | `relay/` | Node.js WebSocket/HTTP relay for off-LAN access; see [`relay/README.md`](relay/README.md) |
 
 ## Hardware
@@ -129,6 +150,23 @@ with mode `0600`:
 The `usb_*` keys are optional; the defaults are shown. `country` accepts
 `WORLDWIDE`, `US`, `GB`/`UK`, `DE`, `FR`, `CH`, `AT`, `IT`, and `PL`.
 
+Optional relay keys (all omitted means no relay; the firmware then contains
+no TLS code):
+
+| Key | Meaning |
+| --- | --- |
+| `relay_url` | `https://host[:port][/prefix]` (or `http://` for a plain test relay). `wss://`/`ws://` are accepted as aliases. |
+| `device_id` | Relay device ID; default `hostname`, then `pico-hid-1`. Must match `^[A-Za-z0-9._-]{1,64}$`. |
+| `relay_device_token` (or `device_token`) | Compiled into the firmware for `Authorization` on the WebSocket upgrade. Default `token`. |
+| `relay_client_token` (or `client_token`) | Used by `hidctl` and the BOOTSEL fallback for relay calls. Default `token`. |
+| `relay_ca_pem` or `relay_ca_file` | PEM certificates to trust instead of the pinned ISRG Root X1/X2 (for a private CA or a future Let's Encrypt root). |
+
+`init-secrets.py --relay-url URL [--device-id ID]` adds these and generates
+separate random device and client tokens; `--rotate-relay-tokens` replaces
+them, and `--relay-secrets-out PATH` writes or updates the relay's own
+secrets file (`{"client_token", "devices": {id: token}}`, mode `0600`) to
+copy to the relay host.
+
 ```sh
 # Create or update the secrets file. Wi-Fi passwords are read from a hidden prompt
 # or the macOS Keychain; the token is generated. Nothing secret is printed.
@@ -150,8 +188,53 @@ compiled into the UF2, so treat a built UF2 as secret.
 Flashing first tries `picotool load -f`. That works when the board is already
 in BOOTSEL mode; the HID firmware has no picotool reset interface. If it
 fails, the script sends `POST /reboot/bootsel` over Wi-Fi to the running
-firmware and retries. As a last resort, hold BOOTSEL while plugging the board
-in.
+firmware and retries. If that LAN request fails and `relay_url` is
+configured, it sends the same request through the relay. As a last resort,
+hold BOOTSEL while plugging the board in.
+
+`--dummy-build` uses placeholder values that include a relay URL, so the
+compile check builds and links the TLS and WebSocket code. The build prints
+the ELF's `text`/`data`/`bss` with `arm-none-eabi-size`. With the relay, a
+v0.3.0 dummy build is about 537 KB of flash (text) and 87 KB of static RAM
+(data + bss); without it, about 410 KB and 71 KB. The 220 KB CYW43439
+Wi-Fi firmware blob is part of `text` in both. A TLS connection also
+allocates from the heap: 16 KB receive and 4 KB send record buffers plus the
+handshake working set (an estimate of 25-40 KB in total; not yet measured on
+hardware).
+
+## Relay client
+
+With `relay_url` set, the firmware connects out to the relay described in
+[`relay/README.md`](relay/README.md):
+
+1. resolve the host with lwIP DNS;
+2. connect with lwIP `altcp_tls` over Mbed TLS: TLS 1.2, SNI, and a
+   required certificate chain to the pinned ISRG Root X1 or X2 (or the
+   `relay_ca_pem` override) with host name verification;
+3. send `GET <prefix>/ws/device/<device_id>` with `Upgrade: websocket`, a
+   random `Sec-WebSocket-Key`, and `Authorization: Bearer <device token>`,
+   and check `Sec-WebSocket-Accept`;
+4. answer request frames `{"id","method","path","body"}` with masked reply
+   frames `{"id","status","body"}`, where `body` is the handler's JSON;
+   answer pings with pongs; and
+5. on any error, a close frame, or 65 s without traffic (the relay pings
+   every 25 s), close and reconnect after an exponential backoff from 2 s to
+   30 s with jitter. A session that lasted at least 30 s resets the backoff.
+
+All of this runs from the main loop and lwIP callbacks without blocking, so
+USB and HID reports keep flowing. Requests through the relay are treated as
+authenticated: the relay has already checked the caller's client token, and
+the device authenticated the relay by its certificate. A relay request over
+2048 bytes gets `413`; the dongle's own handlers limit `type` text to 239
+characters anyway. `/status` reports `relay_configured`, `relay_connected`,
+`relay_state` (`disabled`, `idle`, `resolving`, `connecting`, `upgrading`,
+`connected`, `closing`, `backoff`), and `relay_error` (the last failure
+reason, never a secret).
+
+Certificate validity dates are not checked, because the dongle has no
+trusted clock. Chain, signature, and host name checks are enforced. TLS 1.3
+is not enabled (it would need Mbed TLS's PSA core); Caddy, nginx, and Go
+servers accept TLS 1.2.
 
 ## CLI (`bin/hidctl`)
 
@@ -172,8 +255,20 @@ the dongle as follows:
   `secrets_source`.
 - **Host:** `--host`, then the entry's `hardware.mdns_host`, then
   `<hostname>.local` from the secrets file, then `pico-hid.local`.
-- **Relay:** the entry's `hardware.relay_url` is shown by `list` and
-  `doctor`. Commands do not use it yet; they always go over the LAN.
+- **Relay:** the entry's `hardware.relay_url`, then `relay_url` from the
+  secrets file. The device ID and client token come from the secrets file
+  (see above).
+- **Route:** `--via auto|lan|relay`, then `$USB_HID_VIA`, default `auto`.
+  `auto` tries the LAN with a 2.5 s connect timeout (name resolution
+  included). It falls back to `<relay_url>/d/<device_id>/<path>` with the
+  client token only when the LAN request was certainly not delivered: name
+  resolution failure, connection refused or unreachable, connect timeout, or
+  any network failure of a `GET`. A `POST` that fails after connecting is
+  reported, not retried, because the dongle may have queued it. HTTP errors
+  from the dongle (400, 401, 429, ...) never trigger a fallback. Once the
+  LAN has failed, the rest of that invocation (for example a `drag`) uses
+  the relay, with one note on stderr. Without a relay configuration, `auto`
+  is the same as `lan`.
 
 If no registry is found, `hidctl` uses the default secrets file.
 
@@ -207,6 +302,8 @@ A registry entry looks like this (private inventory, not in this repository):
 ```sh
 bin/hidctl list                                   # discovered dongles as JSON; never tokens/passwords
 bin/hidctl doctor                                 # read-only readiness JSON; exit 0 only if all checks pass
+bin/hidctl devices                                # GET <relay_url>/devices; never prints tokens
+bin/hidctl --via relay status                     # any command, forced through the relay (or --via lan)
 bin/hidctl health                                 # unauthenticated liveness
 bin/hidctl status                                 # Wi-Fi, USB mount/suspend, queue, firmware version
 bin/hidctl type 'hello world\n'                   # US-ASCII; \n => Enter
@@ -242,7 +339,16 @@ Consumer names: `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
 - `checks.status`: an authenticated `GET /status`, reduced to version, USB
   state, RSSI, IP, queue depth, event count, uptime, and `wifi_connected`.
   The SSID, MAC, and board UID are left out. This check is skipped when the
-  dongle is unreachable or no token is configured.
+  dongle is unreachable or no token is configured. With firmware 0.3.0 it
+  also carries `relay_configured`, `relay_connected`, `relay_state`, and
+  `relay_error`. `checks.health.route` says whether `lan` or `relay`
+  answered.
+- `checks.relay`: `{"ok": true, "relay_configured": false}` without a
+  relay. Otherwise `relay_configured`, `relay_url`, `device_id`,
+  `client_token_configured`, `relay_health` (unauthenticated `GET /health`
+  on the relay), and `device_connected` (from the authenticated
+  `GET /devices`). It passes only when the relay answers and lists this
+  device as connected.
 
 `ok` is true only when every check passes. `ready` is true when the
 authenticated status works and USB is mounted. If the dongle cannot be
@@ -268,7 +374,7 @@ it. Check the effect with a separate observation route.
 | Method & path | Body | Effect |
 | --- | --- | --- |
 | `GET /health` | — | `{"ok", "hostname", "version", "usb_mounted"}`; no auth |
-| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms` |
+| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error` |
 | `POST /kbd/type` | `{"text": str ≤239, "delay_ms": 4..200 = 12}` | US-ASCII press/release per character; returns `chars`; non-ASCII skipped |
 | `POST /kbd/key` | `{"modifiers": u8, "keys": [≤6 usages], "action": "tap"\|"down"\|"up", "hold_ms": 4..2000 = 20}` | Boot keyboard report |
 | `POST /kbd/release` | `{}` | Clears the queue; sends keyboard, mouse-button, and consumer (`0x0000`) releases |
@@ -328,13 +434,26 @@ LShift, `0x04` LAlt, `0x08` LGUI, `0x10`–`0x80` right-hand modifiers).
   leaked.
 - Anyone holding the token can type on the target as its keyboard. Treat it
   like the target's console access.
+- With a relay, the relay client token grants the same power from anywhere
+  the relay is reachable, and whoever operates the relay can inject input.
+  Requests forwarded by the relay skip the dongle's own token check. Keep
+  device and client tokens separate (`init-secrets.py` does), and rotate them
+  with `--rotate-relay-tokens` if one leaks. The device token is compiled
+  into the UF2.
+- The relay connection is authenticated by TLS against pinned roots and the
+  relay host name. Validity dates are not checked (no trusted clock), so an
+  expired certificate for the right name and chain is accepted.
 
 ## Tests
 
 ```sh
 python3 -m unittest discover -s providers/usb-hid/tests -v
 providers/usb-hid/scripts/build-and-flash.py --dummy-build --clean
+(cd providers/usb-hid/relay && npm ci && npm test)
 ```
 
-`bin/check` runs the unit tests. The firmware compile check requires the
-toolchain above and is not part of `bin/check`.
+`bin/check` runs the unit tests. `test_relay_client_host.py` compiles
+`firmware/relay_client.c` with the host C compiler, stub lwIP/Pico headers,
+and the SDK's Mbed TLS SHA-1/base64 sources; it is skipped when no compiler
+or Pico SDK is found. The firmware compile check requires the toolchain
+above and is not part of `bin/check`.

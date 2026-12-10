@@ -7,7 +7,9 @@ description: Drive a target through a registered wireless USB HID dongle (Pico 2
 
 The dongle is plugged into the target's USB port and acts as an ordinary
 keyboard, boot mouse, absolute pointer, and Consumer Control device. The
-controller sends it authenticated HTTP/JSON commands over Wi-Fi. The client
+controller sends it authenticated HTTP/JSON commands over Wi-Fi, either
+directly on the LAN or through an optional relay that the dongle reaches
+with an outbound `wss://` connection. The client
 and firmware are in [`providers/usb-hid`](../../providers/usb-hid/README.md);
 use `providers/usb-hid/bin/hidctl` from this checkout.
 
@@ -61,12 +63,39 @@ hidctl status      # adds Wi-Fi, usb_suspended, queue_depth, events_sent, versio
 `usb_mounted: false` means the dongle is unplugged, the target is off, or
 the target has not enumerated it yet. Input sent in that state is dropped.
 
+## LAN or relay
+
+When the secrets file or registry entry has a `relay_url`, every command
+accepts `--via auto|lan|relay` (default `auto`, or `$USB_HID_VIA`):
+
+- `auto` tries the dongle on the LAN with a 2.5 s connect timeout and falls
+  back to the relay only when the LAN request was certainly not delivered
+  (name resolution or connect failure, or any network failure of a GET).
+  It prints a one-line note on stderr when it falls back. HTTP errors such
+  as 400, 401, or 429 are returned as errors and never retried elsewhere.
+- `lan` uses only the LAN; `relay` uses only `<relay_url>/d/<device_id>/...`.
+
+```sh
+hidctl devices                 # devices connected to the relay (no tokens printed)
+hidctl --via relay status      # check the dongle through the relay
+```
+
+`doctor` adds `checks.relay` with `relay_configured`, `relay_url`,
+`relay_health`, and `device_connected`. Relay errors such as
+`503 device offline` mean the dongle is not connected to the relay; check
+`hidctl --via lan status` for its `relay_state` and `relay_error`. A POST
+that fails after the LAN connection was made is not retried over the relay,
+because the dongle may already have queued it; observe the target before you
+resend.
+
 ## Commands
 
 Commands below omit the `providers/usb-hid/bin/` prefix and `--dongle ID`.
 
 ```sh
 hidctl doctor                           # readiness summary (exit 1 if any check fails)
+hidctl devices                          # relay's connected devices (when relay_url is configured)
+hidctl --via relay type 'text'          # any command: --via auto (default) | lan | relay
 hidctl type 'text\n'                    # US-ASCII only; \n = Enter; --delay-ms 4..200
 hidctl key cmd+space                    # modifiers: ctrl alt/opt shift cmd/gui/win (+ r* variants)
 hidctl key ctrl+alt+del
@@ -108,8 +137,9 @@ or changed setting as done without evidence.
 
 ## Safety rules
 
-- Never print, echo, or log the token, Wi-Fi passwords, or the secrets file.
-  Do not `cat` the secrets file. `hidctl list` and `doctor` are safe to show.
+- Never print, echo, or log the token, relay tokens, Wi-Fi passwords, or the
+  secrets file. Do not `cat` the secrets file. `hidctl list`, `devices`, and
+  `doctor` are safe to show.
 - After an error, interruption, or `--action down`, run `hidctl release`
   before anything else, so no key or button stays held on the target.
 - Before typing a password, credential, or destructive confirmation, check
