@@ -21,6 +21,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # hid_desc_util
 
 import hidctl  # noqa: E402
 
@@ -1376,16 +1377,8 @@ class FirmwareBleConfigTests(unittest.TestCase):
     FIRMWARE = SCRIPTS.parent / "firmware"
 
     def report_map(self) -> list[int]:
-        import re
-        text = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
-        body = re.search(r"hid_report_map\[\]\s*=\s*\{(.*?)\n\};", text, re.S).group(1)
-        body = re.sub(r"//[^\n]*", "", body)
-        consts = {"REPORT_ID_KEYBOARD": 1, "REPORT_ID_MOUSE": 2, "REPORT_ID_CONSUMER": 3}
-        out = []
-        for tok in (t.strip() for t in body.split(",")):
-            if tok:
-                out.append(consts[tok] if tok in consts else int(tok, 16))
-        return out
+        import hid_desc_util  # tests/ helper: compiles the real initializer
+        return hid_desc_util.ble_report_map()
 
     @staticmethod
     def report_bits(desc: list[int]) -> dict:
@@ -1404,19 +1397,25 @@ class FirmwareBleConfigTests(unittest.TestCase):
                 count = data
             elif tag_type == 0x84:
                 rid = data
-            elif tag_type in (0x80, 0x90):  # Input, Output
-                key = ("in" if tag_type == 0x80 else "out", rid)
+            elif tag_type in (0x80, 0x90, 0xB0):  # Input, Output, Feature
+                key = ({0x80: "in", 0x90: "out", 0xB0: "feat"}[tag_type], rid)
                 bits[key] = bits.get(key, 0) + size * count
             i += 1 + n
         return bits
 
     def test_report_sizes_match_sent_reports(self) -> None:
         bits = self.report_bits(self.report_map())
-        self.assertEqual(bits, {("in", 1): 64, ("out", 1): 8, ("in", 2): 40, ("in", 3): 16})
+        self.assertEqual(bits, {("in", 1): 64, ("out", 1): 8, ("in", 2): 40, ("in", 3): 16,
+                                ("in", 4): 56, ("feat", 4): 8, ("in", 5): 56})
         src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("uint8_t r[8] = {modifiers, 0,", src)
         self.assertIn("uint8_t r[5] = {(uint8_t)(buttons & 0x1F)", src)
         self.assertIn("uint8_t r[2] = {(uint8_t)(usage & 0xFF)", src)
+        self.assertIn("uint8_t r[PH_TOUCH_REPORT_LEN];\n    ph_pack_touch(", src)
+        self.assertIn("uint8_t r[PH_GAMEPAD_REPORT_LEN];\n    ph_pack_gamepad(", src)
+        header = (self.FIRMWARE / "hid_report_desc.h").read_text(encoding="utf-8")
+        self.assertIn("#define PH_TOUCH_REPORT_LEN  7", header)
+        self.assertIn("#define PH_GAMEPAD_REPORT_LEN 7", header)
 
     def test_gatt_profile(self) -> None:
         import re
@@ -1425,13 +1424,14 @@ class FirmwareBleConfigTests(unittest.TestCase):
         self.assertIn("#import <battery_service.gatt>", gatt)
         self.assertIn("#import <device_information_service.gatt>", gatt)
         refs = re.findall(r"^REPORT_REFERENCE, READ, (\d+), (\d+)", gatt, re.M)
-        self.assertEqual(refs, [("1", "1"), ("1", "2"), ("2", "1"), ("3", "1")])
+        self.assertEqual(refs, [("1", "1"), ("1", "2"), ("2", "1"), ("3", "1"), ("4", "1"), ("4", "3"),
+                                ("5", "1")])
         reports = [line for line in gatt.splitlines()
                    if line.startswith("CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT,")]
-        self.assertEqual(len(reports), 4)
+        self.assertEqual(len(reports), 7)
         self.assertTrue(all("ENCRYPTION_KEY_SIZE_16" in line for line in reports))
         src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
-        self.assertIn("#define HID_REPORT_COUNT 4", src)
+        self.assertIn("#define HID_REPORT_COUNT 7", src)
         self.assertIn("SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING", src)
         self.assertIn("IO_CAPABILITY_NO_INPUT_NO_OUTPUT", src)
 
@@ -1455,7 +1455,7 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.5.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.6.0"', main_c)
         self.assertIn('{\\"ok\\":false,\\"error\\":\\"absolute mouse requires usb transport\\"}', main_c)
 
 
@@ -1539,9 +1539,12 @@ class M6CommandTests(unittest.TestCase):
                          [{"op": "wait", "ms": 1}, {"op": "wait", "ms": 2}])
 
     def test_batch_step_byte_limit(self) -> None:
-        # {"op":"type","text":"..."} is 23 bytes plus the escaped text.
+        # {"op":"type","text":"..."} is 23 bytes plus the escaped text. A
+        # 1023-byte step passes the byte check but, at 1024 events, can never
+        # fit the queue.
         fits = [{"op": "type", "text": "\n" * 488 + "a" * 24}]  # 1023 bytes serialized
-        self.assertEqual(hidctl.normalize_batch(fits)["steps"], fits)
+        with self.assertRaisesRegex(ValueError, r"^batch expands to 1024 HID events"):
+            hidctl.normalize_batch(fits)
         over = [{"op": "wait", "ms": 1}, {"op": "type", "text": "\n" * 489 + "a" * 23}]  # 1024 bytes
         with self.assertRaisesRegex(ValueError, r"^steps\[1\]: step is 1024 bytes serialized \(max 1023\)"):
             hidctl.normalize_batch(over)
@@ -1551,6 +1554,65 @@ class M6CommandTests(unittest.TestCase):
             rc = hidctl.main(["batch", "--dry-run", "--json", json.dumps(over)])
         self.assertNotEqual(rc, 0)
         self.assertNotIn('"dry_run"', out.getvalue())
+
+    def test_batch_event_count_per_op(self) -> None:
+        cases = [
+            ({"op": "key", "key": 4}, 2), ({"op": "key", "key": 4, "action": "down"}, 1),
+            ({"op": "key", "action": "up"}, 1), ({"op": "type", "text": "abc"}, 6),
+            ({"op": "mouse_move"}, 1), ({"op": "mouse_move", "dx": 127}, 1), ({"op": "mouse_move", "dx": 128}, 2),
+            ({"op": "mouse_move", "dx": -254, "dy": 255}, 3), ({"op": "mouse_move", "wheel": 8128}, 64),
+            ({"op": "mouse_click"}, 2), ({"op": "mouse_click", "count": 3}, 6),
+            ({"op": "mouse_abs", "x": 1}, 1), ({"op": "mouse_abs", "x": 1, "click": True}, 3),
+            ({"op": "mouse_scroll", "dy": 1}, 1), ({"op": "consumer", "usage": 0xE9}, 2),
+            ({"op": "wait", "ms": 0}, 0), ({"op": "wait", "ms": 1}, 1),
+            ({"op": "touch_tap", "x": 1, "y": 1}, 2), ({"op": "touch_down", "x": 1, "y": 1}, 1),
+            ({"op": "touch_move", "x": 1, "y": 1}, 1), ({"op": "touch_up"}, 1),
+            ({"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1}, 14),
+            ({"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "steps": 2}, 4),
+            ({"op": "gamepad_state"}, 1), ({"op": "gamepad_press", "buttons": 1}, 2), ({"op": "gamepad_release"}, 1),
+        ]
+        for step, events in cases:
+            with self.subTest(step=step):
+                self.assertEqual(hidctl.batch_step_events(step), events)
+        body = hidctl.normalize_batch([c[0] for c in cases[:20]])
+        self.assertEqual(hidctl.batch_event_count(body), sum(c[1] for c in cases[:20]))
+
+    def test_batch_over_queue_slots_rejected(self) -> None:
+        ok = [{"op": "type", "text": "a" * 255}, {"op": "wait", "ms": 1}]  # 511 events
+        self.assertEqual(hidctl.batch_event_count(hidctl.normalize_batch(ok)), hidctl.BATCH_QUEUE_SLOTS)
+        for over in (ok + [{"op": "wait", "ms": 2}],
+                     [{"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "steps": 40}] * 12
+                     + [{"op": "type", "text": "abcd"}],  # 504 + 8
+                     [{"op": "mouse_move", "dx": 8128}] * 8 + [{"op": "mouse_click"}]):
+            with self.subTest(n=len(over)), self.assertRaisesRegex(
+                    ValueError, r"^batch expands to (51[2-9]|5[2-9]\d) HID events, more than the dongle's 511 queue slots"):
+                hidctl.normalize_batch(over)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(hidctl, "resolve_dongle", side_effect=AssertionError("resolved")):
+            rc = hidctl.main(["batch", "--dry-run", "--json", json.dumps(ok + [{"op": "wait", "ms": 2}])])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn('"dry_run"', out.getvalue())
+
+    def test_batch_dry_run_reports_event_count(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(hidctl, "resolve_dongle", side_effect=AssertionError("resolved")):
+            rc = hidctl.main(["batch", "--dry-run", "--json",
+                              '[{"op":"type","text":"hi"},{"op":"touch_swipe","x1":0,"y1":0,"x2":1,"y2":1,'
+                              '"steps":5}]'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["events"], 4 + 7)
+
+    def test_swipe_pacing_documented(self) -> None:
+        readme = (SCRIPTS.parent / "README.md").read_text(encoding="utf-8")
+        skill = (SCRIPTS.parents[2] / "skills" / "usb-hid" / "SKILL.md").read_text(encoding="utf-8")
+        for doc in (readme, skill):
+            text = " ".join(doc.split())
+            self.assertIn("scheduling target", text)
+            self.assertIn("USB every 5 ms" if doc is skill else "USB interrupt endpoints every 5 ms", text)
+            self.assertIn("connection interval", text)
+        self.assertIn("511 expanded HID events", " ".join(skill.split()))
 
     def test_batch_dry_run_needs_no_dongle(self) -> None:
         out = io.StringIO()
@@ -1826,9 +1888,196 @@ class DoctorM6Tests(TempWorld):
         self.assertIn("no verified BLE connection since boot", text)
 
 
+class M7CommandTests(unittest.TestCase):
+    """touch and gamepad payloads (Pico Hands v0.6.0)."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("USB_HID_TRANSPORT", None)
+
+    def run_cmd(self, *argv: str) -> list[tuple]:
+        calls = []
+        args = hidctl.build_parser().parse_args(list(argv))
+        hidctl.dispatch(args, lambda m, p, b: calls.append((m, p, b)) or {"ok": True})
+        return calls
+
+    def test_touch_payloads(self) -> None:
+        cases = [
+            (("touch", "tap", "100", "32767"), "/touch/tap", {"x": 100, "y": 32767}),
+            (("touch", "tap", "0.5", "0.25", "--norm", "--hold-ms", "80"), "/touch/tap",
+             {"x": 16384, "y": 8192, "hold_ms": 80}),
+            (("touch", "down", "1", "0", "--norm"), "/touch/down", {"x": 32767, "y": 0}),
+            (("touch", "move", "12.0", "34"), "/touch/move", {"x": 12, "y": 34}),
+            (("touch", "up"), "/touch/up", {}),
+            (("touch", "up", "5", "6", "--transport", "ble"), "/touch/up", {"x": 5, "y": 6, "transport": "ble"}),
+            (("touch", "swipe", "0", "0.5", "1", "0.5", "--norm", "--duration-ms", "400", "--steps", "20"),
+             "/touch/swipe", {"x1": 0, "y1": 16384, "x2": 32767, "y2": 16384, "duration_ms": 400, "steps": 20}),
+            (("--transport", "usb", "touch", "swipe", "1", "2", "3", "4"), "/touch/swipe",
+             {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "transport": "usb"}),
+        ]
+        for argv, path, body in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cmd(*argv), [("POST", path, body)])
+
+    def test_touch_rejections(self) -> None:
+        cases = [
+            (("touch", "tap", "1.5", "2"), "must be an integer 0..32767"),
+            (("touch", "tap", "32768", "2"), "must be an integer 0..32767"),
+            (("touch", "tap", "-1", "2"), "must be an integer"),
+            (("touch", "tap", "1.5", "0.5", "--norm"), "0..1 with norm"),
+            (("touch", "tap", "1", "2", "--hold-ms", "0"), "hold_ms"),
+            (("touch", "tap", "1", "2", "--hold-ms", "5001"), "hold_ms"),
+            (("touch", "up", "5"), "touch up takes X Y or no coordinates"),
+            (("touch", "swipe", "0", "0", "1", "1", "--steps", "1"), "steps"),
+            (("touch", "swipe", "0", "0", "1", "1", "--steps", "41"), "steps"),
+            (("touch", "swipe", "0", "0", "1", "1", "--duration-ms", "19"), "duration_ms"),
+            (("touch", "swipe", "0", "0", "1", "1", "--duration-ms", "5001"), "duration_ms"),
+        ]
+        for argv, msg in cases:
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, msg):
+                self.run_cmd(*argv)
+
+    def test_gamepad_payloads(self) -> None:
+        cases = [
+            (("gamepad", "press", "a"), "/gamepad/press", {"buttons": 0x0001}),
+            (("gamepad", "press", "a", "b", "--hold-ms", "250"), "/gamepad/press", {"buttons": 0x0003, "hold_ms": 250}),
+            (("gamepad", "press", "dpad_up"), "/gamepad/press", {"buttons": 0, "hat": 0}),
+            (("gamepad", "press", "dpad_down+dpad_right", "start"), "/gamepad/press", {"buttons": 0x0800, "hat": 3}),
+            (("gamepad", "press", "btn16", "home", "--transport", "ble"), "/gamepad/press",
+             {"buttons": 0x9000, "transport": "ble"}),
+            (("gamepad", "state", "--buttons", "a+lb", "--hat", "left", "--lx", "-127", "--ry", "50"),
+             "/gamepad/state", {"buttons": 0x0041, "hat": 6, "lx": -127, "ry": 50}),
+            (("gamepad", "state", "--buttons", "0x8001", "--hat", "8"), "/gamepad/state", {"buttons": 0x8001, "hat": 8}),
+            (("gamepad", "state", "--hat", "center"), "/gamepad/state", {"hat": 8}),
+            (("gamepad", "state",), "/gamepad/state", {}),
+            (("gamepad", "release",), "/gamepad/release", {}),
+        ]
+        for argv, path, body in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cmd(*argv), [("POST", path, body)])
+
+    def test_gamepad_rejections(self) -> None:
+        cases = [
+            (("gamepad", "press", "turbo"), "unknown gamepad button 'turbo'"),
+            (("gamepad", "press", "3"), "ambiguous button"),
+            (("gamepad", "press", "dpad_up", "dpad_down"), "opposite d-pad"),
+            (("gamepad", "press", "a", "--hold-ms", "0"), "hold_ms"),
+            (("gamepad", "state", "--hat", "9"), "hat must be 0..8"),
+            (("gamepad", "state", "--hat", "sideways"), "unknown hat"),
+            (("gamepad", "state", "--lx", "128"), "lx"),
+            (("gamepad", "state", "--ry", "-128"), "ry"),
+            (("gamepad", "state", "--buttons", "0x10000"), "unknown gamepad button|0..65535"),
+            (("gamepad", "state", "--buttons", "dpad_up", "--hat", "down"), "dpad_\\* buttons or hat, not both"),
+        ]
+        for argv, msg in cases:
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, msg):
+                self.run_cmd(*argv)
+
+    def test_button_numbers_follow_evdev_order(self) -> None:
+        # HID Button n maps to BTN_GAMEPAD + n - 1 on Linux/Android/ChromeOS.
+        order = ["a", "b", "c", "x", "y", "z", "lb", "rb", "lt", "rt", "select", "start", "home", "l3", "r3"]
+        self.assertEqual([hidctl.GAMEPAD_BUTTON_NUMBERS[n] for n in order], list(range(1, 16)))
+        for alias, name in (("l1", "lb"), ("r1", "rb"), ("l2", "lt"), ("r2", "rt"), ("back", "select"),
+                            ("menu", "start"), ("guide", "home")):
+            self.assertEqual(hidctl.GAMEPAD_BUTTON_NUMBERS[alias], hidctl.GAMEPAD_BUTTON_NUMBERS[name])
+        self.assertEqual([hidctl.parse_hat(n) for n in ("up", "up_right", "right", "down_right", "down",
+                                                         "down_left", "left", "up_left", "center")],
+                         list(range(9)))
+        self.assertEqual(hidctl.parse_gamepad_buttons(["dpad_up", "dpad_left"]), (0, 7))
+        self.assertEqual(hidctl.parse_gamepad_buttons("A, Start"), (0x0801, None))
+
+    def test_batch_normalization(self) -> None:
+        body = hidctl.normalize_batch([
+            {"op": "touch_tap", "x": 0.5, "y": 1, "norm": True, "hold_ms": 5},
+            {"op": "touch_down", "x": 10, "y": 20.0},
+            {"op": "touch_move", "x": 11, "y": 21},
+            {"op": "touch_up"},
+            {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "norm": True, "steps": 2},
+            {"op": "gamepad_state", "buttons": "lb+dpad_down", "lx": 1},
+            {"op": "gamepad_press", "hat": "up", "transport": "ble"},
+            {"op": "gamepad_press", "buttons": 4},
+            {"op": "gamepad_release"},
+        ])
+        self.assertEqual(body["steps"], [
+            {"op": "touch_tap", "x": 16384, "y": 32767, "hold_ms": 5},
+            {"op": "touch_down", "x": 10, "y": 20},
+            {"op": "touch_move", "x": 11, "y": 21},
+            {"op": "touch_up"},
+            {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 32767, "y2": 32767, "steps": 2},
+            {"op": "gamepad_state", "buttons": 0x0040, "hat": 4, "lx": 1},
+            {"op": "gamepad_press", "hat": 0, "transport": "ble"},
+            {"op": "gamepad_press", "buttons": 4},
+            {"op": "gamepad_release"},
+        ])
+
+    def test_batch_rejections(self) -> None:
+        cases = [
+            ({"op": "touch_tap", "x": 1}, "steps\\[0\\]: touch_tap needs x and y"),
+            ({"op": "touch_swipe", "x1": 1, "y1": 1, "x2": 1}, "touch_swipe needs x1 and y1 and x2 and y2"),
+            ({"op": "touch_down", "x": 1, "y": 1, "hold_ms": 5}, "unknown field\\(s\\) for touch_down: hold_ms"),
+            ({"op": "touch_move", "x": 2, "y": 1, "norm": True}, "0..1 with norm"),
+            ({"op": "touch_move", "x": 1, "y": 1, "norm": "yes"}, "norm must be true or false"),
+            ({"op": "touch_tap", "x": 1, "y": 1, "hold_ms": 5001}, "hold_ms"),
+            ({"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "steps": 41}, "steps"),
+            ({"op": "gamepad_press"}, "gamepad_press needs buttons or a hat direction"),
+            ({"op": "gamepad_press", "hat": "center"}, "needs buttons or a hat direction"),
+            ({"op": "gamepad_state", "lx": 1.5}, "lx"),
+            ({"op": "gamepad_state", "buttons": True}, "buttons"),
+            ({"op": "gamepad_release", "buttons": 1}, "unknown field"),
+        ]
+        for step, msg in cases:
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, msg):
+                hidctl.normalize_batch([step])
+
+    def test_batch_dry_run_cli(self) -> None:
+        out = io.StringIO()
+        steps = json.dumps([{"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "norm": True},
+                            {"op": "gamepad_press", "buttons": "a"}])
+        with contextlib.redirect_stdout(out):
+            rc = hidctl.main(["batch", "--dry-run", "--json", steps])
+        self.assertEqual(rc, 0)
+        body = json.loads(out.getvalue())["request"]["body"]
+        self.assertEqual(body["steps"][0], {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 32767, "y2": 32767})
+        self.assertEqual(body["steps"][1], {"op": "gamepad_press", "buttons": 1})
+
+    def test_limits_match_firmware(self) -> None:
+        import re
+        firmware = SCRIPTS.parent / "firmware"
+        src = (firmware / "main.c").read_text(encoding="utf-8")
+        consts = {k: int(v) for k, v in re.findall(r"#define ((?:TOUCH|GAMEPAD|HOLD|SWIPE)_\w+)\s+(\d+)\n", src)}
+        for name in ("TOUCH_HOLD_DEFAULT_MS", "GAMEPAD_HOLD_DEFAULT_MS", "HOLD_MAX_MS", "SWIPE_DURATION_DEFAULT_MS",
+                     "SWIPE_DURATION_MIN_MS", "SWIPE_DURATION_MAX_MS", "SWIPE_STEPS_DEFAULT", "SWIPE_STEPS_MIN",
+                     "SWIPE_STEPS_MAX"):
+            self.assertEqual(consts[name], getattr(hidctl, name), name)
+        header = (firmware / "hid_report_desc.h").read_text(encoding="utf-8")
+        self.assertEqual(int(re.search(r"#define PH_TOUCH_COORD_MAX\s+(\d+)", header).group(1)), hidctl.ABS_MAX)
+        self.assertEqual(int(re.search(r"#define PH_GAMEPAD_AXIS_MAX\s+(\d+)", header).group(1)),
+                         hidctl.GAMEPAD_AXIS_MAX)
+        self.assertEqual(int(re.search(r"#define PH_GAMEPAD_HAT_CENTER\s+(\d+)", header).group(1)),
+                         hidctl.GAMEPAD_HAT_CENTER)
+        for op in ("touch_tap", "touch_down", "touch_move", "touch_up", "touch_swipe", "gamepad_state",
+                   "gamepad_press", "gamepad_release"):
+            self.assertIn(f'"{op}"', src)
+            self.assertIn(op, hidctl.BATCH_OPS)
+
+    def test_doctor_m7_notes(self) -> None:
+        notes = "\n".join(hidctl.doctor_diagnostics({"version": "0.5.0", "usb_mounted": True}))
+        self.assertIn("predates 0.6.0: touch and gamepad need a reflash", notes)
+        self.assertNotIn("predates 0.5.0", notes)
+        notes = "\n".join(hidctl.doctor_diagnostics({"version": "0.6.0", "usb_mounted": True,
+                                                      "touch_down": True, "gamepad_active": True}))
+        self.assertNotIn("predates", notes)
+        self.assertIn("touch contact is held down", notes)
+        self.assertIn("hid gamepad release", notes)
+        self.assertIn("touch_down", hidctl.STATUS_FIELDS)
+        self.assertIn("gamepad_active", hidctl.STATUS_FIELDS)
+
+
 class BrandingTests(unittest.TestCase):
     def test_help_mentions_pico_hands_and_new_commands(self) -> None:
         text = hidctl.build_parser().format_help()
         self.assertIn("Pico Hands", text)
-        for cmd in ("usb", "batch", "keepawake"):
+        for cmd in ("usb", "batch", "keepawake", "touch", "gamepad"):
             self.assertIn(cmd, text)

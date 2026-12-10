@@ -15,10 +15,10 @@ build exist; live hardware verification is tracked separately.
 | --- | --- | --- | --- | --- |
 | 1 | **Directed BLE reconnect advertising (`ADV_DIRECT_IND`)** | M6 (v0.5.0) | Verified (v0.5.0) | Low-duty-cycle `ADV_DIRECT_IND` (`0x04`) burst to the slot's bonded peer on `ble select` / reconnect before falling back to `ADV_IND` (avoids BTstack's high-duty `0x3C`/`role=0` phantom-connection bug). |
 | 2 | **Software USB detach (`hid usb off\|on`)** | M6 (v0.5.0) | Verified (v0.5.0) | Toggle TinyUSB `tud_disconnect()` / `tud_connect()` so Pico Hands can draw USB power without exposing a USB HID device while targeting BLE hosts (or simulate hot-unplug). |
-| 3 | **True HID touchscreen / digitizer (USB + BLE)** | M7 (v0.6.0) | Planned | Single-touch HID Digitizer (`0..32767` tip-switch + X/Y) for real taps, drags, and swipes on Android, Windows, ChromeOS, and iOS/iPadOS without cursor acceleration or AssistiveTouch. |
+| 3 | **True HID touchscreen / digitizer (USB + BLE)** | M7 (v0.6.0) | Verified (v0.6.0) | Single-touch HID Digitizer (`0..32767` tip-switch + X/Y) for real taps, drags, and swipes on Android, Windows, ChromeOS, and iOS/iPadOS without cursor acceleration or AssistiveTouch. |
 | 4 | **Atomic batch / macro sequences (`POST /batch`, `hid batch`)** | M6 (v0.5.0) | Verified (v0.5.0) | Execute multi-step key/mouse/consumer/wait sequences in one HTTP/relay call with deterministic firmware timing. |
 | 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Planned | RP2350 A/B flash partitions with `try_before_you_confirm` (`rom_explicit_buy`) automatic rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
-| 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Keys verified (v0.5.0); gamepad planned | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
+| 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Verified (v0.5.0 keys; v0.6.0 gamepad) | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
 | 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset, LAN WoL)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
 | 8 | **BLE/USB resilience, keep-awake, health telemetry, & Pico Hands branding** | M6 (v0.5.0) | Verified (v0.5.0) | Optional subtle keep-awake jiggler (`hid keepawake`), richer BLE diagnostics in `/status` + `hid doctor` (`ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`), and consistent **Pico Hands** naming across docs and CLI help. |
 
@@ -61,6 +61,44 @@ and live bring-up:
 - Verification: unit/host tests, clean `pico2_w` build, bounded review, live flash + hardware verification on USB + BLE (macOS, iOS, Sony BRAVIA TV).
 
 ### M7 (v0.6.0) — HID Touchscreen Digitizer (USB + BLE) & HID Gamepad
+
+Status: **Hardware-verified (v0.6.0)** — 322 provider tests, 366 client tests,
+19 relay tests, warning-free `pico2_w` build (`-Wall -Wextra` clean), bounded
+Codex Sol 6.2 review (`APPROVE`), and live hardware verification on `pico-hid-1`
+(all 6 USB HID interfaces enumerated in macOS `ioreg` including Touchscreen
+`0x0D/0x04` and Gamepad `0x01/0x05` with zero Keyboard Setup Assistant popups,
+live gamepad/touch/batch reports over LAN and relay, and existing BLE bonds
+reconnecting across `macbookfit` and `iphone`). Implementation notes:
+
+- USB: touchscreen on interface 4 (EP `0x85`, 7-byte input on Report ID 1,
+  1-byte Contact Count Maximum feature = 1 on Report ID 2 via `GET_REPORT`,
+  per-axis physical extent 0..3000 in 0.1 mm for Windows' touchscreen
+  profile) and gamepad on interface 5
+  (EP `0x86`, 7-byte input); `CFG_TUD_HID` 6. Interfaces 0..3, their
+  descriptors, and `bcdDevice` `0x0100` are unchanged. USB descriptors are
+  90 (touch) and 66 (gamepad) bytes.
+- BLE: Report IDs 4 (touch input + feature) and 5 (gamepad input) are
+  appended to the report map (161 → 317 bytes; IDs 1..3 byte-identical) and
+  as GATT characteristics after the HID Control Point, so earlier handles do
+  not move. The database hash changes; a host bonded under v0.5.0 may need a
+  re-pair to see the new reports. PnP version `0x0600`.
+- Commanded touch/gamepad state is bound to the transport and link epoch
+  that received it: `auto` follows a held contact or non-neutral gamepad,
+  the other transport gets 409, and a USB detach, BLE disconnect, or slot
+  change ends it. `/kbd/release` and USB detach send a lift at the last
+  position the host saw and a neutral gamepad report. Keep-awake skips
+  nudges while a contact is down.
+- The slot table at `0x3FC000` (layout, CRC) is unchanged.
+- Queued BLE input is stamped with the verified-connection epoch and
+  re-checked under the async-context lock before sending; `/kbd/release`
+  invalidates already-popped input per transport; a quick `usb off`/`on`
+  completes the detach cycle first; request objects reject duplicate
+  (decoded) and unknown fields; `hidctl batch` refuses batches over the 511
+  usable queue slots.
+- Open: Windows touchscreen acceptance on hardware, iOS/iPadOS acceptance
+  of an external HID touchscreen, and which hosts accept a generic HID
+  gamepad need live checks.
+
 - Firmware:
   - HID Touchscreen / Digitizer (`0..32767` single-touch contact, tip-switch, in-range, contact count) on USB and BLE, with `POST /touch/tap`, `/touch/down`, `/touch/move`, `/touch/up`, `/touch/swipe` (interpolated steps) and batch support.
   - Standard HID Gamepad (D-pad hat, 16 buttons, 2 analog sticks) on USB and BLE, with `POST /gamepad/state`, `/gamepad/press`, `/gamepad/release` and batch support.

@@ -19,6 +19,8 @@ CHARACTERISTIC, GATT_DATABASE_HASH, READ,
 #import <device_information_service.gatt>
 
 // Human Interface Device 0x1812 (report protocol only, no boot reports).
+// Report IDs: 1 keyboard (+ LED output), 2 relative mouse, 3 consumer control,
+// 4 touchscreen (+ Contact Count Maximum feature), 5 gamepad.
 PRIMARY_SERVICE, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE
 CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_PROTOCOL_MODE, DYNAMIC | READ | WRITE_WITHOUT_RESPONSE,
 
@@ -42,3 +44,19 @@ CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT_MAP, DYNAMIC | READ,
 // bcdHID 1.11, country code 0, flags: normally connectable (0x02)
 CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_HID_INFORMATION, READ, 11 01 00 02
 CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_HID_CONTROL_POINT, DYNAMIC | WRITE_WITHOUT_RESPONSE,
+
+// Report characteristics added in 0.6.0 follow the original ones at the end
+// of the HID service, so every earlier attribute handle stays unchanged for
+// hosts that cached the database.
+
+// Report ID 4, Input: Touchscreen (tip, in range, contact id, x, y, contact count)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | NOTIFY | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 4, 1
+
+// Report ID 4, Feature: Contact Count Maximum (1)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 4, 3
+
+// Report ID 5, Input: Gamepad (16 buttons, hat, left/right stick)
+CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_REPORT, DYNAMIC | READ | WRITE | NOTIFY | ENCRYPTION_KEY_SIZE_16,
+REPORT_REFERENCE, READ, 5, 1

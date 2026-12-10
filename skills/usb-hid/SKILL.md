@@ -1,6 +1,6 @@
 ---
 name: usb-hid
-description: Drive a target through Pico Hands, a registered wireless HID dongle (Pico 2 W keyboard, mouse and consumer-control over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
+description: Drive a target through Pico Hands, a registered wireless HID dongle (Pico 2 W keyboard, mouse, consumer-control, touchscreen and gamepad over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
 ---
 
 # Pico Hands (wireless USB + BLE HID dongle)
@@ -10,12 +10,14 @@ commands, registry platform (`usb-hid`), and environment variables are
 unchanged.
 
 The dongle is plugged into the target's USB port and acts as an ordinary
-keyboard, boot mouse, absolute pointer, and Consumer Control device. The
+keyboard, boot mouse, absolute pointer, and Consumer Control device, and
+with firmware 0.6.0 also as a touchscreen and a gamepad. The
 controller sends it authenticated HTTP/JSON commands over Wi-Fi, either
 directly on the LAN or through an optional relay that the dongle reaches
 with an outbound `wss://` connection. Firmware 0.4.0 and later can also send the same
 keyboard, relative mouse, and consumer input over Bluetooth LE to one of six
-paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts)).
+paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts));
+0.6.0 adds the touchscreen and gamepad there too.
 The client
 and firmware are in [`providers/usb-hid`](../../providers/usb-hid/README.md);
 use `providers/usb-hid/bin/hidctl` from this checkout, or the same client
@@ -79,8 +81,8 @@ Run `doctor` before you send input. It exits 0 only when every check passes;
 at least one output is connected; `transports` lists them (`usb`, `ble`) and
 `ble_slot` is the active BLE slot. With firmware 0.5.0, `diagnostics` lists
 plain-language problems (USB detached or unmounted, a BLE host advertising
-but not connected and the last disconnect reason, keep-awake on, old
-firmware), and `usb_enabled`, `keepawake`, and `ble` (`ble_adv_mode`,
+but not connected and the last disconnect reason, keep-awake on, a held
+touch contact or active gamepad, old firmware), and `usb_enabled`, `keepawake`, and `ble` (`ble_adv_mode`,
 `ble_connect_count`, `ble_last_connected_ms`, `ble_last_disconnect_reason`)
 summarize state. If its `secrets_file` check reports the file
 missing, without a token, or readable by others, report that
@@ -149,6 +151,12 @@ hidctl batch --file steps.json          # atomic multi-step sequence (also --jso
 hidctl batch --dry-run --json '[...]'   # validate and print the request; send nothing
 hidctl usb off                          # software-detach USB (host sees unplug); usb on re-attaches
 hidctl keepawake on --interval-s 120    # ±1 px nudge after idle; keepawake off
+hidctl touch tap 0.5 0.5 --norm         # real touchscreen tap (0..1 with --norm, or 0..32767); 0.6.0+
+hidctl touch swipe 0.5 0.8 0.5 0.2 --norm [--duration-ms 250] [--steps 12]
+hidctl touch down X Y / move X Y / up   # held contact; `up` lifts at the last position
+hidctl gamepad press a [--hold-ms 100]  # a b x y lb rb lt rt select start home l3 r3 dpad_up ...
+hidctl gamepad state --buttons lb --lx -127 --hat up   # hold a whole state; omitted fields neutral
+hidctl gamepad release                  # neutral
 hidctl bootsel                          # reboot dongle to its USB bootloader (reflash only)
 hidctl reboot                           # restart the dongle
 ```
@@ -156,7 +164,7 @@ hidctl reboot                           # restart the dongle
 `--transport auto|usb|ble` (global, after a HID subcommand, or
 `$USB_HID_TRANSPORT`) picks the output for `type`, `key`, `consumer`,
 `release`, `move`, `click`, `scroll`, `abs`, `drag`, `batch` (default for
-steps without their own `transport`), and `keepawake`. Without it the
+steps without their own `transport`), `keepawake`, `touch`, and `gamepad`. Without it the
 firmware uses `auto`: USB when mounted, otherwise the BLE host on the active
 slot. The response names the transport used. `abs`, `drag`, and
 `click --x/--y` are USB-only.
@@ -166,11 +174,15 @@ slot. The response names the transport used. `abs`, `drag`, and
 Prefer `batch` for a known multi-step sequence (open a launcher, wait, type,
 press Enter): one request, firmware-timed gaps, and no half-sent sequence.
 Steps: `key` (`key: "cmd+space"` or keycodes, `action`, `hold_ms`), `type`
-(`text` ≤512, `delay_ms`), `mouse_move`, `mouse_click` (`button` name or
+(`text` ≤255 to fit the queue, `delay_ms`), `mouse_move`, `mouse_click` (`button` name or
 mask, `count`), `mouse_abs` (`x`, `y`, `norm`, `click`; USB only),
-`mouse_scroll` (`dy`, `dx`), `consumer` (`key` name or `usage`), and `wait`
-(`ms` ≤5000, total ≤30000). At most 64 steps and 9216 bytes; each step may
-set `transport`.
+`mouse_scroll` (`dy`, `dx`), `consumer` (`key` name or `usage`), `wait`
+(`ms` ≤5000, total ≤30000), and with 0.6.0 `touch_tap`, `touch_down`,
+`touch_move`, `touch_up`, `touch_swipe` (coordinates as in `touch`, `norm`),
+`gamepad_state`, `gamepad_press`, and `gamepad_release` (button names,
+`dpad_*`, `hat`, sticks `lx` `ly` `rx` `ry` ±127). At most 64 steps, 9216
+bytes, and 511 expanded HID events (`--dry-run` prints `events`); each step
+may set `transport`. Unknown or repeated fields are rejected.
 
 ```sh
 hidctl batch --json '{"steps": [{"op": "key", "key": "cmd+space"}, {"op": "wait", "ms": 400},
@@ -198,6 +210,27 @@ interrupted by an observation showing the wrong state, run `hidctl release`
 
 Normalized coordinates cover the target's whole absolute-pointer space. On a
 multi-monitor or scaled target, calibrate them with a screenshot first.
+
+### Touchscreen and gamepad (firmware 0.6.0)
+
+- Prefer `touch` over `abs`/`click`/`drag` on Android, ChromeOS, and
+  Windows tablets: it produces real taps and swipes with no cursor or
+  pointer acceleration. Coordinates span the whole screen like `abs`.
+  `swipe` is atomic (429 if the queue is too full). Its `duration_ms` is a
+  scheduling target, not a guarantee: reports go out at the transport's
+  polling rate (USB every 5 ms, BLE once per connection interval, often
+  15-30 ms), so many steps over a short duration stretch out. Host support
+  is not yet verified on hardware; observe the first tap.
+- A held contact (`touch down`) or held gamepad state (`gamepad state`)
+  stays on the transport that received it: `auto` follows it, and the other
+  transport gets 409 until it is released. Unplug, `usb off`, a BLE
+  disconnect, or `ble select` ends it. `hidctl release` lifts the contact
+  and neutralizes the gamepad.
+- Gamepad buttons follow Linux/Android order (`a` = button 1, `b` 2, `x` 4,
+  `y` 5, `lb` 7, `rb` 8, `lt` 9, `rt` 10, `select` 11, `start` 12, `home`
+  13, `l3` 14, `r3` 15; `btn1`..`btn16` for any). The d-pad is the hat. It is
+  a generic HID gamepad: XInput-only Windows games and Apple's
+  GameController framework may ignore it.
 
 ## BLE hosts
 
@@ -234,8 +267,10 @@ hidctl ble forget 1                                 # delete the bond and name
 - One host can be bound to only one slot; pairing it on another slot marks
   the old slot unpaired. If a host still lists an old `Pico-HID-<slot>`
   after `ble pair` or `ble forget`, remove that entry on the host first.
-- BLE has no absolute pointer and does not work in BIOS/UEFI or installers;
-  use USB for bootstrap.
+- BLE has no absolute mouse pointer (use `touch` with 0.6.0) and does not
+  work in BIOS/UEFI or installers; use USB for bootstrap.
+- A host bonded under 0.5.0 may need a re-pair before touch or gamepad
+  input works over BLE after updating to 0.6.0 (the report map changed).
 
 LED (useful when a human or camera can see the dongle): rapid double-blink =
 BLE pairing window open; fast blink = joining Wi-Fi; slow blink = Wi-Fi up but
@@ -266,8 +301,10 @@ or changed setting as done without evidence.
 - Never print, echo, or log the token, relay tokens, Wi-Fi passwords, or the
   secrets file. Do not `cat` the secrets file. `hidctl list`, `devices`, and
   `doctor` are safe to show.
-- After an error, interruption, or `--action down`, run `hidctl release`
-  before anything else, so no key or button stays held on the target.
+- After an error, interruption, `--action down`, `touch down`, or
+  `gamepad state`, run `hidctl release` (or `touch up` / `gamepad release`)
+  before anything else, so no key, button, contact, or stick stays held on
+  the target.
 - Before typing a password, credential, or destructive confirmation, check
   that the intended field has focus. Typed text goes to whatever has focus.
   Load stored target credentials through their supported secret transport;

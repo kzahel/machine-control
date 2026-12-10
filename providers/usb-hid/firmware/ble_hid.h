@@ -13,8 +13,9 @@
 #endif
 
 /*
- * BLE HID-over-GATT peripheral (keyboard + relative mouse + consumer control)
- * with six named host slots persisted in flash.
+ * BLE HID-over-GATT peripheral (keyboard + relative mouse + consumer control
+ * + single-touch touchscreen + gamepad) with six named host slots persisted
+ * in flash.
  *
  * Reconnect advertising for a paired slot starts with a short high-duty-cycle
  * directed burst (ADV_DIRECT_IND) to the bonded host, then falls back to
@@ -62,10 +63,21 @@ bool ble_hid_init(void);
 void ble_hid_task(void);
 
 bool ble_hid_enabled(void);
-/* True when a link is up (con_handle valid) and its peer has been verified as
- * the active slot's bonded host (con_verified). It does not separately report
- * whether the host has enabled input report notifications. */
+/* True when a link is up (con_handle valid), its peer has been verified as
+ * the active slot's bonded host (con_verified), and no slot switch, pairing,
+ * disconnect or forget has started tearing it down since
+ * (ble_hid_connection_epoch() != 0). It does not separately report whether
+ * the host has enabled input report notifications. */
 bool ble_hid_is_connected(void);
+/* Monotonic verified-connection epoch: a new nonzero value for every
+ * verified connection (bonded reconnect or completed pairing), 0 while not
+ * connected and from the moment ble_hid_select_slot(), ble_hid_start_pairing(),
+ * ble_hid_disconnect(), ble_hid_forget_slot() of the active slot, or a link
+ * loss starts. Callers stamp queued input with it and, holding the CYW43
+ * async-context lock across the check and ble_hid_send_*(), send only while
+ * it still matches, so input can never reach a different host or a later
+ * connection than the one it was queued for. */
+uint32_t ble_hid_connection_epoch(void);
 bool ble_hid_is_pairing(void);
 int ble_hid_active_slot(void);
 /* Short state name: "off", "idle", "advertising", "pairing", "connected", "ready". */
@@ -103,12 +115,25 @@ ble_hid_result_t ble_hid_forget_slot(int slot);
 bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]);
 bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan);
 bool ble_hid_send_consumer(uint16_t usage);
+/* Touchscreen (Report ID 4): x, y 0..32767; a report with tip and in_range
+ * clear lifts the contact. */
+bool ble_hid_send_touch(bool tip, bool in_range, uint8_t contact_id, uint16_t x, uint16_t y);
+/* Gamepad (Report ID 5): 16 buttons, hat 0..7 (8 = centered), sticks
+ * -127..127. */
+bool ble_hid_send_gamepad(uint16_t buttons, uint8_t hat, int8_t lx, int8_t ly, int8_t rx, int8_t ry);
 
 /* Mouse buttons the BLE host holds: the last mouse report BTstack actually
  * accepted for transmission, OR'ed with a submitted mouse report that is
  * still pending (so a caller never assumes "released" too early). 0 when
  * not connected; a new connection starts with nothing held. */
 uint8_t ble_hid_mouse_buttons_held(void);
+
+/* As ble_hid_mouse_buttons_held(), for the touch contact (true while the
+ * host may hold a contact down: last accepted or pending touch report had
+ * tip or in-range set) and the gamepad (true while the host may hold a
+ * non-neutral gamepad state). */
+bool ble_hid_touch_held(void);
+bool ble_hid_gamepad_active(void);
 
 /* Keyboard LED state last written by the BLE host (0 when none). */
 uint8_t ble_hid_kbd_leds(void);

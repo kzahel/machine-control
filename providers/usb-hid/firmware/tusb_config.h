@@ -19,12 +19,14 @@ extern "C" {
 
 #define CFG_TUD_ENDPOINT0_SIZE 64
 
-// 4 separate clean USB HID interfaces:
+// 6 separate clean USB HID interfaces:
 //   0: Boot-protocol Keyboard (BIOS/UEFI compatible)
 //   1: Boot-protocol Relative Mouse (BIOS/UEFI compatible)
 //   2: Absolute Mouse (0..32767 full-screen pointer)
 //   3: Consumer Control (media, volume, Home/Back, menu navigation)
-#define CFG_TUD_HID            4
+//   4: Touchscreen digitizer (single contact, 0..32767)
+//   5: Gamepad (16 buttons, hat switch, two analog sticks)
+#define CFG_TUD_HID            6
 #define CFG_TUD_HID_EP_BUFSIZE 16
 
 // No mass storage, CDC, MIDI, or vendor interfaces

@@ -2,7 +2,8 @@
 """CLI client for Pico Hands, the Pico 2 W wireless USB + BLE HID dongle.
 
 Pico Hands (``providers/usb-hid``) gives agents physical-layer keyboard,
-mouse, and remote-control input over the LAN or an outbound relay. The
+mouse, touchscreen, gamepad, and remote-control input over the LAN or an
+outbound relay. The
 command names (``hidctl``, ``bin/machine-control hid``), registry platform
 (``usb-hid``), and environment variables are unchanged from earlier releases.
 
@@ -31,6 +32,9 @@ manage the six named BLE host slots (pair, select, disconnect, forget).
 ``usb on|off`` attaches or software-detaches the USB HID device (``auto``
 then routes to BLE). ``batch`` sends an ordered, atomically validated
 sequence of steps in one request; ``keepawake`` enables a subtle idle nudge.
+``touch`` drives a single-touch HID touchscreen (tap, down/move/up, swipe)
+and ``gamepad`` a standard HID gamepad (press, state, release), on USB or
+BLE.
 
 Routes (``--via``): ``lan`` talks to the dongle's HTTP API directly; ``relay``
 goes through ``<relay_url>/d/<device_id>/...``; ``auto`` (default) tries the
@@ -150,7 +154,46 @@ BATCH_STEP_MAX_BYTES = 1023
 # Request body cap: the relay's default MAX_BODY_BYTES; the firmware accepts
 # slightly more over the LAN.
 BATCH_MAX_BYTES = 9216
-BATCH_OPS = ("key", "type", "mouse_move", "mouse_click", "mouse_abs", "mouse_scroll", "consumer", "wait")
+# Usable HID event ring slots (firmware HID_QUEUE_CAP - 1). A batch whose
+# expansion needs more can never be accepted, even on an idle dongle.
+BATCH_QUEUE_SLOTS = 511
+BATCH_OPS = ("key", "type", "mouse_move", "mouse_click", "mouse_abs", "mouse_scroll", "consumer", "wait",
+             "touch_tap", "touch_down", "touch_move", "touch_up", "touch_swipe",
+             "gamepad_state", "gamepad_press", "gamepad_release")
+
+# Touchscreen digitizer and gamepad limits (must match firmware/main.c and
+# firmware/hid_report_desc.h).
+TOUCH_HOLD_DEFAULT_MS = 40
+HOLD_MAX_MS = 5000
+SWIPE_DURATION_MIN_MS = 20
+SWIPE_DURATION_MAX_MS = 5000
+SWIPE_DURATION_DEFAULT_MS = 250
+SWIPE_STEPS_MIN = 2
+SWIPE_STEPS_MAX = 40
+SWIPE_STEPS_DEFAULT = 12
+GAMEPAD_HOLD_DEFAULT_MS = 100
+GAMEPAD_AXIS_MAX = 127
+GAMEPAD_HAT_CENTER = 8
+# HID button number (1..16) per name, in the Linux/Android evdev gamepad
+# order (BTN_A, BTN_B, BTN_C, BTN_X, BTN_Y, BTN_Z, BTN_TL, BTN_TR, BTN_TL2,
+# BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR), so the
+# names land on the matching buttons on Android, ChromeOS and Linux.
+GAMEPAD_BUTTON_NUMBERS = {
+    "a": 1, "b": 2, "c": 3, "x": 4, "y": 5, "z": 6,
+    "lb": 7, "l1": 7, "rb": 8, "r1": 8,
+    "lt": 9, "l2": 9, "rt": 10, "r2": 10,
+    "select": 11, "back": 11, "start": 12, "menu": 12,
+    "home": 13, "guide": 13, "l3": 14, "r3": 15,
+    **{f"btn{n}": n for n in range(1, 17)},
+}
+# Hat switch values: 0..7 clockwise from up, 8 = centered.
+GAMEPAD_HATS = {
+    "up": 0, "n": 0, "up_right": 1, "ne": 1, "right": 2, "e": 2, "down_right": 3, "se": 3,
+    "down": 4, "s": 4, "down_left": 5, "sw": 5, "left": 6, "w": 6, "up_left": 7, "nw": 7,
+    "center": 8, "centre": 8, "none": 8,
+}
+GAMEPAD_DPAD = {"dpad_up": (0, -1), "dpad_down": (0, 1), "dpad_left": (-1, 0), "dpad_right": (1, 0)}
+_DPAD_HAT = {(0, -1): 0, (1, -1): 1, (1, 0): 2, (1, 1): 3, (0, 1): 4, (-1, 1): 5, (-1, 0): 6, (-1, -1): 7}
 
 KEEPAWAKE_INTERVAL_MIN = 5
 KEEPAWAKE_INTERVAL_MAX = 3600
@@ -294,6 +337,14 @@ BATCH_FIELDS = {
     "mouse_scroll": {"dy", "dx", "wheel", "pan"},
     "consumer": {"usage", "key", "hold_ms"},
     "wait": {"ms"},
+    "touch_tap": {"x", "y", "hold_ms", "norm"},
+    "touch_down": {"x", "y", "norm"},
+    "touch_move": {"x", "y", "norm"},
+    "touch_up": {"x", "y", "norm"},
+    "touch_swipe": {"x1", "y1", "x2", "y2", "duration_ms", "steps", "norm"},
+    "gamepad_state": {"buttons", "hat", "lx", "ly", "rx", "ry"},
+    "gamepad_press": {"buttons", "hat", "hold_ms"},
+    "gamepad_release": set(),
 }
 
 
@@ -397,6 +448,120 @@ def _normalize_consumer_step(step: dict, where: str) -> None:
         raise ValueError(f"{where}: usage must be a name or an integer 1..0x{CONSUMER_USAGE_MAX:04X}")
 
 
+def touch_coord(value, norm: bool, where: str) -> int:
+    """A touchscreen coordinate: raw 0..32767, or a 0..1 fraction with norm."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{where} must be a number, got {value!r}")
+    if norm:
+        if not 0 <= value <= 1:
+            raise ValueError(f"{where} must be a number 0..1 with norm, got {value!r}")
+        return to_abs_coord(float(value), True)
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"{where} must be an integer 0..{ABS_MAX} (or a 0..1 fraction with norm), "
+                             f"got {value!r}")
+        value = int(value)
+    if not 0 <= value <= ABS_MAX:
+        raise ValueError(f"{where} must be an integer 0..{ABS_MAX} (or a 0..1 fraction with norm), got {value!r}")
+    return value
+
+
+def parse_hat(value) -> int:
+    """Hat switch value 0..8 from an integer or a direction name."""
+    if _is_int(value):
+        if not 0 <= value <= GAMEPAD_HAT_CENTER:
+            raise ValueError(f"hat must be 0..{GAMEPAD_HAT_CENTER} (8 = center), got {value!r}")
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower().replace("-", "_")
+        if re.fullmatch(r"\d+", text):
+            return parse_hat(int(text))
+        if text in GAMEPAD_HATS:
+            return GAMEPAD_HATS[text]
+    raise ValueError(f"unknown hat {value!r}: use 0..8 or one of {', '.join(GAMEPAD_HATS)}")
+
+
+def parse_gamepad_buttons(value) -> tuple[int, int | None]:
+    """(button mask, hat or None) from names ("a+b", ["a", "dpad_up"],
+    "btn16"), an integer 0..65535 mask, or a "0x..." mask string. dpad_*
+    names set the hat. Bare decimal strings are rejected as ambiguous
+    (button number or mask); use btnN or 0xMASK."""
+    if _is_int(value):
+        if not 0 <= value <= 0xFFFF:
+            raise ValueError(f"buttons mask must be 0..65535, got {value!r}")
+        return value, None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if re.fullmatch(r"0x[0-9a-f]{1,4}", text):
+            return parse_gamepad_buttons(int(text, 16))
+        tokens = [t for t in re.split(r"[+,\s]+", text) if t]
+    elif isinstance(value, list) and all(isinstance(t, str) for t in value):
+        tokens = [t for item in value for t in re.split(r"[+,\s]+", item.strip().lower()) if t]
+    else:
+        raise ValueError("buttons must be names, a list of names, or a 0..65535 mask")
+    mask, dx, dy, dpad = 0, 0, 0, False
+    for raw in tokens:
+        name = raw.replace("-", "_")
+        if name.isdigit():
+            raise ValueError(f"ambiguous button {raw!r}: use btn{name} for a button number "
+                             "or a 0xMASK string for a mask")
+        if name in GAMEPAD_BUTTON_NUMBERS:
+            mask |= 1 << (GAMEPAD_BUTTON_NUMBERS[name] - 1)
+        elif name in GAMEPAD_DPAD:
+            ddx, ddy = GAMEPAD_DPAD[name]
+            if (ddx and dx == -ddx) or (ddy and dy == -ddy):
+                raise ValueError(f"opposite d-pad directions in {value!r}")
+            dx, dy, dpad = dx or ddx, dy or ddy, True
+        else:
+            names = ", ".join(sorted(set(GAMEPAD_BUTTON_NUMBERS) - {f"btn{n}" for n in range(1, 17)}))
+            raise ValueError(f"unknown gamepad button {raw!r}: use {names}, btn1..btn16, or dpad_up/down/left/right")
+    return mask, (_DPAD_HAT[(dx, dy)] if dpad else None)
+
+
+def _normalize_touch_step(step: dict, op: str, where: str) -> None:
+    norm = step.pop("norm", False)
+    if not isinstance(norm, bool):
+        raise ValueError(f"{where}: norm must be true or false")
+    axes = ("x1", "y1", "x2", "y2") if op == "touch_swipe" else ("x", "y")
+    for axis in axes:
+        if axis in step:
+            try:
+                step[axis] = touch_coord(step[axis], norm, axis)
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from None
+        elif op != "touch_up":
+            raise ValueError(f"{where}: {op} needs {' and '.join(axes)}")
+    if op == "touch_tap":
+        _batch_int(step, "hold_ms", 1, HOLD_MAX_MS, where)
+    elif op == "touch_swipe":
+        _batch_int(step, "duration_ms", SWIPE_DURATION_MIN_MS, SWIPE_DURATION_MAX_MS, where)
+        _batch_int(step, "steps", SWIPE_STEPS_MIN, SWIPE_STEPS_MAX, where)
+
+
+def _normalize_gamepad_step(step: dict, op: str, where: str) -> None:
+    hat = None
+    try:
+        if "hat" in step:
+            hat = parse_hat(step["hat"])
+        if "buttons" in step:
+            mask, dpad_hat = parse_gamepad_buttons(step["buttons"])
+            if dpad_hat is not None:
+                if hat is not None:
+                    raise ValueError("use dpad_* buttons or hat, not both")
+                hat = dpad_hat
+            step["buttons"] = mask
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from None
+    if hat is not None:
+        step["hat"] = hat
+    for axis in ("lx", "ly", "rx", "ry"):
+        _batch_int(step, axis, -GAMEPAD_AXIS_MAX, GAMEPAD_AXIS_MAX, where)
+    if op == "gamepad_press":
+        _batch_int(step, "hold_ms", 1, HOLD_MAX_MS, where)
+        if not step.get("buttons") and step.get("hat", GAMEPAD_HAT_CENTER) == GAMEPAD_HAT_CENTER:
+            raise ValueError(f"{where}: gamepad_press needs buttons or a hat direction")
+
+
 def _normalize_step(raw, where: str, batch_transport) -> dict:
     if not isinstance(raw, dict):
         raise ValueError(f"{where}: step must be an object")
@@ -444,7 +609,53 @@ def _normalize_step(raw, where: str, batch_transport) -> dict:
         ms = step.get("ms")
         if not _is_int(ms) or not 0 <= ms <= BATCH_WAIT_MAX_MS:
             raise ValueError(f"{where}: wait ms must be an integer 0-{BATCH_WAIT_MAX_MS}")
+    elif op.startswith("touch_"):
+        _normalize_touch_step(step, op, where)
+    elif op.startswith("gamepad_"):
+        _normalize_gamepad_step(step, op, where)
     return step
+
+
+def _move_events(step: dict, keys: tuple[str, ...]) -> int:
+    """mouse_move expansion: one report per <=127-unit slice of the largest
+    axis, at least one (firmware batch_step_mouse_move)."""
+    largest = max((abs(step.get(k, 0)) for k in keys), default=0)
+    return min(64, max(1, -(-largest // 127)))
+
+
+def batch_step_events(step: dict) -> int:
+    """Firmware HID events (queue slots) one normalized batch step expands
+    to, exactly as firmware/main.c's batch_step_* emit them."""
+    op = step["op"]
+    if op == "key":
+        return 2 if step.get("action", "tap") == "tap" else 1
+    if op == "type":
+        return 2 * len(step["text"])
+    if op == "mouse_move":
+        return _move_events(step, ("dx", "dy", "wheel", "pan"))
+    if op == "mouse_click":
+        return 2 * step.get("count", 1)
+    if op == "mouse_abs":
+        return 3 if step.get("click") else 1
+    if op == "wait":
+        return 1 if step["ms"] > 0 else 0
+    if op == "consumer":
+        return 2
+    if op == "touch_tap":
+        return 2
+    if op == "touch_swipe":
+        return step.get("steps", SWIPE_STEPS_DEFAULT) + 2
+    if op == "gamepad_press":
+        return 2
+    if op in ("mouse_scroll", "touch_down", "touch_move", "touch_up", "gamepad_state", "gamepad_release"):
+        return 1
+    raise ValueError(f"unknown op {op!r}")
+
+
+def batch_event_count(body: dict) -> int:
+    """Total firmware HID events a normalized POST /batch body enqueues (the
+    firmware's "events" reply)."""
+    return sum(batch_step_events(step) for step in body["steps"])
 
 
 def normalize_batch(data, transport: str | None = None) -> dict:
@@ -453,7 +664,8 @@ def normalize_batch(data, transport: str | None = None) -> dict:
 
     Accepts ``{"transport": ..., "steps": [...]}`` or a bare list of steps.
     Conveniences: ``key`` as a combo string ("cmd+space"), button names,
-    consumer names or 0xHEX strings, and ``mouse_abs`` ``"norm": true``.
+    consumer names or 0xHEX strings, ``mouse_abs`` / ``touch_*``
+    ``"norm": true``, and gamepad button, d-pad and hat names.
     An explicit batch-level ``transport`` wins over ``transport``."""
     if isinstance(data, list):
         data = {"steps": data}
@@ -491,6 +703,10 @@ def normalize_batch(data, transport: str | None = None) -> dict:
     size = len(json.dumps(out, separators=(",", ":")).encode("utf-8"))
     if size > BATCH_MAX_BYTES:
         raise ValueError(f"batch body is {size} bytes (max {BATCH_MAX_BYTES}); split it")
+    events = batch_event_count(out)
+    if events > BATCH_QUEUE_SLOTS:
+        raise ValueError(f"batch expands to {events} HID events, more than the dongle's "
+                         f"{BATCH_QUEUE_SLOTS} queue slots; split it")
     return out
 
 
@@ -1028,7 +1244,8 @@ STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "usb_enabled", "rssi
                  "ble_enabled", "ble_connected", "ble_slot", "ble_pairing", "ble_state",
                  "ble_adv_mode", "ble_connect_count", "ble_last_connected_ms",
                  "ble_last_disconnect_reason",
-                 "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges")
+                 "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges",
+                 "touch_down", "gamepad_active")
 
 # Common HCI disconnect reasons (Bluetooth Core Vol 1 Part F).
 HCI_REASONS = {
@@ -1046,6 +1263,7 @@ HCI_REASONS = {
 }
 
 M6_VERSION = (0, 5, 0)
+M7_VERSION = (0, 6, 0)
 
 
 def _version_tuple(text) -> tuple | None:
@@ -1060,6 +1278,8 @@ def doctor_diagnostics(status: dict) -> list[str]:
     if version is not None and version < M6_VERSION:
         notes.append(f"firmware {status.get('version')} predates 0.5.0: usb on|off, batch, keepawake, "
                      "named consumer keys, and BLE health telemetry need a reflash")
+    if version is not None and version < M7_VERSION:
+        notes.append(f"firmware {status.get('version')} predates 0.6.0: touch and gamepad need a reflash")
     usb_enabled = status.get("usb_enabled")
     if usb_enabled is False:
         notes.append("USB HID is software-detached (hid usb off); 'auto' routes to BLE. "
@@ -1086,6 +1306,10 @@ def doctor_diagnostics(status: dict) -> list[str]:
             notes.append(f"last BLE disconnect reason 0x{reason:02X}: {name}")
         if status.get("ble_connect_count") == 0 and not status.get("ble_connected"):
             notes.append("no verified BLE connection since boot")
+    if status.get("touch_down"):
+        notes.append("a touch contact is held down; 'hid touch up' or 'hid release' lifts it")
+    if status.get("gamepad_active"):
+        notes.append("the gamepad holds buttons or stick input; 'hid gamepad release' returns it to neutral")
     if status.get("keepawake_enabled"):
         notes.append(f"keep-awake is on: ±1 px nudge after {status.get('keepawake_interval_s')} s without input "
                      f"(transport {status.get('keepawake_transport')}); 'hid keepawake off' disables it")
@@ -1336,7 +1560,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Steps: key (key combo or keycodes, hold_ms, action), type (text, delay_ms), "
                     "mouse_move (dx, dy, wheel, pan), mouse_click (button, count, hold_ms), "
                     "mouse_abs (x, y, norm, click, button), mouse_scroll (dy, dx), "
-                    "consumer (key or usage, hold_ms), wait (ms 0-5000, total <= 30000). "
+                    "consumer (key or usage, hold_ms), wait (ms 0-5000, total <= 30000), "
+                    "touch_tap (x, y, hold_ms, norm), touch_down/touch_move (x, y, norm), "
+                    "touch_up (x?, y?, norm), touch_swipe (x1, y1, x2, y2, duration_ms, steps, norm), "
+                    "gamepad_state (buttons, hat, lx, ly, rx, ry), gamepad_press (buttons, hat, hold_ms), "
+                    "gamepad_release. "
                     f"Each step may set transport. At most {BATCH_MAX_STEPS} steps and "
                     f"{BATCH_MAX_BYTES} bytes; the dongle validates the whole batch before "
                     "enqueueing any of it.")
@@ -1350,6 +1578,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_awake.add_argument("--interval-s", type=int, default=None,
                          help=f"Idle seconds before a nudge ({KEEPAWAKE_INTERVAL_MIN}-{KEEPAWAKE_INTERVAL_MAX}; "
                               "firmware default 60, otherwise unchanged)")
+
+    p_touch = sub.add_parser("touch", help="Single-touch HID touchscreen: tap, down, move, up, swipe "
+                                           "(0..32767 or --norm 0..1; USB or BLE)")
+    touch_sub = p_touch.add_subparsers(dest="touch_cmd", required=True)
+
+    def touch_parser(name: str, help_text: str) -> argparse.ArgumentParser:
+        p = touch_sub.add_parser(name, help=help_text, parents=[hid_parent])
+        p.add_argument("--norm", action="store_true", help="Interpret coordinates as 0.0..1.0 fractions")
+        return p
+
+    p_tap = touch_parser("tap", "Touch down, hold, and lift at X Y")
+    p_tap.add_argument("x", type=float)
+    p_tap.add_argument("y", type=float)
+    p_tap.add_argument("--hold-ms", type=int, default=None,
+                       help=f"Contact time (1-{HOLD_MAX_MS}, firmware default {TOUCH_HOLD_DEFAULT_MS})")
+    for name, help_text in (("down", "Put the contact down at X Y"),
+                            ("move", "Move the held contact to X Y")):
+        p = touch_parser(name, help_text)
+        p.add_argument("x", type=float)
+        p.add_argument("y", type=float)
+    p_up = touch_parser("up", "Lift the contact (at X Y, default its last position)")
+    p_up.add_argument("xy", nargs="*", type=float, metavar="X Y")
+    p_swipe = touch_parser("swipe", "Touch down at X1 Y1, move to X2 Y2, and lift")
+    for axis in ("x1", "y1", "x2", "y2"):
+        p_swipe.add_argument(axis, type=float)
+    p_swipe.add_argument("--duration-ms", type=int, default=None,
+                         help=f"Down-to-last-move time ({SWIPE_DURATION_MIN_MS}-{SWIPE_DURATION_MAX_MS}, "
+                              f"firmware default {SWIPE_DURATION_DEFAULT_MS})")
+    p_swipe.add_argument("--steps", type=int, default=None,
+                         help=f"Interpolated moves ({SWIPE_STEPS_MIN}-{SWIPE_STEPS_MAX}, "
+                              f"firmware default {SWIPE_STEPS_DEFAULT})")
+
+    p_gp = sub.add_parser("gamepad", help="Standard HID gamepad: press, state, release (USB or BLE)")
+    gp_sub = p_gp.add_subparsers(dest="gamepad_cmd", required=True)
+    p_press = gp_sub.add_parser("press", parents=[hid_parent],
+                                help="Press, hold, and release buttons and/or a d-pad direction")
+    p_press.add_argument("buttons", nargs="+", metavar="BUTTON",
+                         help="a b x y lb/l1 rb/r1 lt/l2 rt/r2 select/back start/menu home/guide l3 r3 "
+                              "btn1..btn16 dpad_up dpad_down dpad_left dpad_right")
+    p_press.add_argument("--hold-ms", type=int, default=None,
+                         help=f"Hold time (1-{HOLD_MAX_MS}, firmware default {GAMEPAD_HOLD_DEFAULT_MS})")
+    p_state = gp_sub.add_parser("state", parents=[hid_parent],
+                                help="Set the whole gamepad state (omitted fields are neutral)")
+    p_state.add_argument("--buttons", default=None, help="Button names joined by + or , (e.g. a+lb), or 0xMASK")
+    p_state.add_argument("--hat", default=None, help="0-8 or up, up_right, right, ..., up_left, center")
+    for axis, what in (("lx", "Left stick X"), ("ly", "Left stick Y (negative = up)"),
+                       ("rx", "Right stick X"), ("ry", "Right stick Y (negative = up)")):
+        p_state.add_argument(f"--{axis}", type=int, default=None, help=f"{what}, -127..127")
+    gp_sub.add_parser("release", parents=[hid_parent], help="Return the gamepad to neutral")
 
     sub.add_parser("bootsel", help="Reboot the dongle into the BOOTSEL USB bootloader")
     sub.add_parser("reboot", help="Reboot the dongle normally")
@@ -1400,10 +1677,60 @@ def dispatch_ble(args: argparse.Namespace, call: Caller) -> dict:
     raise ValueError(f"unknown ble command {sub!r}")
 
 
+def _single_step(args: argparse.Namespace, step: dict) -> dict:
+    """Validate one touch/gamepad request exactly like that batch op and
+    return its POST body."""
+    op = step["op"]
+    body = _normalize_step(step, op, _transport(args))
+    body.pop("op")
+    return _with_transport(args, body)
+
+
+def _optional(**fields) -> dict:
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def dispatch_touch(args: argparse.Namespace, call: Caller) -> dict:
+    sub = args.touch_cmd
+    norm = {"norm": True} if args.norm else {}
+    if sub == "tap":
+        step = {"op": "touch_tap", "x": args.x, "y": args.y, **_optional(hold_ms=args.hold_ms), **norm}
+    elif sub in ("down", "move"):
+        step = {"op": f"touch_{sub}", "x": args.x, "y": args.y, **norm}
+    elif sub == "up":
+        if len(args.xy) not in (0, 2):
+            raise ValueError("touch up takes X Y or no coordinates")
+        step = {"op": "touch_up", **({"x": args.xy[0], "y": args.xy[1]} if args.xy else {}), **norm}
+    elif sub == "swipe":
+        step = {"op": "touch_swipe", "x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2,
+                **_optional(duration_ms=args.duration_ms, steps=args.steps), **norm}
+    else:
+        raise ValueError(f"unknown touch command {sub!r}")
+    return call("POST", f"/touch/{sub}", _single_step(args, step))
+
+
+def dispatch_gamepad(args: argparse.Namespace, call: Caller) -> dict:
+    sub = args.gamepad_cmd
+    if sub == "press":
+        step = {"op": "gamepad_press", "buttons": list(args.buttons), **_optional(hold_ms=args.hold_ms)}
+    elif sub == "state":
+        step = {"op": "gamepad_state", **_optional(buttons=args.buttons, hat=args.hat, lx=args.lx, ly=args.ly,
+                                                    rx=args.rx, ry=args.ry)}
+    elif sub == "release":
+        step = {"op": "gamepad_release"}
+    else:
+        raise ValueError(f"unknown gamepad command {sub!r}")
+    return call("POST", f"/gamepad/{sub}", _single_step(args, step))
+
+
 def dispatch(args: argparse.Namespace, call: Caller) -> dict:
     cmd = args.cmd
     if cmd == "ble":
         return dispatch_ble(args, call)
+    if cmd == "touch":
+        return dispatch_touch(args, call)
+    if cmd == "gamepad":
+        return dispatch_gamepad(args, call)
     if cmd in ABS_COMMANDS:
         _require_usb_for_abs(args, cmd)
     if cmd == "health":
@@ -1452,7 +1779,8 @@ def dispatch(args: argparse.Namespace, call: Caller) -> dict:
     if cmd == "batch":
         body = normalize_batch(load_batch_source(args.batch_json, args.batch_file), _transport(args))
         if args.dry_run:
-            return {"ok": True, "dry_run": True, "request": {"method": "POST", "path": "/batch", "body": body}}
+            return {"ok": True, "dry_run": True, "events": batch_event_count(body),
+                    "request": {"method": "POST", "path": "/batch", "body": body}}
         return call("POST", "/batch", body)
     if cmd == "keepawake":
         payload: dict = {"enabled": args.state == "on"}

@@ -2,6 +2,7 @@
 #include "tusb.h"
 #include "pico/unique_id.h"
 #include "generated_config.h"
+#include "hid_report_desc.h"
 
 #ifndef HID_USB_VID
 #define HID_USB_VID 0x2E8A
@@ -22,6 +23,8 @@ enum {
     ITF_NUM_HID_MOUSE,
     ITF_NUM_HID_ABSMOUSE,
     ITF_NUM_HID_CONSUMER,
+    ITF_NUM_HID_TOUCH,
+    ITF_NUM_HID_GAMEPAD,
     ITF_NUM_TOTAL
 };
 
@@ -29,6 +32,8 @@ enum {
 #define EPNUM_HID_MOUSE     0x82
 #define EPNUM_HID_ABSMOUSE  0x83
 #define EPNUM_HID_CONSUMER  0x84
+#define EPNUM_HID_TOUCH     0x85
+#define EPNUM_HID_GAMEPAD   0x86
 
 //--------------------------------------------------------------------+
 // Device Descriptor
@@ -59,7 +64,7 @@ uint8_t const *tud_descriptor_device_cb(void) {
 }
 
 //--------------------------------------------------------------------+
-// HID Report Descriptors (one per interface, no Report IDs needed)
+// HID Report Descriptors (one per interface; only touch uses Report IDs)
 //--------------------------------------------------------------------+
 static uint8_t const desc_hid_report_kbd[] = {
     TUD_HID_REPORT_DESC_KEYBOARD()
@@ -78,12 +83,28 @@ static uint8_t const desc_hid_report_consumer[] = {
     TUD_HID_REPORT_DESC_CONSUMER()
 };
 
+// Single-touch digitizer (Touch Screen, 0..32767) with a Contact Count
+// Maximum feature report (main.c answers GET_REPORT with 1). Unlike the
+// other interfaces it declares Report IDs (input 1, feature 2): Windows only
+// accepts a touchscreen top-level collection that has them.
+static uint8_t const desc_hid_report_touch[] = {
+    PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(PH_TOUCH_USB_REPORT_ID),
+                             PH_HID_REPORT_ID(PH_TOUCH_USB_FEATURE_REPORT_ID))
+};
+
+// Gamepad: 16 buttons, hat switch, two analog sticks (7-byte report).
+static uint8_t const desc_hid_report_gamepad[] = {
+    PH_HID_REPORT_DESC_GAMEPAD()
+};
+
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
     switch (instance) {
         case ITF_NUM_HID_KBD:      return desc_hid_report_kbd;
         case ITF_NUM_HID_MOUSE:    return desc_hid_report_mouse;
         case ITF_NUM_HID_ABSMOUSE: return desc_hid_report_absmouse;
         case ITF_NUM_HID_CONSUMER: return desc_hid_report_consumer;
+        case ITF_NUM_HID_TOUCH:    return desc_hid_report_touch;
+        case ITF_NUM_HID_GAMEPAD:  return desc_hid_report_gamepad;
         default:                   return NULL;
     }
 }
@@ -91,7 +112,7 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
 //--------------------------------------------------------------------+
 // Configuration Descriptor
 //--------------------------------------------------------------------+
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 4 * TUD_HID_DESC_LEN)
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 6 * TUD_HID_DESC_LEN)
 
 // Custom HID interface descriptor allowing explicit bCountryCode (0x21 = 33 = US-ANSI)
 #define HID_DESCRIPTOR_WITH_COUNTRY(_itfnum, _stridx, _boot_protocol, _country, _report_desc_len, _epin, _epsize, _ep_interval) \
@@ -121,7 +142,19 @@ static uint8_t const desc_configuration[] = {
     // Interface 3: Consumer Control (16-bit usage array)
     TUD_HID_DESCRIPTOR(ITF_NUM_HID_CONSUMER, 7, HID_ITF_PROTOCOL_NONE,
                        sizeof(desc_hid_report_consumer), EPNUM_HID_CONSUMER, CFG_TUD_HID_EP_BUFSIZE, 5),
+
+    // Interface 4: Touchscreen digitizer (single contact, 0..32767). Added
+    // after the original four so their numbers and endpoints are unchanged.
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_TOUCH, 8, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_touch), EPNUM_HID_TOUCH, CFG_TUD_HID_EP_BUFSIZE, 5),
+
+    // Interface 5: Gamepad (16 buttons, hat, two sticks)
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD, 9, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report_gamepad), EPNUM_HID_GAMEPAD, CFG_TUD_HID_EP_BUFSIZE, 5),
 };
+
+_Static_assert(ITF_NUM_TOTAL == CFG_TUD_HID, "one TinyUSB HID instance per interface");
+_Static_assert(ITF_NUM_HID_TOUCH == 4 && ITF_NUM_HID_GAMEPAD == 5, "new interfaces follow the original four");
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     (void)index;
@@ -140,6 +173,8 @@ static char const *string_desc_arr[] = {
     "HID Mouse",                // 5: Interface 1
     "HID Absolute Mouse",       // 6: Interface 2
     "HID Consumer Control",     // 7: Interface 3
+    "HID Touchscreen",          // 8: Interface 4
+    "HID Gamepad",              // 9: Interface 5
 };
 
 static uint16_t _desc_str[32 + 1];

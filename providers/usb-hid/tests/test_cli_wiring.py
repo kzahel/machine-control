@@ -149,8 +149,46 @@ class CliWiringTests(unittest.TestCase):
         res = self.run_cli("hid", "--help")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Pico Hands", res.stdout)
-        for cmd in ("usb", "batch", "keepawake"):
+        for cmd in ("usb", "batch", "keepawake", "touch", "gamepad"):
             self.assertIn(cmd, res.stdout)
+        res = self.run_cli("hid", "touch", "--help")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("tap", "down", "move", "up", "swipe"):
+            self.assertIn(sub, res.stdout)
+        res = self.run_cli("hid", "gamepad", "--help")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("press", "state", "release"):
+            self.assertIn(sub, res.stdout)
+
+    def test_touch_and_gamepad_forwarded(self) -> None:
+        base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")
+        for argv in (("touch", "tap", "0.5", "0.5", "--norm"),
+                     ("touch", "swipe", "100", "200", "1100", "50", "--steps", "4", "--duration-ms", "100"),
+                     ("touch", "up"),
+                     ("gamepad", "press", "a", "dpad_left", "--transport", "ble"),
+                     ("gamepad", "state", "--lx", "-127", "--hat", "up"),
+                     ("gamepad", "release")):
+            res = self.run_cli(*base, *argv)
+            self.assertEqual(res.returncode, 0, (argv, res.stderr))
+        self.assertEqual(self.server.posts, [
+            ("/touch/tap", {"x": 16384, "y": 16384}),
+            ("/touch/swipe", {"x1": 100, "y1": 200, "x2": 1100, "y2": 50, "duration_ms": 100, "steps": 4}),
+            ("/touch/up", {}),
+            ("/gamepad/press", {"buttons": 1, "hat": 6, "transport": "ble"}),
+            ("/gamepad/state", {"hat": 0, "lx": -127}),
+            ("/gamepad/release", {}),
+        ])
+        self.assertEqual(self.server.auth, [f"Bearer {FAKE_TOKEN_A}"] * 6)
+
+    def test_invalid_touch_and_gamepad_send_nothing(self) -> None:
+        base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")
+        res = self.run_cli(*base, "touch", "tap", "40000", "1")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("must be an integer 0..32767", res.stderr)
+        res = self.run_cli(*base, "gamepad", "press", "turbo")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("unknown gamepad button", res.stderr)
+        self.assertEqual(self.server.auth, [])
 
     def test_usb_keepawake_and_batch_forwarded(self) -> None:
         base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")

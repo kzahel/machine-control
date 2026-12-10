@@ -1,5 +1,6 @@
 """Host-side tests for firmware/main.c (POST /batch, /usb/enable, /keepawake,
-named consumer keys, /status fields, and the main-loop queue drainer).
+/touch/*, /gamepad/*, named consumer keys, /status fields, the main-loop
+queue drainer, and the shared touch/gamepad HID report descriptors).
 
 The real main.c is compiled with the host C compiler against stubs in
 tests/firmware_host/main_stubs/ (TinyUSB, lwIP, CYW43, BLE HID) and driven
@@ -27,9 +28,12 @@ FIRMWARE = PROVIDER / "firmware"
 CC = shutil.which(os.environ.get("CC", "cc")) or shutil.which("gcc") or shutil.which("clang")
 
 sys.path.insert(0, str(PROVIDER / "scripts"))
+sys.path.insert(0, str(HERE))
+import hid_desc_util  # noqa: E402
 import hidctl  # noqa: E402
 
-EV_KBD, EV_REL, EV_ABS, EV_CONSUMER, EV_WAIT = 1, 2, 3, 4, 5
+EV_KBD, EV_REL, EV_ABS, EV_CONSUMER, EV_WAIT, EV_TOUCH, EV_GAMEPAD = 1, 2, 3, 4, 5, 6, 7
+HID_FEATURE, HID_INPUT = 3, 1
 TR_AUTO, TR_USB, TR_BLE = 0, 1, 2
 
 _build_dir: tempfile.TemporaryDirectory | None = None
@@ -78,6 +82,10 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_ble_directed_step.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
     lib.t_run.argtypes = [ctypes.c_uint32]
     lib.t_advance_ms.argtypes = [ctypes.c_uint32]
+    lib.t_get_report.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.t_desc.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    lib.t_pack_touch.argtypes = [ctypes.c_int] * 5 + [ctypes.c_char_p]
+    lib.t_pack_gamepad.argtypes = [ctypes.c_int] * 6 + [ctypes.c_char_p]
     lib.t_init()
     return lib
 
@@ -310,10 +318,13 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(res["events"], 2 + 18 + 2 + 3 + 4)
 
     def test_step_byte_limit_matches_hidctl(self) -> None:
-        fits = hidctl.normalize_batch([{"op": "type", "text": "\n" * 488 + "a" * 24}])
+        fits = {"steps": [{"op": "type", "text": "\n" * 488 + "a" * 24}]}  # 1023-byte step
+        # hidctl now refuses it up front: 1024 events never fit the queue.
+        with self.assertRaisesRegex(ValueError, "expands to 1024 HID events"):
+            hidctl.normalize_batch(fits)
         raw = json.dumps(fits, separators=(",", ":"))
         code, res = self.fw.post("/batch", raw)
-        self.assertEqual((code, res["error"]), (429, "queue full"), res)  # validated; 1024 events
+        self.assertEqual((code, res["error"], res["events"], res["free"]), (429, "queue full", 1024, 511), res)
         over = {"steps": [{"op": "type", "text": "\n" * 489 + "a" * 23}]}
         code, res = self.fw.post("/batch", json.dumps(over, separators=(",", ":")))
         self.assertEqual(code, 400, res)
@@ -522,7 +533,8 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.5.0")
+        self.assertEqual(st["version"], "0.6.0")
+        self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
                            ("keepawake_enabled", False), ("keepawake_interval_s", 60),
@@ -584,38 +596,33 @@ class StrictJsonTests(unittest.TestCase):
         raw = '{"steps": [{"op": "wait", "ms": 1E2}]}'
         self.assert_batch_rejected(raw, "ms must be an integer")
 
-    def test_only_direct_step_members_are_read(self) -> None:
+    def test_unknown_step_members_are_rejected(self) -> None:
+        # Nested lookalikes are no longer silently ignored: any member the op
+        # does not take is a 400, so a misplaced field cannot be mistaken
+        # for an accepted one.
         cases = [
-            ({"op": "wait", "meta": {"ms": 5}}, "missing ms"),
-            ({"op": "key", "opts": {"key": 4}}, "needs key, keys or modifiers"),
-            ({"op": "type", "meta": {"text": "x"}}, "missing text"),
+            ({"op": "wait", "meta": {"ms": 5}}, "steps[0]: unknown field: meta"),
+            ({"op": "key", "opts": {"key": 4}}, "unknown field: opts"),
+            ({"op": "type", "meta": {"text": "x"}, "text": "x"}, "unknown field: meta"),
             ({"meta": {"op": "wait"}, "ms": 1}, "missing op"),
-            ({"op": "consumer", "meta": {"usage": 0xE9}}, "missing usage or key"),
-            ({"op": "key", "key": 4, "meta": {"key": 5, "keys": [6]}}, None),
+            ({"op": "consumer", "usage": 0xE9, "meta": {"usage": 1}}, "unknown field: meta"),
+            ({"op": "key", "key": 4, "meta": {"key": 5, "keys": [6]}}, "unknown field: meta"),
+            ({"op": "mouse_move", "dx": 2, "dz": 1}, "unknown field: dz"),
+            ({"op": "wait", "ms": 1, "delay": 5}, "unknown field: delay"),
+            ({"op": "touch_tap", "x": 1, "y": 1, "trasnport": "ble"}, "unknown field: trasnport"),
+            ({"op": "gamepad_release", "buttons": 0}, "unknown field: buttons"),
+            ({"op": "key", "key": 4, "a\"b": 1}, "unknown field: a?b"),
         ]
         for step, error in cases:
             with self.subTest(step=step):
-                if error:
-                    self.assert_batch_rejected(json.dumps({"steps": [step]}), error)
-                else:
-                    code, res = self.fw.post("/batch", {"steps": [step]})
-                    self.assertEqual(code, 200, res)
-                    self.assertEqual([e["keys"][0] for e in self.fw.queue()], [4, 0])
-        # Nested integers are neither validated nor used as the step's fields.
-        fw = Firmware()
-        fw.usb_up()
-        code, res = fw.post("/batch", {"steps": [{"op": "mouse_move", "dx": 2, "meta": {"dx": 9000, "dy": 5}},
-                                                 {"op": "key", "key": 4, "x": {"hold_ms": 1}}]})
-        self.assertEqual(code, 200, res)
-        q = fw.queue()
-        self.assertEqual((q[0]["b"], q[0]["c"]), (2, 0))
-        self.assertEqual(q[1]["delay"], 20)
-        # A nested "transport" must not reroute the step (BLE is down here).
-        fw = Firmware()
-        fw.usb_up()
-        code, res = fw.post("/batch", {"steps": [{"op": "key", "key": 4, "meta": {"transport": "ble"}}]})
-        self.assertEqual(code, 200, res)
-        self.assertEqual((res["usb"], res["ble"]), (True, False))
+                self.assert_batch_rejected(json.dumps({"steps": [step]}), error)
+        # A nested "transport" can no longer be smuggled in either.
+        self.assert_batch_rejected(json.dumps({"steps": [{"op": "key", "key": 4, "meta": {"transport": "ble"}}]}),
+                                   "unknown field: meta")
+        for body, error in (({"steps": [{"op": "key", "key": 4}], "dry_run": True}, "unknown field: dry_run"),
+                            ({"steps": [{"op": "key", "key": 4}], "Transport": "usb"}, "unknown field: Transport")):
+            with self.subTest(body=body):
+                self.assert_batch_rejected(json.dumps(body), error)
 
     def test_text_escapes_and_embedded_nul(self) -> None:
         for raw in (r'{"steps": [{"op": "type", "text": "a\x"}]}', r'{"steps": [{"op": "type", "text": "a\u00"}]}',
@@ -637,8 +644,8 @@ class StrictJsonTests(unittest.TestCase):
         code, res = self.fw.post("/keepawake", '{"enabled": true, "note": "\\u0000"}')
         self.assertEqual((code, res["error"]), (400, "invalid JSON body"))
         self.assertFalse(self.fw.status()["keepawake_enabled"])
-        code, res = self.fw.post("/batch", '{"steps": [' + ok + '], "x": "\\u0001\\u0020"}')
-        self.assertEqual(code, 200, res)
+        code, res = self.fw.post("/batch", '{"steps": [{"op": "type", "text": "\\u0061\\u0020"}]}')
+        self.assertEqual((code, res["events"]), (200, 4), res)
 
     def test_wait_transport_and_scroll_aliases(self) -> None:
         for step, error in (({"op": "wait", "ms": 1, "transport": "serial"}, "invalid transport"),
@@ -659,7 +666,9 @@ class StrictJsonTests(unittest.TestCase):
                            ('{"enabled": false,}', "invalid JSON body"),
                            ('{"enabled": falsey}', "invalid JSON body"),
                            ('{"enabled": False}', "invalid JSON body"),
-                           ('{"meta": {"enabled": false}}', "missing enabled"),
+                           ('{"meta": {"enabled": false}}', "unknown field: meta"),
+                           ('{"enabled": false, "force": true}', "unknown field: force"),
+                           ('{}', "missing enabled"),
                            ('{"enabled": "false"}', "missing enabled"),
                            ('{"enabled": null}', "missing enabled"),
                            ('{"enabled": 0}', "missing enabled"),
@@ -670,6 +679,8 @@ class StrictJsonTests(unittest.TestCase):
                 self.assertIn(error, res["error"])
                 self.assertTrue(self.fw.status()["usb_enabled"])
         code, res = self.fw.post("/usb/enable", '{"other": {"enabled": true}, "enabled": false}')
+        self.assertEqual((code, res["error"]), (400, "unknown field: other"))
+        code, res = self.fw.post("/usb/enable", '{"\\u0065nabled": false}')  # escaped name is decoded
         self.assertEqual((code, res["usb_enabled"]), (200, False))
 
     def test_keepawake_strict_fields(self) -> None:
@@ -677,17 +688,22 @@ class StrictJsonTests(unittest.TestCase):
                            ('{"enabled": true, "interval_s": 5x}', "invalid JSON body"),
                            ('{"enabled": true, "interval_s": 5.0}', "interval_s must be 5-3600"),
                            ('{"enabled": true, "interval_s": "10"}', "interval_s must be 5-3600"),
-                           ('{"cfg": {"enabled": true}}', "missing enabled"),
+                           ('{"cfg": {"enabled": true}}', "unknown field: cfg"),
+                           ('{"enabled": true, "interval": 5}', "unknown field: interval"),
                            ('{"enabled": "true"}', "missing enabled")):
             with self.subTest(raw=raw):
                 code, res = self.fw.post("/keepawake", raw)
                 self.assertEqual(code, 400, res)
                 self.assertIn(error, res["error"])
         self.assertFalse(self.fw.status()["keepawake_enabled"])
-        # A nested transport/interval is not a setting.
+        # A nested transport/interval is not a setting: the unknown member is refused.
         code, res = self.fw.post("/keepawake", {"enabled": True, "x": {"interval_s": 7, "transport": "ble"}})
+        self.assertEqual((code, res["error"]), (400, "unknown field: x"))
+        self.assertFalse(self.fw.status()["keepawake_enabled"])
+        # Escaped member names are decoded, not ignored.
+        code, res = self.fw.post("/keepawake", '{"enabled": true, "tr\\u0061nsport": "ble", "interval_s": 7}')
         self.assertEqual(code, 200, res)
-        self.assertEqual((res["keepawake_interval_s"], res["keepawake_transport"]), (60, "auto"))
+        self.assertEqual((res["keepawake_interval_s"], res["keepawake_transport"]), (7, "ble"))
 
 
 class HttpServerTests(unittest.TestCase):
@@ -999,14 +1015,17 @@ class KeepAwakeSafetyTests(unittest.TestCase):
         self.assertEqual((st["keepawake_enabled"], st["keepawake_nudges"]), (False, 0))
         self.assertEqual(self.fw.lib.t_queue_count(), 0)
 
-    def test_nudge_submitted_under_lock_real_input_not(self) -> None:
+    def test_every_submission_is_under_lock(self) -> None:
+        # Nudges and real input alike are re-validated and submitted under
+        # the async-context lock request handlers hold (keep-awake
+        # reconfiguration, /kbd/release, BLE connection changes).
         self.fw.post("/keepawake", {"enabled": True, "interval_s": 5})
         self.fw.run(5200)
         self.assertEqual(len(self.fw.reports()), 2)
         self.assertEqual(self.fw.lib.t_last_report_lock_depth(), 1)
         self.fw.post("/kbd/key", {"keys": [4]})
         self.fw.run(50)
-        self.assertEqual(self.fw.lib.t_last_report_lock_depth(), 0)
+        self.assertEqual(self.fw.lib.t_last_report_lock_depth(), 1)
         self.assertEqual(self.fw.lib.t_lock_depth(), 0)
 
     def test_ble_press_not_delivered_does_not_block_nudge(self) -> None:
@@ -1131,6 +1150,1014 @@ class BleDirectedTests(unittest.TestCase):
         self.assertIn("directed_fallback(why);", timer)
         self.assertRegex(src, r"#define DIRECTED_ENABLE_TIMEOUT_MS \d+")
         self.assertRegex(src, r"#define DIRECTED_BURST_MS \d+")
+
+
+def swipe_points(x1: int, y1: int, x2: int, y2: int, steps: int) -> list[tuple[int, int]]:
+    """firmware batch_step_touch_swipe interpolation (C integer division
+    truncates toward zero)."""
+    def lerp(a: int, b: int, i: int) -> int:
+        d = (b - a) * i
+        return a + (abs(d) // steps) * (1 if d >= 0 else -1)
+    return [(lerp(x1, x2, i), lerp(y1, y2, i)) for i in range(1, steps + 1)]
+
+
+class TouchTests(unittest.TestCase):
+    """POST /touch/* (M7): single-touch digitizer on USB interface 4 / BLE
+    Report ID 4."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def touches(self, t: str | None = None) -> list[tuple]:
+        return [(r["tip"], r["in_range"], r["x"], r["y"]) for r in self.fw.reports()
+                if r["kind"] == "touch" and (t is None or r["t"] == t)]
+
+    def test_tap_sends_down_hold_and_lift(self) -> None:
+        code, res = self.fw.post("/touch/tap", {"x": 100, "y": 32767, "hold_ms": 120})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res, {"ok": True, "events": 2, "transport": "usb", "down": False, "x": 100, "y": 32767})
+        self.fw.run(100)
+        self.assertEqual(self.touches(), [(1, 1, 100, 32767)])
+        self.fw.run(40)
+        self.assertEqual(self.touches(), [(1, 1, 100, 32767), (0, 0, 100, 32767)])
+        rep = [r for r in self.fw.reports() if r["kind"] == "touch"][0]
+        self.assertEqual((rep["id"], rep["count"], rep["len"]), (0, 1, 7))
+        self.assertEqual(self.fw.status()["events_sent"], 2)
+
+    def test_tap_default_hold(self) -> None:
+        self.fw.post("/touch/tap", {"x": 1, "y": 2})
+        self.assertEqual([e["delay"] for e in self.fw.queue()], [40, 20])
+
+    def test_down_move_up_tracks_contact(self) -> None:
+        code, res = self.fw.post("/touch/down", {"x": 10, "y": 20})
+        self.assertEqual((code, res["down"]), (200, True), res)
+        self.assertTrue(self.fw.status()["touch_down"])
+        code, res = self.fw.post("/touch/move", {"x": 30, "y": 40})
+        self.assertEqual((code, res["x"], res["y"]), (200, 30, 40))
+        code, res = self.fw.post("/touch/up", {})  # lifts at the last position
+        self.assertEqual((code, res["down"]), (200, False))
+        self.fw.run(100)
+        self.assertEqual(self.touches(), [(1, 1, 10, 20), (1, 1, 30, 40), (0, 0, 30, 40)])
+        self.assertFalse(self.fw.status()["touch_down"])
+        code, res = self.fw.post("/touch/up", {"x": 5, "y": 6})  # harmless extra release
+        self.assertEqual(code, 200, res)
+
+    def test_move_without_contact_is_409(self) -> None:
+        code, res = self.fw.post("/touch/move", {"x": 1, "y": 1})
+        self.assertEqual((code, res["error"]), (409, "no touch contact down (touch down first)"))
+        self.fw.post("/touch/tap", {"x": 1, "y": 1})
+        code, _ = self.fw.post("/touch/move", {"x": 1, "y": 1})
+        self.assertEqual(code, 409)
+
+    def test_validation(self) -> None:
+        cases = [
+            ("/touch/tap", {"y": 1}, "missing x"),
+            ("/touch/tap", {"x": 1}, "missing y"),
+            ("/touch/tap", {"x": 32768, "y": 1}, "x out of range (0..32767)"),
+            ("/touch/tap", {"x": -1, "y": 1}, "x out of range"),
+            ("/touch/tap", {"x": 1.5, "y": 1}, "x must be an integer"),
+            ("/touch/tap", {"x": "1", "y": 1}, "x must be an integer"),
+            ("/touch/tap", {"x": 1, "y": 1, "hold_ms": 0}, "hold_ms out of range (1..5000)"),
+            ("/touch/tap", {"x": 1, "y": 1, "hold_ms": 5001}, "hold_ms out of range"),
+            ("/touch/tap", {"x": 1, "y": 1, "transport": "serial"}, "invalid transport"),
+            ("/touch/down", {"x": 1}, "missing y"),
+            ("/touch/up", {"x": 40000}, "x out of range"),
+            ("/touch/swipe", {"x1": 0, "y1": 0, "x2": 1}, "missing y2"),
+            ("/touch/swipe", {"x1": 0, "y1": 0, "x2": 1, "y2": 1, "steps": 1}, "steps out of range (2..40)"),
+            ("/touch/swipe", {"x1": 0, "y1": 0, "x2": 1, "y2": 1, "steps": 41}, "steps out of range"),
+            ("/touch/swipe", {"x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration_ms": 19},
+             "duration_ms out of range (20..5000)"),
+            ("/touch/tap", {"meta": {"x": 1, "y": 1}}, "unknown field: meta"),
+            ("/touch/tap", {"x": 1, "y": 1, "op": "touch_tap"}, "unknown field: op"),
+            ("/touch/swipe", {"x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration": 9}, "unknown field: duration"),
+        ]
+        for path, body, error in cases:
+            with self.subTest(path=path, body=body):
+                code, res = self.fw.post(path, body)
+                self.assertEqual(code, 400, res)
+                self.assertEqual(res["error"], error) if error.startswith("missing") else \
+                    self.assertIn(error, res["error"])
+                self.assertNotIn("steps[", res["error"])
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+        for raw in ('{"x": 1, "y": 1', '{"x": 1, "y": 1} x', '{"x": 01, "y": 1}'):
+            code, res = self.fw.post("/touch/tap", raw)
+            self.assertEqual((code, res["error"]), (400, "invalid JSON body"))
+
+    def test_swipe_interpolates_and_spans_duration(self) -> None:
+        code, res = self.fw.post("/touch/swipe", {"x1": 100, "y1": 200, "x2": 1100, "y2": 50,
+                                                  "duration_ms": 100, "steps": 3})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["events"], 5)
+        q = self.fw.queue()
+        self.assertTrue(all(e["type"] == EV_TOUCH and e["tr"] == TR_USB for e in q))
+        self.assertEqual([(e["tip"], e["x"], e["y"]) for e in q],
+                         [(1, 100, 200)] + [(1, x, y) for x, y in swipe_points(100, 200, 1100, 50, 3)]
+                         + [(0, 1100, 50)])
+        self.assertEqual([e["delay"] for e in q], [33, 33, 34, 8, 20])
+        self.assertEqual(sum(e["delay"] for e in q[:3]), 100)  # down .. last move
+        self.assertEqual((q[3]["x"], q[3]["y"]), (1100, 50))
+        self.fw.run(300)
+        self.assertEqual(len(self.touches()), 5)
+        self.assertFalse(self.fw.status()["touch_down"])
+
+    def test_swipe_defaults_and_negative_direction(self) -> None:
+        code, res = self.fw.post("/touch/swipe", {"x1": 32767, "y1": 32767, "x2": 0, "y2": 7})
+        self.assertEqual((code, res["events"]), (200, 14), res)
+        q = self.fw.queue()
+        self.assertEqual([(e["x"], e["y"]) for e in q[1:13]], swipe_points(32767, 32767, 0, 7, 12))
+        self.assertEqual(sum(e["delay"] for e in q[:12]), 250)
+        self.assertEqual((q[-1]["tip"], q[-1]["x"], q[-1]["y"]), (0, 0, 7))
+
+    def test_swipe_checks_queue_capacity_atomically(self) -> None:
+        code, _ = self.fw.post("/kbd/type", {"text": "a" * 239})
+        self.assertEqual(code, 200)
+        before = self.fw.lib.t_queue_count()
+        self.assertEqual(511 - before, 33)
+        body = {"x1": 0, "y1": 0, "x2": 10, "y2": 10, "steps": 32}
+        code, res = self.fw.post("/touch/swipe", body)
+        self.assertEqual((code, res["error"], res["events"], res["free"]), (429, "queue full", 34, 33))
+        self.assertEqual(self.fw.lib.t_queue_count(), before)
+        body["steps"] = 31
+        code, res = self.fw.post("/touch/swipe", body)
+        self.assertEqual((code, res["events"]), (200, 33), res)
+        self.assertEqual(self.fw.lib.t_queue_count(), 511)
+
+    def test_ble_contact_is_pinned_to_its_transport(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        code, res = self.fw.post("/touch/down", {"x": 5, "y": 5, "transport": "ble"})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        # "auto" would pick USB; the held contact keeps the move on BLE.
+        code, res = self.fw.post("/touch/move", {"x": 6, "y": 6})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        code, res = self.fw.post("/touch/move", {"x": 7, "y": 7, "transport": "usb"})
+        self.assertEqual((code, res["error"]), (409, "touch contact held on ble (release it there first)"))
+        code, res = self.fw.post("/touch/tap", {"x": 7, "y": 7, "transport": "auto"})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        self.fw.run(200)
+        self.assertEqual(self.touches("usb"), [])
+        self.assertEqual(self.touches("ble"), [(1, 1, 5, 5), (1, 1, 6, 6), (1, 1, 7, 7), (0, 0, 7, 7)])
+        code, res = self.fw.post("/touch/tap", {"x": 1, "y": 1})
+        self.assertEqual((code, res["transport"]), (200, "usb"))  # nothing held: auto again
+
+    def test_contact_ends_with_its_link(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/touch/down", {"x": 5, "y": 5, "transport": "ble"})
+        self.fw.run(20)
+        self.fw.lib.t_ble_reconnect()  # the host released it when the link dropped
+        self.assertFalse(self.fw.status()["touch_down"])
+        code, res = self.fw.post("/touch/move", {"x": 6, "y": 6})
+        self.assertEqual(code, 409, res)
+        code, res = self.fw.post("/touch/down", {"x": 1, "y": 1})
+        self.assertEqual((code, res["transport"]), (200, "usb"))
+        # USB detach likewise ends a USB contact.
+        self.fw.post("/usb/enable", {"enabled": False})
+        self.assertFalse(self.fw.status()["touch_down"])
+
+    def test_get_report_contact_count_maximum(self) -> None:
+        first = ctypes.c_int(-1)
+        self.assertEqual(self.fw.lib.t_get_report(4, 2, HID_FEATURE, ctypes.byref(first)), 1)
+        self.assertEqual(first.value, 1)
+        # Only the touchscreen's feature Report ID 2 answers.
+        for itf, rid, kind in ((4, 0, HID_FEATURE), (4, 1, HID_FEATURE), (4, 3, HID_FEATURE), (4, 2, HID_INPUT),
+                               (4, 1, HID_INPUT), (0, 2, HID_FEATURE), (5, 2, HID_FEATURE), (3, 0, HID_FEATURE)):
+            with self.subTest(itf=itf, rid=rid, kind=kind):
+                self.assertEqual(self.fw.lib.t_get_report(itf, rid, kind, ctypes.byref(first)), 0)
+
+    def test_usb_touch_reports_carry_report_id_1(self) -> None:
+        self.fw.post("/touch/down", {"x": 1, "y": 2})
+        self.fw.run(20)
+        self.assertEqual(self.fw.lib.t_last_touch_report_id(), 1)
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/usb/enable", {"enabled": False})  # detach lift goes out on Report ID 1 too
+        self.fw.run(5)
+        self.assertEqual([r["kind"] for r in self.fw.reports() if r["kind"] == "touch"], ["touch"])
+        self.assertEqual(self.fw.lib.t_last_touch_report_id(), 1)
+        src = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        self.assertNotIn("tud_hid_n_report(HID_ITF_TOUCH, 0,", src)
+        self.assertEqual(src.count("tud_hid_n_report(HID_ITF_TOUCH, PH_TOUCH_USB_REPORT_ID,"), 2)
+
+
+class GamepadTests(unittest.TestCase):
+    """POST /gamepad/* (M7): HID gamepad on USB interface 5 / BLE Report ID 5."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def pads(self, t: str | None = None) -> list[tuple]:
+        return [(r["buttons"], r["hat"], r["lx"], r["ly"], r["rx"], r["ry"]) for r in self.fw.reports()
+                if r["kind"] == "gamepad" and (t is None or r["t"] == t)]
+
+    def test_state_omitted_fields_are_neutral(self) -> None:
+        code, res = self.fw.post("/gamepad/state", {"buttons": 0x8001, "hat": 2, "lx": -127, "ly": 127,
+                                                    "rx": 5, "ry": -6})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res, {"ok": True, "events": 1, "transport": "usb", "buttons": 0x8001, "hat": 2,
+                               "lx": -127, "ly": 127, "rx": 5, "ry": -6})
+        self.assertTrue(self.fw.status()["gamepad_active"])
+        code, res = self.fw.post("/gamepad/state", {"lx": 10})
+        self.assertEqual((res["buttons"], res["hat"], res["lx"], res["ry"]), (0, 8, 10, 0))
+        self.fw.run(50)
+        self.assertEqual(self.pads(), [(0x8001, 2, -127, 127, 5, -6), (0, 8, 10, 0, 0, 0)])
+        self.assertTrue(all(r["len"] == 7 for r in self.fw.reports()))
+
+    def test_press_overlays_and_restores_state(self) -> None:
+        self.fw.post("/gamepad/state", {"buttons": 0x0040, "ly": -127})  # LB held, stick up
+        code, res = self.fw.post("/gamepad/press", {"buttons": 1, "hat": 4, "hold_ms": 60})
+        self.assertEqual((code, res["events"], res["buttons"], res["ly"]), (200, 2, 0x0040, -127), res)
+        self.fw.run(40)
+        self.assertEqual(self.pads()[-1], (0x0041, 4, 0, -127, 0, 0))
+        self.fw.run(100)
+        self.assertEqual(self.pads()[-1], (0x0040, 8, 0, -127, 0, 0))
+        code, res = self.fw.post("/gamepad/release", {})
+        self.assertEqual((code, res["buttons"], res["hat"], res["ly"]), (200, 0, 8, 0))
+        self.fw.run(20)
+        self.assertEqual(self.pads()[-1], (0, 8, 0, 0, 0, 0))
+        self.assertFalse(self.fw.status()["gamepad_active"])
+
+    def test_press_from_neutral_and_default_hold(self) -> None:
+        self.fw.post("/gamepad/press", {"hat": 0})
+        q = self.fw.queue()
+        self.assertEqual([(e["buttons"], e["hat"], e["delay"]) for e in q], [(0, 0, 100), (0, 8, 20)])
+        self.assertFalse(self.fw.status()["gamepad_active"])
+
+    def test_validation(self) -> None:
+        cases = [
+            ("/gamepad/press", {}, "gamepad press needs buttons or hat (0-7)"),
+            ("/gamepad/press", {"hat": 8}, "needs buttons or hat"),
+            ("/gamepad/press", {"buttons": 65536}, "buttons out of range (0..65535)"),
+            ("/gamepad/press", {"buttons": 1, "hold_ms": 0}, "hold_ms out of range (1..5000)"),
+            ("/gamepad/press", {"buttons": "a"}, "buttons must be an integer"),
+            ("/gamepad/state", {"hat": 9}, "hat out of range (0..8)"),
+            ("/gamepad/state", {"lx": 128}, "lx out of range (-127..127)"),
+            ("/gamepad/state", {"ry": -128}, "ry out of range"),
+            ("/gamepad/state", {"buttons": -1}, "buttons out of range"),
+            ("/gamepad/release", {"transport": "wifi"}, "invalid transport"),
+            ("/gamepad/press", {"buttons": 1, "hold": 5}, "unknown field: hold"),
+            ("/gamepad/state", {"lx": 1, "z": 2}, "unknown field: z"),
+        ]
+        for path, body, error in cases:
+            with self.subTest(path=path, body=body):
+                code, res = self.fw.post(path, body)
+                self.assertEqual(code, 400, res)
+                self.assertIn(error, res["error"])
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+
+    def test_ble_gamepad_and_pinning(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        code, res = self.fw.post("/gamepad/state", {"buttons": 2, "transport": "ble"})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        code, res = self.fw.post("/gamepad/press", {"buttons": 1})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        code, res = self.fw.post("/gamepad/release", {"transport": "usb"})
+        self.assertEqual((code, res["error"]), (409, "gamepad state held on ble (release it there first)"))
+        code, res = self.fw.post("/gamepad/release", {})
+        self.assertEqual((code, res["transport"]), (200, "ble"))
+        self.fw.run(200)
+        self.assertEqual(self.pads("usb"), [])
+        self.assertEqual(self.pads("ble"), [(2, 8, 0, 0, 0, 0), (3, 8, 0, 0, 0, 0), (2, 8, 0, 0, 0, 0),
+                                            (0, 8, 0, 0, 0, 0)])
+
+    def test_unavailable_transport_is_409(self) -> None:
+        code, res = self.fw.post("/gamepad/press", {"buttons": 1, "transport": "ble"})
+        self.assertEqual((code, res["error"]), (409, "ble not connected"))
+        code, res = self.fw.post("/touch/tap", {"x": 1, "y": 1, "transport": "ble"})
+        self.assertEqual((code, res["error"]), (409, "ble not connected"))
+
+
+class TouchGamepadBatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def test_mixed_batch(self) -> None:
+        steps = [
+            {"op": "touch_down", "x": 10, "y": 10},
+            {"op": "touch_move", "x": 20, "y": 20},
+            {"op": "touch_up"},
+            {"op": "touch_tap", "x": 5, "y": 6, "hold_ms": 1},
+            {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 100, "y2": 100, "steps": 2, "duration_ms": 20},
+            {"op": "gamepad_state", "buttons": 4, "rx": 9},
+            {"op": "gamepad_press", "buttons": 1},
+            {"op": "gamepad_release"},
+            {"op": "key", "key": 4},
+        ]
+        code, res = self.fw.post("/batch", {"steps": steps})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["events"], 1 + 1 + 1 + 2 + 4 + 1 + 2 + 1 + 2)
+        self.fw.run(1000)
+        kinds = [r["kind"] for r in self.fw.reports()]
+        self.assertEqual(kinds, ["touch"] * 9 + ["gamepad"] * 4 + ["kbd"] * 2)
+        st = self.fw.status()
+        self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
+
+    def test_state_carries_across_steps_and_batches(self) -> None:
+        code, res = self.fw.post("/batch", {"steps": [{"op": "touch_down", "x": 1, "y": 2},
+                                                      {"op": "gamepad_state", "buttons": 8}]})
+        self.assertEqual(code, 200, res)
+        self.assertTrue(self.fw.status()["touch_down"])
+        code, res = self.fw.post("/batch", {"steps": [{"op": "touch_move", "x": 3, "y": 4},
+                                                      {"op": "touch_up"},
+                                                      {"op": "gamepad_press", "hat": 6}]})
+        self.assertEqual(code, 200, res)
+        q = self.fw.queue()
+        self.assertEqual([(e["tip"], e["x"], e["y"]) for e in q if e["type"] == EV_TOUCH],
+                         [(1, 1, 2), (1, 3, 4), (0, 3, 4)])
+        self.assertEqual([(e["buttons"], e["hat"]) for e in q if e["type"] == EV_GAMEPAD],
+                         [(8, 8), (8, 6), (8, 8)])
+
+    def test_errors_are_step_indexed_and_atomic(self) -> None:
+        cases = [
+            ([{"op": "key", "key": 4}, {"op": "touch_move", "x": 1, "y": 1}], 409, 1,
+             "steps[1]: no touch contact down"),
+            ([{"op": "touch_down", "x": 1, "y": 1}, {"op": "touch_up"}, {"op": "touch_move", "x": 1, "y": 1}],
+             409, 2, "no touch contact down"),
+            ([{"op": "touch_tap", "x": 1}], 400, 0, "steps[0]: missing y"),
+            ([{"op": "touch_swipe", "x1": 1, "y1": 1, "x2": 1, "y2": 1, "steps": 99}], 400, 0, "steps out of range"),
+            ([{"op": "gamepad_press"}], 400, 0, "gamepad press needs buttons or hat"),
+            ([{"op": "gamepad_state", "hat": 9}], 400, 0, "hat out of range"),
+            ([{"op": "touch_down", "x": 1, "y": 1, "transport": "ble"}], 409, 0, "ble not connected"),
+        ]
+        for steps, code_expected, step, error in cases:
+            with self.subTest(steps=steps):
+                code, res = self.fw.post("/batch", {"steps": steps})
+                self.assertEqual((code, res["step"]), (code_expected, step), res)
+                self.assertIn(error, res["error"])
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+                self.assertFalse(self.fw.status()["touch_down"])
+
+    def test_pinning_inside_a_batch(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        code, res = self.fw.post("/batch", {"steps": [{"op": "touch_down", "x": 1, "y": 1, "transport": "ble"},
+                                                      {"op": "touch_move", "x": 2, "y": 2},
+                                                      {"op": "touch_up"}]})
+        self.assertEqual((code, res["usb"], res["ble"]), (200, False, True), res)
+        code, res = self.fw.post("/batch", {"transport": "usb", "steps": [
+            {"op": "gamepad_state", "buttons": 1, "transport": "ble"}, {"op": "gamepad_release"}]})
+        self.assertEqual((code, res["step"]), (409, 1), res)
+        self.assertIn("gamepad state held on ble", res["error"])
+
+    def test_hidctl_normalized_batch_is_accepted(self) -> None:
+        body = hidctl.normalize_batch([
+            {"op": "touch_tap", "x": 0.5, "y": 0.5, "norm": True},
+            {"op": "touch_swipe", "x1": 0, "y1": 1, "x2": 1, "y2": 0, "norm": True, "steps": 40,
+             "duration_ms": 5000},
+            {"op": "gamepad_press", "buttons": "a+dpad_up+dpad_left", "hold_ms": 5000},
+            {"op": "gamepad_state", "buttons": ["lb", "rt"], "hat": "down", "lx": -127, "ry": 127},
+            {"op": "gamepad_release"},
+        ], transport="usb")
+        code, res = self.fw.post("/batch", json.dumps(body, separators=(",", ":")))
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["events"], 2 + 42 + 2 + 1 + 1)
+        q = [e for e in self.fw.queue() if e["type"] == EV_GAMEPAD]
+        self.assertEqual([(e["buttons"], e["hat"]) for e in q], [(1, 7), (0, 8), (0x0240, 4), (0, 8)])
+
+    def test_step_byte_limit_matches_hidctl(self) -> None:
+        pad = {"op": "gamepad_release", "transport": "usb"}
+        base = len(json.dumps(pad, separators=(",", ":")))
+        fits = '{"op":"gamepad_release"' + " " * (hidctl.BATCH_STEP_MAX_BYTES - base) + ',"transport":"usb"}'
+        self.assertEqual(len(fits), hidctl.BATCH_STEP_MAX_BYTES)
+        code, res = self.fw.post("/batch", '{"steps":[' + fits + "]}")
+        self.assertEqual(code, 200, res)
+        over = fits.replace(" ", "  ", 1)
+        code, res = self.fw.post("/batch", '{"steps":[' + over + "]}")
+        self.assertEqual(code, 400, res)
+        self.assertIn(f"step larger than {hidctl.BATCH_STEP_MAX_BYTES} bytes", res["error"])
+
+    def test_limits_match_hidctl(self) -> None:
+        src = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        consts = {k: int(v) for k, v in re.findall(r"#define ((?:TOUCH|GAMEPAD|HOLD|SWIPE)_\w+)\s+(\d+)\n", src)}
+        for name in ("TOUCH_HOLD_DEFAULT_MS", "GAMEPAD_HOLD_DEFAULT_MS", "HOLD_MAX_MS", "SWIPE_DURATION_DEFAULT_MS",
+                     "SWIPE_DURATION_MIN_MS", "SWIPE_DURATION_MAX_MS", "SWIPE_STEPS_DEFAULT", "SWIPE_STEPS_MIN",
+                     "SWIPE_STEPS_MAX"):
+            self.assertEqual(consts[name], getattr(hidctl, name), name)
+        header = (FIRMWARE / "hid_report_desc.h").read_text(encoding="utf-8")
+        self.assertIn(f"#define PH_GAMEPAD_HAT_CENTER {hidctl.GAMEPAD_HAT_CENTER}", header)
+        self.assertIn(f"#define PH_GAMEPAD_AXIS_MAX   {hidctl.GAMEPAD_AXIS_MAX}", header)
+        self.assertIn(f"#define PH_TOUCH_COORD_MAX   {hidctl.ABS_MAX}", header)
+
+
+class TouchGamepadReleaseTests(unittest.TestCase):
+    """/kbd/release, USB detach and keep-awake never leave a contact down or
+    a gamepad off neutral."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def held_touch_and_pad(self, transport: str = "usb") -> None:
+        self.fw.post("/touch/down", {"x": 300, "y": 400, "transport": transport})
+        self.fw.post("/gamepad/state", {"buttons": 1, "lx": 50, "transport": transport})
+        self.fw.run(50)
+        self.fw.lib.t_clear_reports()
+
+    def test_kbd_release_lifts_contact_and_neutralises_gamepad(self) -> None:
+        self.held_touch_and_pad()
+        self.fw.lib.t_set_usb_ready(0)  # a queued move never reaches the host
+        self.fw.post("/touch/move", {"x": 900, "y": 900})
+        self.fw.lib.t_set_usb_ready(1)
+        code, res = self.fw.post("/kbd/release", {})
+        self.assertEqual((code, res["usb"]), (200, True))
+        st = self.fw.status()
+        self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
+        self.fw.run(100)
+        reps = self.fw.reports()
+        touch = [r for r in reps if r["kind"] == "touch"]
+        # /kbd/release drops the queued move; the lift goes out at the last
+        # position the host actually saw.
+        self.assertEqual([(r["tip"], r["x"], r["y"]) for r in touch], [(0, 300, 400)])
+        pads = [r for r in reps if r["kind"] == "gamepad"]
+        self.assertEqual([(r["buttons"], r["hat"], r["lx"]) for r in pads], [(0, 8, 0)])
+
+    def test_kbd_release_without_touch_or_gamepad_sends_neither(self) -> None:
+        self.fw.post("/kbd/release", {})
+        self.fw.run(50)
+        self.assertEqual([r["kind"] for r in self.fw.reports()], ["kbd", "rel", "consumer"])
+
+    def test_kbd_release_on_ble_and_transport_scope(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.held_touch_and_pad("ble")
+        code, _ = self.fw.post("/kbd/release", {"transport": "usb"})
+        self.assertEqual(code, 200)
+        self.fw.run(50)
+        self.assertEqual([r for r in self.fw.reports() if r["kind"] in ("touch", "gamepad")], [])
+        self.assertTrue(self.fw.status()["touch_down"])  # still held on BLE
+        self.fw.post("/kbd/release", {"transport": "ble"})
+        self.fw.run(50)
+        rel = [(r["t"], r["kind"]) for r in self.fw.reports() if r["kind"] in ("touch", "gamepad")]
+        self.assertEqual(rel, [("ble", "touch"), ("ble", "gamepad")])
+        lift = [r for r in self.fw.reports() if r["kind"] == "touch"][0]
+        self.assertEqual((lift["tip"], lift["in_range"], lift["x"], lift["y"]), (0, 0, 300, 400))
+        self.assertFalse(self.fw.status()["touch_down"])
+
+    def test_usb_detach_releases_touch_and_gamepad(self) -> None:
+        self.held_touch_and_pad()
+        code, res = self.fw.post("/usb/enable", {"enabled": False})
+        self.assertEqual(code, 200)
+        self.fw.run(100)
+        reps = self.fw.reports()
+        self.assertEqual([r["kind"] for r in reps], ["kbd", "rel", "consumer", "touch", "gamepad"])
+        self.assertEqual((reps[3]["tip"], reps[3]["in_range"], reps[3]["x"], reps[3]["y"]), (0, 0, 300, 400))
+        self.assertEqual((reps[4]["buttons"], reps[4]["hat"], reps[4]["lx"]), (0, 8, 0))
+        self.assertEqual(self.fw.lib.t_usb_pullup(), 0)
+        st = self.fw.status()
+        self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
+        # After re-attach nothing is pinned to the old USB session.
+        self.fw.post("/usb/enable", {"enabled": True})
+        self.fw.run(5)
+        self.fw.usb_up()
+        code, res = self.fw.post("/touch/move", {"x": 1, "y": 1})
+        self.assertEqual(code, 409, res)
+
+    def test_usb_detach_skips_releases_never_sent(self) -> None:
+        self.fw.post("/touch/tap", {"x": 1, "y": 1})
+        self.fw.post("/gamepad/press", {"buttons": 1})
+        self.fw.run(300)
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/usb/enable", {"enabled": False})
+        self.fw.run(100)
+        self.assertEqual([r["kind"] for r in self.fw.reports()], ["kbd", "rel", "consumer"])
+
+    def test_keepawake_skips_while_touch_down(self) -> None:
+        self.fw.post("/touch/down", {"x": 1, "y": 1})
+        self.fw.post("/keepawake", {"enabled": True, "interval_s": 5})
+        self.fw.run(20)
+        self.fw.lib.t_clear_reports()
+        self.fw.run(11000)
+        self.assertEqual(self.fw.reports(), [])
+        self.fw.post("/touch/up", {})
+        self.fw.run(5200)
+        self.assertEqual([r["kind"] for r in self.fw.reports()], ["touch", "rel", "rel"])
+
+    def test_keepawake_skips_while_ble_contact_delivered(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/touch/down", {"x": 1, "y": 1, "transport": "ble"})
+        self.fw.run(20)
+        self.fw.post("/kbd/release", {"transport": "usb"})  # commanded state stays; BLE still holds it
+        self.fw.post("/keepawake", {"enabled": True, "interval_s": 5, "transport": "ble"})
+        self.fw.lib.t_clear_reports()
+        self.fw.run(11000)
+        self.assertEqual([r for r in self.fw.reports() if r["kind"] == "rel" and r["t"] == "ble"], [])
+
+
+class BleEpochTests(unittest.TestCase):
+    """Finding (P1): BLE input is stamped with the verified-connection epoch
+    and re-checked under the lock right before sending, so input queued (or
+    already popped) for one host never reaches a newly selected host or a
+    reconnect."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+        self.fw.lib.t_set_ble(1)
+
+    def queue_ble_keys_behind_wait(self) -> None:
+        code, res = self.fw.post("/batch", {"steps": [{"op": "wait", "ms": 1000},
+                                                      {"op": "type", "text": "ab", "transport": "ble"}]})
+        self.assertEqual(code, 200, res)
+        self.fw.run(2)  # wait consumed; first key-down popped and pending
+        self.assertEqual(len(self.fw.queue()), 3)
+
+    def ble_kbd(self) -> list:
+        return [r for r in self.fw.reports() if r["t"] == "ble" and r["kind"] == "kbd"]
+
+    def test_link_change_drops_queued_and_popped_ble_input(self) -> None:
+        for path, body in (("/ble/select", {"slot": 1}), ("/ble/disconnect", {}), ("/ble/pair", {"slot": 2}),
+                           ("/ble/forget", {"slot": 0}), (None, None)):
+            with self.subTest(path=path):
+                self.setUp()
+                self.queue_ble_keys_behind_wait()
+                if path:
+                    code, res = self.fw.post(path, body)
+                    self.assertEqual(code, 200, res)
+                    self.assertFalse(self.fw.status()["ble_connected"])  # epoch 0 at once
+                self.fw.lib.t_ble_reconnect()  # quick reconnect, before the wait elapses
+                self.assertTrue(self.fw.status()["ble_connected"])
+                self.fw.run(2000)
+                self.assertEqual(self.ble_kbd(), [])
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+                # Input queued on the new connection is delivered.
+                code, res = self.fw.post("/kbd/key", {"keys": [5], "transport": "ble"})
+                self.assertEqual(code, 200, res)
+                self.fw.run(100)
+                self.assertEqual([r["keys"][0] for r in self.ble_kbd()], [5, 0])
+
+    def test_events_stamped_with_epoch_when_queued(self) -> None:
+        epoch = self.fw.lib.t_ble_epoch()
+        self.assertGreater(epoch, 0)
+        self.fw.post("/kbd/key", {"keys": [4], "transport": "ble"})
+        self.fw.lib.t_ble_reconnect()
+        self.assertNotEqual(self.fw.lib.t_ble_epoch(), epoch)
+        self.fw.run(100)
+        self.assertEqual(self.ble_kbd(), [])
+
+    def test_ble_send_is_epoch_checked_under_lock(self) -> None:
+        self.fw.post("/kbd/key", {"keys": [4], "transport": "ble"})
+        self.fw.run(50)
+        self.assertEqual(len(self.ble_kbd()), 2)
+        self.assertEqual(self.fw.lib.t_last_report_lock_depth(), 1)
+        src = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        submit = src.split("static int hid_submit(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cyw43_arch_lwip_begin();", submit)
+        self.assertIn("t != HID_TRANSPORT_BLE || ble_epoch_current(ev)", submit)
+        self.assertIn("ev->ble_epoch != 0 && ev->ble_epoch == ble_hid_connection_epoch()", src)
+
+    def test_touch_contact_ends_with_slot_switch(self) -> None:
+        self.fw.post("/touch/down", {"x": 1, "y": 1, "transport": "ble"})
+        self.assertTrue(self.fw.status()["touch_down"])
+        self.fw.post("/ble/select", {"slot": 1})
+        self.fw.lib.t_ble_reconnect()
+        self.assertFalse(self.fw.status()["touch_down"])
+
+    def test_ble_hid_epoch_lifecycle(self) -> None:
+        src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+
+        def body(sig: str) -> str:
+            return src.split(sig, 1)[1].split("\n}\n", 1)[0]
+
+        self.assertIn("conn_epoch = epoch_counter;", body("static void note_verified_connection(void) {"))
+        self.assertIn("end_epoch();", body("static void reset_connection_state(void) {"))
+        self.assertIn("end_epoch();", body("static void restart_link(void) {"))  # ble_hid_select_slot
+        self.assertIn("restart_link();", body("ble_hid_result_t ble_hid_select_slot(int slot) {"))
+        for sig in ("ble_hid_result_t ble_hid_start_pairing(", "ble_hid_result_t ble_hid_disconnect(void) {",
+                    "ble_hid_result_t ble_hid_forget_slot(int slot) {"):
+            self.assertIn("end_epoch();", body(sig), sig)
+        # Every gap_disconnect() of a possibly verified link ends the epoch first.
+        self.assertIn("end_epoch();\n                gap_disconnect(handle);", src)
+        self.assertIn("conn_epoch != 0", body("static bool submit_report("))
+        self.assertIn("return ble_hid_connection_epoch() != 0;", body("bool ble_hid_is_connected(void) {"))
+        header = (FIRMWARE / "ble_hid.h").read_text(encoding="utf-8")
+        self.assertIn("uint32_t ble_hid_connection_epoch(void);", header)
+
+
+class ReleaseScopeTests(unittest.TestCase):
+    """Finding (P1): /kbd/release invalidates an already-popped event, keeps
+    the other transport's queued input, and releases by sent state."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def pop_behind_wait(self, step: dict) -> None:
+        code, res = self.fw.post("/batch", {"steps": [{"op": "wait", "ms": 1000}, step]})
+        self.assertEqual(code, 200, res)
+        self.fw.run(2)  # the step's first event is popped and pending
+
+    def test_popped_key_down_never_fires_after_release(self) -> None:
+        for transport in ("usb", "ble", None):
+            with self.subTest(transport=transport):
+                self.setUp()
+                self.fw.lib.t_set_ble(1)
+                t = transport or "usb"
+                self.pop_behind_wait({"op": "key", "key": 4, "action": "down", "transport": t})
+                code, res = self.fw.post("/kbd/release", {"transport": transport} if transport else {})
+                self.assertEqual(code, 200, res)
+                self.fw.run(2000)
+                kbd = [r for r in self.fw.reports() if r["kind"] == "kbd" and r["t"] == t]
+                self.assertEqual([r["keys"][0] for r in kbd], [0])  # only the release
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+
+    def test_popped_touch_down_and_gamepad_press_never_fire(self) -> None:
+        self.pop_behind_wait({"op": "touch_down", "x": 9, "y": 9, "transport": "usb"})
+        self.fw.post("/kbd/release", {"transport": "usb"})
+        self.fw.run(2000)
+        self.assertFalse([r for r in self.fw.reports() if r["kind"] == "touch" and r["tip"]])
+        self.assertFalse(self.fw.status()["touch_down"])
+        fw = self.fw = Firmware()
+        fw.usb_up()
+        self.pop_behind_wait({"op": "gamepad_press", "buttons": 1, "transport": "usb"})
+        fw.post("/kbd/release", {})
+        fw.run(2000)
+        self.assertFalse([r for r in fw.reports() if r["kind"] == "gamepad" and r["buttons"]])
+
+    def test_scoped_release_keeps_other_transport_queue(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/kbd/type", {"text": "ab", "transport": "ble"})
+        self.fw.post("/kbd/type", {"text": "cd", "transport": "usb"})
+        code, res = self.fw.post("/kbd/release", {"transport": "usb"})
+        self.assertEqual((code, res["usb"], res["ble"]), (200, True, False))
+        self.fw.run(500)
+        ble = [r["keys"][0] for r in self.fw.reports() if r["t"] == "ble" and r["kind"] == "kbd"]
+        self.assertEqual(ble, [0x04, 0, 0x05, 0])  # a, b still typed on BLE
+        usb = [r for r in self.fw.reports() if r["t"] == "usb"]
+        self.assertEqual([r["kind"] for r in usb], ["kbd", "rel", "consumer"])
+        self.assertFalse(any(r.get("keys", [0])[0] for r in usb))
+        # And the other way round.
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/kbd/type", {"text": "ab", "transport": "ble"})
+        self.fw.post("/kbd/type", {"text": "cd", "transport": "usb"})
+        self.fw.post("/kbd/release", {"transport": "ble"})
+        self.fw.run(500)
+        self.assertEqual([r["keys"][0] for r in self.fw.reports() if r["t"] == "usb" and r["kind"] == "kbd"],
+                         [0x06, 0, 0x07, 0])
+        self.assertEqual([r["kind"] for r in self.fw.reports() if r["t"] == "ble"], ["kbd", "rel", "consumer"])
+
+    def test_release_keeps_waits_of_other_transport(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/batch", {"steps": [{"op": "key", "key": 4, "transport": "ble"}, {"op": "wait", "ms": 300},
+                                          {"op": "key", "key": 5, "transport": "ble"}]})
+        self.fw.post("/kbd/release", {"transport": "usb"})
+        self.assertEqual([e["type"] for e in self.fw.queue()], [EV_KBD, EV_KBD, EV_WAIT, EV_KBD, EV_KBD,
+                                                                EV_KBD, EV_REL, EV_CONSUMER])
+
+    def test_release_lifts_held_absolute_button(self) -> None:
+        self.fw.post("/mouse/abs", {"x": 50, "y": 60, "buttons": 1})
+        self.fw.run(20)
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/kbd/release", {"transport": "usb"})
+        self.fw.run(50)
+        self.assertEqual([(r["kind"], r.get("buttons"), r.get("x"), r.get("y")) for r in self.fw.reports()
+                          if r["kind"] in ("rel", "abs")], [("rel", 0, None, None), ("abs", 0, 50, 60)])
+        # Nothing held on the absolute interface: no absolute report.
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/kbd/release", {})
+        self.fw.run(50)
+        self.assertEqual([r["kind"] for r in self.fw.reports()], ["kbd", "rel", "consumer"])
+
+    def test_release_uses_sent_state_after_popped_press_dropped(self) -> None:
+        # A touch-down the host already received is lifted even though the
+        # following queued move was dropped.
+        self.fw.post("/touch/down", {"x": 3, "y": 4})
+        self.fw.run(15)
+        self.pop_behind_wait({"op": "touch_move", "x": 7, "y": 8})
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/kbd/release", {"transport": "usb"})
+        self.fw.run(2000)
+        touch = [(r["tip"], r["x"], r["y"]) for r in self.fw.reports() if r["kind"] == "touch"]
+        self.assertEqual(touch, [(0, 3, 4)])
+
+    def test_full_queue_scoped_release_preserves_other_transport(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/touch/down", {"x": 100, "y": 200, "transport": "usb"})
+        self.fw.run(15)
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/kbd/type", {"text": "a" * 239, "transport": "ble"})
+        code, res = self.fw.post("/batch", {"steps": [{"op": "type", "text": "b" * 16, "transport": "ble"}]})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.fw.lib.t_queue_count(), 510)
+        # USB-scoped release must NOT widen to BLE or drop any of the 510 BLE events.
+        code, res = self.fw.post("/kbd/release", {"transport": "usb"})
+        self.assertEqual((code, res["usb"], res["ble"]), (200, True, False), res)
+        self.assertEqual(self.fw.lib.t_queue_count(), 510)
+        self.assertTrue(all(e["tr"] == TR_BLE for e in self.fw.queue()))
+        # Out-of-band USB release drains immediately ahead of the BLE ring.
+        self.fw.run(30)
+        usb_reports = [r for r in self.fw.reports() if r["t"] == "usb"]
+        self.assertEqual([r["kind"] for r in usb_reports], ["kbd", "rel", "consumer", "touch"])
+        self.assertEqual((usb_reports[-1]["tip"], usb_reports[-1]["x"], usb_reports[-1]["y"]), (0, 100, 200))
+
+    def test_ble_end_epoch_cancels_deferred_pending_report(self) -> None:
+        src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        end_fn = src.split("static void end_epoch(void) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("conn_epoch = 0;", end_fn)
+        self.assertIn("report_pending = false;", end_fn)
+        send_fn = src.split("static void send_pending_report(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("conn_epoch == 0", send_fn)
+
+    def test_suspended_usb_active_ev_does_not_block_oob_ble_release(self) -> None:
+        self.fw.lib.t_set_ble(1)
+        self.fw.post("/touch/down", {"x": 50, "y": 60, "transport": "ble"})
+        self.fw.run(15)
+        self.fw.lib.t_clear_reports()
+        # Fill the main ring with USB events and suspend USB while active_ev is popped.
+        self.fw.post("/kbd/type", {"text": "a" * 239, "transport": "usb"})
+        code, res = self.fw.post("/batch", {"steps": [{"op": "type", "text": "b" * 16, "transport": "usb"}]})
+        self.assertEqual(code, 200, res)
+        self.fw.lib.t_set_usb_suspended(1)
+        self.fw.run(1)  # pops first USB event into active_ev, blocked on suspended host
+        code, res = self.fw.post("/kbd/release", {"transport": "ble"})
+        self.assertEqual((code, res["usb"], res["ble"]), (200, False, True), res)
+        self.fw.run(20)
+        ble_reports = [r for r in self.fw.reports() if r["t"] == "ble"]
+        self.assertEqual([r["kind"] for r in ble_reports], ["kbd", "rel", "consumer", "touch"])
+        self.assertEqual((ble_reports[-1]["tip"], ble_reports[-1]["x"], ble_reports[-1]["y"]), (0, 50, 60))
+
+
+class UsbDetachLatchTests(unittest.TestCase):
+    """Finding (P2): a quick USB off -> on still completes the detach cycle
+    (release reports, tud_disconnect(), pause) before re-attaching."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def test_off_on_before_power_task_runs(self) -> None:
+        self.fw.post("/mouse/move", {"dx": 1, "buttons": 1})
+        self.fw.run(10)
+        self.fw.lib.t_clear_reports()
+        self.fw.post("/usb/enable", {"enabled": False})
+        code, res = self.fw.post("/usb/enable", {"enabled": True})
+        self.assertEqual((code, res["usb_enabled"]), (200, True))
+        self.assertEqual(self.fw.lib.t_usb_ready(), 0)  # nothing routes to USB during the cycle
+        code, res = self.fw.post("/kbd/key", {"keys": [4], "transport": "usb"})
+        self.assertEqual((code, res["error"]), (409, "usb not mounted"))
+        self.fw.run(1)
+        self.assertEqual([(r["kind"], r.get("buttons", 0)) for r in self.fw.reports()],
+                         [("kbd", 0), ("rel", 0), ("consumer", 0)])
+        self.assertEqual((self.fw.lib.t_usb_disconnects(), self.fw.lib.t_usb_pullup()), (1, 0))
+        self.fw.run(40)
+        self.assertEqual((self.fw.lib.t_usb_pullup(), self.fw.lib.t_usb_connects()), (0, 0))  # detach pause
+        self.fw.run(20)
+        self.assertEqual((self.fw.lib.t_usb_pullup(), self.fw.lib.t_usb_connects()), (1, 1))
+        self.assertEqual(self.fw.lib.t_usb_ready(), 0)
+        self.fw.usb_up()
+        self.assertEqual(self.fw.lib.t_usb_ready(), 1)
+
+    def test_on_while_release_reports_pending(self) -> None:
+        self.fw.lib.t_set_usb_ready(0)  # endpoints busy: the release reports cannot go out yet
+        self.fw.post("/usb/enable", {"enabled": False})
+        self.fw.run(20)
+        self.assertEqual(self.fw.lib.t_usb_detaching(), 1)
+        self.fw.post("/usb/enable", {"enabled": True})
+        self.fw.lib.t_set_usb_ready(1)
+        self.fw.run(1)
+        self.assertEqual([r["kind"] for r in self.fw.reports()], ["kbd", "rel", "consumer"])
+        self.assertEqual(self.fw.lib.t_usb_disconnects(), 1)
+        self.fw.run(100)
+        self.assertEqual((self.fw.lib.t_usb_pullup(), self.fw.lib.t_usb_connects(), self.fw.lib.t_usb_detaching()),
+                         (1, 1, 0))
+
+    def test_off_on_off_ends_detached(self) -> None:
+        for body in ({"enabled": False}, {"enabled": True}, {"enabled": False}):
+            self.fw.post("/usb/enable", body)
+        self.fw.run(200)
+        self.assertEqual((self.fw.lib.t_usb_pullup(), self.fw.lib.t_usb_disconnects(),
+                          self.fw.lib.t_usb_connects()), (0, 1, 0))
+
+
+class StrictJsonKeyTests(unittest.TestCase):
+    """Finding (P2): object keys are compared after decoding, and duplicate
+    keys (in any spelling) make the body invalid."""
+
+    def setUp(self) -> None:
+        self.fw = Firmware()
+        self.fw.usb_up()
+
+    def test_escaped_keys_are_decoded(self) -> None:
+        raw = '{"tr\\u0061nsport": "ble", "steps": [{"op": "key", "key": 4}]}'
+        code, res = self.fw.post("/batch", raw)
+        self.assertEqual((code, res["error"]), (409, "steps[0]: ble not connected"), res)  # not ignored
+        self.fw.lib.t_set_ble(1)
+        code, res = self.fw.post("/batch", raw)
+        self.assertEqual((code, res["usb"], res["ble"]), (200, False, True), res)
+        code, res = self.fw.post("/batch", '{"steps": [{"\\u006fp": "wait", "m\\u0073": 5, '
+                                           '"\\u0074ransport": "bel"}]}')
+        self.assertEqual((code, res["error"]), (400, "steps[0]: invalid transport (auto|usb|ble)"), res)
+        code, res = self.fw.post("/touch/tap", '{"\\u0078": 12, "y": 34, "transport": "usb"}')
+        self.assertEqual((code, res["x"], res["y"]), (200, 12, 34), res)
+
+    def test_duplicate_keys_rejected(self) -> None:
+        cases = [
+            ("/batch", '{"steps": [{"op": "key", "key": 4}], "steps": []}'),
+            ("/batch", '{"transport": "usb", "tr\\u0061nsport": "ble", "steps": [{"op": "key", "key": 4}]}'),
+            ("/batch", '{"steps": [{"op": "key", "key": 4, "k\\u0065y": 5}]}'),
+            ("/batch", '{"steps": [{"op": "key", "op": "wait", "key": 4}]}'),
+            ("/touch/tap", '{"x": 1, "y": 1, "x": 2}'),
+            ("/gamepad/state", '{"buttons": 1, "\\u0062uttons": 2}'),
+            ("/usb/enable", '{"enabled": true, "\\u0065nabled": false}'),
+            ("/keepawake", '{"enabled": true, "interval_s": 5, "interval_s": 6}'),
+            # Escaped and raw UTF-8 spellings of the same non-ASCII name.
+            ("/keepawake", '{"enabled": true, "\\u00e9": 1, "\u00e9": 2}'),
+            ("/keepawake", '{"enabled": true, "\\ud83d\\ude00": 1, "\U0001F600": 2}'),
+        ]
+        for path, raw in cases:
+            with self.subTest(path=path, raw=raw):
+                code, res = self.fw.post(path, raw)
+                self.assertEqual((code, res["error"]), (400, "invalid JSON body"), res)
+                self.assertEqual(self.fw.lib.t_queue_count(), 0)
+        st = self.fw.status()
+        self.assertEqual((st["usb_enabled"], st["keepawake_enabled"]), (True, False))
+
+    def test_distinct_keys_and_nested_objects_still_valid(self) -> None:
+        code, res = self.fw.post("/batch", '{"steps": [{"op": "key", "keys": [4]}, {"op": "key", "keys": [5]}]}')
+        self.assertEqual(code, 200, res)
+        code, res = self.fw.post("/keepawake", '{"enabled": false, "interval_s": 5, "transport": "usb"}')
+        self.assertEqual(code, 200, res)
+
+    def test_key_count_limit(self) -> None:
+        keys = ", ".join(f'"k{i}": {i}' for i in range(33))
+        code, res = self.fw.post("/keepawake", '{"enabled": true, ' + keys + "}")
+        self.assertEqual((code, res["error"]), (400, "invalid JSON body"))
+
+
+class BatchEventCountTests(unittest.TestCase):
+    """Finding (P2): hidctl computes the firmware's exact event expansion and
+    refuses a batch that can never fit the 511 usable queue slots."""
+
+    def test_hidctl_count_matches_firmware(self) -> None:
+        batches = [
+            [{"op": "key", "key": "a"}, {"op": "key", "key": 4, "action": "down"}, {"op": "key", "action": "up"}],
+            [{"op": "type", "text": "hello\n"}],
+            [{"op": "mouse_move", "dx": 0}, {"op": "mouse_move", "dx": 127}, {"op": "mouse_move", "dx": 128},
+             {"op": "mouse_move", "dx": -300, "dy": 1000, "wheel": 5}, {"op": "mouse_move", "pan": 8128}],
+            [{"op": "mouse_click"}, {"op": "mouse_click", "count": 3}, {"op": "mouse_scroll", "dy": -2}],
+            [{"op": "mouse_abs", "x": 1, "y": 1}, {"op": "mouse_abs", "x": 1, "y": 1, "click": True}],
+            [{"op": "consumer", "key": "mute"}, {"op": "wait", "ms": 0}, {"op": "wait", "ms": 5}],
+            [{"op": "touch_tap", "x": 1, "y": 1}, {"op": "touch_down", "x": 1, "y": 1},
+             {"op": "touch_move", "x": 2, "y": 2}, {"op": "touch_up"},
+             {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 9, "y2": 9},
+             {"op": "touch_swipe", "x1": 0, "y1": 0, "x2": 9, "y2": 9, "steps": 40}],
+            [{"op": "gamepad_state", "buttons": "a"}, {"op": "gamepad_press", "buttons": "b"},
+             {"op": "gamepad_release"}],
+            [{"op": "type", "text": "x" * 255}, {"op": "wait", "ms": 1}],  # exactly 511 events
+        ]
+        for steps in batches:
+            with self.subTest(steps=steps):
+                fw = Firmware()
+                fw.usb_up()
+                body = hidctl.normalize_batch(steps, transport="usb")
+                code, res = fw.post("/batch", json.dumps(body, separators=(",", ":")))
+                self.assertEqual(code, 200, res)
+                self.assertEqual(hidctl.batch_event_count(body), res["events"])
+
+    def test_over_capacity_refused_like_firmware(self) -> None:
+        steps = [{"op": "type", "text": "x" * 255}, {"op": "wait", "ms": 1}, {"op": "wait", "ms": 1}]
+        with self.assertRaisesRegex(ValueError, r"expands to 512 HID events, more than the dongle's 511"):
+            hidctl.normalize_batch(steps)
+        fw = Firmware()
+        fw.usb_up()
+        code, res = fw.post("/batch", json.dumps({"steps": steps}))
+        self.assertEqual((code, res["events"], res["free"]), (429, 512, 511), res)
+
+    def test_queue_slots_match_firmware(self) -> None:
+        src = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        cap = int(re.search(r"#define HID_QUEUE_CAP (\d+)", src).group(1))
+        self.assertEqual(hidctl.BATCH_QUEUE_SLOTS, cap - 1)
+
+
+class HidDescriptorTests(unittest.TestCase):
+    """Shared touchscreen / gamepad descriptors (hid_report_desc.h) on USB
+    and in the BLE report map, and the source-level USB interface layout."""
+
+    def setUp(self) -> None:
+        self.lib = load_fresh_lib()
+
+    def desc(self, which: int) -> list[int]:
+        buf = ctypes.create_string_buffer(256)
+        n = self.lib.t_desc(which, buf, 256)
+        self.assertGreater(n, 0)
+        return list(buf.raw[:n])
+
+    def test_usb_touch_descriptor(self) -> None:
+        d = self.desc(0)
+        info = hid_desc_util.parse_descriptor(d)
+        # Windows' touchscreen profile: Report IDs on the top-level collection.
+        self.assertEqual(info["bits"], {("in", 1): 56, ("feat", 2): 8})
+        self.assertEqual(d[6:8], [0x85, 1])  # input Report ID right after the collection opens
+        self.assertIn(bytes([0x85, 2, 0x09, 0x55, 0xB1, 0x02]), bytes(d))  # feature on its own ID
+        self.assertEqual(info["app_usages"], [(0x0D, 0x04)])  # Digitizers / Touch Screen
+        self.assertEqual(info["collections"], 2)
+        for usage in ((0x09, 0x22), (0x09, 0x42), (0x09, 0x32), (0x09, 0x51), (0x09, 0x30), (0x09, 0x31),
+                      (0x09, 0x54), (0x09, 0x55)):
+            self.assertIn(bytes(usage), bytes(d))
+        self.assertIn(bytes([0x26, 0xFF, 0x7F]), bytes(d))  # 0..32767
+        # Per-axis physical extent: 0..3000 x 10^-2 cm (0.1 mm), SI linear,
+        # declared for X/Y and reset before the contact count.
+        xy = bytes([0x09, 0x30, 0x09, 0x31, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xB8, 0x0B, 0x55, 0x0E,
+                    0x65, 0x11, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x65, 0x00, 0x55, 0x00, 0x45, 0x00, 0xC0])
+        self.assertIn(xy, bytes(d))
+        self.assertLess(bytes(d).index(xy), bytes(d).index(bytes([0x09, 0x54])))
+        self.assertEqual(bytes(d).count(bytes([0x65, 0x11])), 1)
+
+    def test_usb_gamepad_descriptor(self) -> None:
+        d = self.desc(1)
+        info = hid_desc_util.parse_descriptor(d)
+        self.assertEqual(info["bits"], {("in", 0): 56})
+        self.assertEqual(info["app_usages"], [(0x01, 0x05)])  # Generic Desktop / Game Pad
+        for seq in ((0x19, 0x01, 0x29, 0x10), (0x09, 0x39), (0x81, 0x42), (0x09, 0x30, 0x09, 0x31, 0x09, 0x32,
+                                                                            0x09, 0x35), (0x15, 0x81, 0x25, 0x7F)):
+            self.assertIn(bytes(seq), bytes(d))
+
+    def test_packers(self) -> None:
+        out = ctypes.create_string_buffer(7)
+        self.lib.t_pack_touch(1, 1, 0, 0x1234, 32767, out)
+        self.assertEqual(list(out.raw), [0x03, 0, 0x34, 0x12, 0xFF, 0x7F, 1])
+        self.lib.t_pack_touch(0, 0, 200, 40000, 0, out)  # clamped id and x
+        self.assertEqual(list(out.raw), [0x00, 127, 0xFF, 0x7F, 0, 0, 1])
+        self.lib.t_pack_gamepad(0xA55A, 9, -128, 127, 0, -1, out)  # clamped hat and -128
+        self.assertEqual(list(out.raw), [0x5A, 0xA5, 8, 0x81, 0x7F, 0, 0xFF])
+
+    @unittest.skipIf(CC is None, "no host C compiler")
+    def test_ble_report_map(self) -> None:
+        m = hid_desc_util.ble_report_map()
+        legacy = bytes(m[:hid_desc_util.LEGACY_BLE_MAP_LEN])
+        import hashlib
+        self.assertEqual(hashlib.sha256(legacy).hexdigest(), hid_desc_util.LEGACY_BLE_MAP_SHA256,
+                         "Report IDs 1..3 must stay byte-identical to v0.5.0")
+        info = hid_desc_util.parse_descriptor(m)
+        # BLE keeps the touch input and feature reports on Report ID 4
+        # (ble_hid.gatt REPORT_REFERENCE 4, 1 and 4, 3).
+        self.assertEqual(info["bits"], {("in", 1): 64, ("out", 1): 8, ("in", 2): 40, ("in", 3): 16,
+                                        ("in", 4): 56, ("feat", 4): 8, ("in", 5): 56})
+        self.assertEqual(info["app_usages"], [(0x01, 0x06), (0x01, 0x02), (0x0C, 0x01), (0x0D, 0x04),
+                                              (0x01, 0x05)])
+        # BLE IDs 4 and 5 carry exactly the USB descriptors, with the USB
+        # touch Report IDs 1 (input) and 2 (feature) replaced by one ID 4.
+        tail = m[hid_desc_util.LEGACY_BLE_MAP_LEN:]
+        touch, pad = self.desc(0), self.desc(1)
+        feat = bytes(touch).index(bytes([0x85, 2, 0x09, 0x55]))
+        ble_touch = touch[:6] + [0x85, 4] + touch[8:feat] + touch[feat + 2:]
+        self.assertEqual(tail, ble_touch + pad[:6] + [0x85, 5] + pad[6:])
+
+    def test_usb_descriptor_layout(self) -> None:
+        src = (FIRMWARE / "usb_descriptors.c").read_text(encoding="utf-8")
+        enum = src.split("enum {", 1)[1].split("};", 1)[0]
+        self.assertEqual(re.findall(r"(ITF_NUM_\w+)", enum),
+                         ["ITF_NUM_HID_KBD", "ITF_NUM_HID_MOUSE", "ITF_NUM_HID_ABSMOUSE", "ITF_NUM_HID_CONSUMER",
+                          "ITF_NUM_HID_TOUCH", "ITF_NUM_HID_GAMEPAD", "ITF_NUM_TOTAL"])
+        self.assertIn("ITF_NUM_HID_KBD = 0,", enum)
+        for ep in ("EPNUM_HID_KBD       0x81", "EPNUM_HID_MOUSE     0x82", "EPNUM_HID_ABSMOUSE  0x83",
+                   "EPNUM_HID_CONSUMER  0x84", "EPNUM_HID_TOUCH     0x85", "EPNUM_HID_GAMEPAD   0x86"):
+            self.assertIn(f"#define {ep}", src)
+        self.assertIn("#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 6 * TUD_HID_DESC_LEN)", src)
+        self.assertIn(".bcdDevice          = 0x0100,", src)
+        # Interfaces 0..3 exactly as in v0.5.0 (boot keyboard with US country code, boot mouse, ...).
+        for line in (
+            "HID_DESCRIPTOR_WITH_COUNTRY(ITF_NUM_HID_KBD, 4, HID_ITF_PROTOCOL_KEYBOARD, HID_COUNTRY_US,\n"
+            "                                sizeof(desc_hid_report_kbd), EPNUM_HID_KBD, CFG_TUD_HID_EP_BUFSIZE, 5),",
+            "TUD_HID_DESCRIPTOR(ITF_NUM_HID_MOUSE, 5, HID_ITF_PROTOCOL_MOUSE,\n"
+            "                       sizeof(desc_hid_report_mouse), EPNUM_HID_MOUSE, CFG_TUD_HID_EP_BUFSIZE, 5),",
+            "TUD_HID_DESCRIPTOR(ITF_NUM_HID_ABSMOUSE, 6, HID_ITF_PROTOCOL_NONE,",
+            "TUD_HID_DESCRIPTOR(ITF_NUM_HID_CONSUMER, 7, HID_ITF_PROTOCOL_NONE,",
+            "TUD_HID_DESCRIPTOR(ITF_NUM_HID_TOUCH, 8, HID_ITF_PROTOCOL_NONE,",
+            "TUD_HID_DESCRIPTOR(ITF_NUM_HID_GAMEPAD, 9, HID_ITF_PROTOCOL_NONE,",
+            "TUD_HID_REPORT_DESC_KEYBOARD()", "TUD_HID_REPORT_DESC_MOUSE()", "TUD_HID_REPORT_DESC_ABSMOUSE()",
+            "TUD_HID_REPORT_DESC_CONSUMER()", "PH_HID_REPORT_DESC_GAMEPAD()",
+            "PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(PH_TOUCH_USB_REPORT_ID),\n"
+            "                             PH_HID_REPORT_ID(PH_TOUCH_USB_FEATURE_REPORT_ID))",
+        ):
+            self.assertIn(line, src)
+        tusb = (FIRMWARE / "tusb_config.h").read_text(encoding="utf-8")
+        self.assertIn("#define CFG_TUD_HID            6", tusb)
+        # 7-byte touch report plus its Report ID byte.
+        self.assertGreaterEqual(int(re.search(r"#define CFG_TUD_HID_EP_BUFSIZE (\d+)", tusb).group(1)), 8)
+        main_c = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        self.assertIn("#define HID_ITF_TOUCH    4", main_c)
+        self.assertIn("#define HID_ITF_GAMEPAD  5", main_c)
+
+    def test_ble_gatt_appends_reports_and_keeps_slot_store(self) -> None:
+        gatt = (FIRMWARE / "ble_hid.gatt").read_text(encoding="utf-8")
+        refs = re.findall(r"^REPORT_REFERENCE, READ, (\d+), (\d+)", gatt, re.M)
+        self.assertEqual(refs, [("1", "1"), ("1", "2"), ("2", "1"), ("3", "1"), ("4", "1"), ("4", "3"), ("5", "1")])
+        # New report characteristics come after the HID Control Point (the
+        # last v0.5.0 attribute), so earlier handles do not move.
+        self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
+        src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
+        self.assertIn("#define HID_REPORT_COUNT 7", src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0600", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.6.0"', src)
+        self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
+        store = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_t;", 1)[0]
+        self.assertEqual(store, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"
+                                "} slot_rec_t;\n\ntypedef struct {\n    uint32_t magic;\n    uint16_t version;\n"
+                                "    uint16_t length;\n    uint8_t active_slot;\n    uint8_t reserved[3];\n"
+                                "    slot_rec_t slots[BLE_SLOT_COUNT];\n    uint32_t crc32;\n")
+        self.assertIn("#define SLOT_STORE_MAGIC   0x534C4248u", src)
+        self.assertIn("#define SLOT_STORE_VERSION 1u", src)
+        for fn in ("ble_hid_send_touch", "ble_hid_send_gamepad", "ble_hid_touch_held", "ble_hid_gamepad_active"):
+            self.assertIn(fn, (FIRMWARE / "ble_hid.h").read_text(encoding="utf-8"))
+
 
 
 if __name__ == "__main__":

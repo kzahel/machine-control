@@ -83,8 +83,32 @@ bool tud_connect(void) { fake_pullup = true; fake_connects++; return true; }
 bool tud_disconnect(void) { fake_pullup = false; fake_disconnects++; return true; }
 bool tud_hid_n_ready(uint8_t instance) { (void)instance; return fake_ready && fake_pullup && fake_cfg; }
 
+// Touch and gamepad reports are logged decoded from the packed bytes (the
+// same hid_report_desc.h packers BLE uses), plus the raw bytes.
+static void log_touch(const char *t, const uint8_t *r, uint16_t len) {
+    log_report("{\"t\":\"%s\",\"kind\":\"touch\",\"tip\":%u,\"in_range\":%u,\"id\":%u,\"x\":%u,\"y\":%u,"
+               "\"count\":%u,\"len\":%u}",
+               t, r[0] & 1u, (r[0] >> 1) & 1u, r[1], (unsigned)(r[2] | (r[3] << 8)),
+               (unsigned)(r[4] | (r[5] << 8)), r[6], len);
+}
+
+static void log_gamepad(const char *t, const uint8_t *r, uint16_t len) {
+    log_report("{\"t\":\"%s\",\"kind\":\"gamepad\",\"buttons\":%u,\"hat\":%u,\"lx\":%d,\"ly\":%d,"
+               "\"rx\":%d,\"ry\":%d,\"len\":%u}",
+               t, (unsigned)(r[0] | (r[1] << 8)), r[2], (int8_t)r[3], (int8_t)r[4], (int8_t)r[5], (int8_t)r[6], len);
+}
+
+static int last_touch_report_id = -1; // Report ID of the last USB touch report
 bool tud_hid_n_report(uint8_t instance, uint8_t report_id, const void *report, uint16_t len) {
-    (void)report_id;
+    if (instance == HID_ITF_TOUCH) {
+        last_touch_report_id = report_id;
+        log_touch("usb", report, len);
+        return true;
+    }
+    if (instance == HID_ITF_GAMEPAD) {
+        log_gamepad("usb", report, len);
+        return true;
+    }
     uint16_t usage = 0;
     if (len >= 2) memcpy(&usage, report, 2);
     log_report("{\"t\":\"usb\",\"itf\":%u,\"kind\":\"consumer\",\"usage\":%u}", instance, usage);
@@ -122,11 +146,20 @@ bool tud_hid_n_abs_mouse_report(uint8_t instance, uint8_t report_id, uint8_t but
 static bool fake_ble = false;
 static bool fake_ble_deliver = true; // BTstack accepts submitted reports
 static uint8_t fake_ble_held = 0;     // ble_hid.c mouse_buttons_delivered
+static bool fake_ble_touch = false;   // ble_hid.c touch_delivered
+static bool fake_ble_gamepad = false; // ble_hid.c gamepad_delivered
+static uint32_t fake_ble_connects = 2;
+// ble_hid.c verified-connection epoch: new on every (re)connect, 0 while
+// down and as soon as a slot switch, pairing, disconnect or forget starts.
+static uint32_t fake_epoch_counter = 0;
+static uint32_t fake_epoch = 0;
+static void fake_new_epoch(void) { fake_epoch = ++fake_epoch_counter; }
 
 bool ble_hid_init(void) { return true; }
 void ble_hid_task(void) {}
 bool ble_hid_enabled(void) { return true; }
-bool ble_hid_is_connected(void) { return fake_ble; }
+uint32_t ble_hid_connection_epoch(void) { return fake_ble ? fake_epoch : 0; }
+bool ble_hid_is_connected(void) { return ble_hid_connection_epoch() != 0; }
 bool ble_hid_is_pairing(void) { return false; }
 int ble_hid_active_slot(void) { return 0; }
 const char *ble_hid_state_name(void) { return fake_ble ? "ready" : "advertising"; }
@@ -134,16 +167,17 @@ const char *ble_hid_last_error(void) { return ""; }
 const char *ble_hid_adv_mode_name(void) { return fake_ble ? "off" : "undirected"; }
 uint32_t ble_hid_last_connected_ms(void) { return 1234; }
 uint8_t ble_hid_last_disconnect_reason(void) { return 0x13; }
-uint32_t ble_hid_connect_count(void) { return 2; }
+uint32_t ble_hid_connect_count(void) { return fake_ble_connects; }
 bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) { (void)slot; memset(out, 0, sizeof(*out)); return true; }
 int ble_hid_find_slot(const char *name) { (void)name; return -1; }
-ble_hid_result_t ble_hid_select_slot(int slot) { (void)slot; return BLE_HID_OK; }
+ble_hid_result_t ble_hid_select_slot(int slot) { (void)slot; fake_epoch = 0; return BLE_HID_OK; }
 ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t t) {
     (void)slot; (void)name; (void)t;
+    fake_epoch = 0;
     return BLE_HID_OK;
 }
-ble_hid_result_t ble_hid_disconnect(void) { return BLE_HID_OK; }
-ble_hid_result_t ble_hid_forget_slot(int slot) { (void)slot; return BLE_HID_OK; }
+ble_hid_result_t ble_hid_disconnect(void) { fake_epoch = 0; return BLE_HID_OK; }
+ble_hid_result_t ble_hid_forget_slot(int slot) { (void)slot; fake_epoch = 0; return BLE_HID_OK; }
 uint8_t ble_hid_kbd_leds(void) { return 0; }
 int ble_hid_slots_json(char *buf, size_t cap) { return snprintf(buf, cap, "{\"ok\":true}"); }
 const char *ble_hid_result_message(ble_hid_result_t r) { (void)r; return "error"; }
@@ -164,6 +198,22 @@ bool ble_hid_send_consumer(uint16_t usage) {
     log_report("{\"t\":\"ble\",\"kind\":\"consumer\",\"usage\":%u}", usage);
     return true;
 }
+bool ble_hid_send_touch(bool tip, bool in_range, uint8_t contact_id, uint16_t x, uint16_t y) {
+    uint8_t r[PH_TOUCH_REPORT_LEN];
+    ph_pack_touch(r, tip, in_range, contact_id, x, y);
+    log_touch("ble", r, sizeof(r));
+    if (fake_ble_deliver) fake_ble_touch = tip || in_range;
+    return true;
+}
+bool ble_hid_send_gamepad(uint16_t buttons, uint8_t hat, int8_t lx, int8_t ly, int8_t rx, int8_t ry) {
+    uint8_t r[PH_GAMEPAD_REPORT_LEN];
+    ph_pack_gamepad(r, buttons, hat, lx, ly, rx, ry);
+    log_gamepad("ble", r, sizeof(r));
+    if (fake_ble_deliver) fake_ble_gamepad = buttons || hat != PH_GAMEPAD_HAT_CENTER || lx || ly || rx || ry;
+    return true;
+}
+bool ble_hid_touch_held(void) { return fake_ble && fake_ble_touch; }
+bool ble_hid_gamepad_active(void) { return fake_ble && fake_ble_gamepad; }
 
 //--------------------------------------------------------------------+
 // Fake lwIP TCP (HTTP server tests)
@@ -226,7 +276,57 @@ void t_set_usb_suspended(int s) { fake_suspended = s != 0; }
 void t_set_usb_ready(int r) { fake_ready = r != 0; }
 void t_set_ble(int c) {
     fake_ble = c != 0;
-    if (!fake_ble) fake_ble_held = 0;
+    if (!fake_ble) {
+        fake_ble_held = 0;
+        fake_ble_touch = false;
+        fake_ble_gamepad = false;
+        fake_epoch = 0;
+    } else if (fake_epoch == 0) {
+        fake_new_epoch();
+    }
+}
+// BLE link drop and verified reconnect (new connection epoch).
+void t_ble_reconnect(void) {
+    fake_ble_held = 0;
+    fake_ble_touch = false;
+    fake_ble_gamepad = false;
+    fake_ble_connects++;
+    fake_ble = true;
+    fake_new_epoch();
+}
+int t_ble_epoch(void) { return (int)ble_hid_connection_epoch(); }
+// TinyUSB GET_REPORT (report payload after TinyUSB's own Report ID byte);
+// returns the length and stores the first byte.
+int t_get_report(int instance, int report_id, int type, int *first) {
+    uint8_t buf[16] = {0xEE};
+    uint16_t n = tud_hid_get_report_cb((uint8_t)instance, (uint8_t)report_id, (hid_report_type_t)type, buf,
+                                       sizeof(buf));
+    *first = buf[0];
+    return n;
+}
+int t_touch_live(void) { return touch_live() ? 1 : 0; }
+int t_gamepad_live(void) { return gamepad_live() ? 1 : 0; }
+
+int t_last_touch_report_id(void) { return last_touch_report_id; }
+int t_usb_detaching(void) { return (usb_detaching || usb_detach_latched) ? 1 : 0; }
+
+// Shared descriptors and packers (hid_report_desc.h); the touchscreen as
+// usb_descriptors.c builds it (Report IDs 1 and 2).
+static const uint8_t touch_desc_usb[] = {
+    PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(PH_TOUCH_USB_REPORT_ID), PH_HID_REPORT_ID(PH_TOUCH_USB_FEATURE_REPORT_ID))};
+static const uint8_t gamepad_desc_usb[] = {PH_HID_REPORT_DESC_GAMEPAD()};
+int t_desc(int which, uint8_t *out, int cap) {
+    const uint8_t *d = which == 0 ? touch_desc_usb : gamepad_desc_usb;
+    int n = which == 0 ? (int)sizeof(touch_desc_usb) : (int)sizeof(gamepad_desc_usb);
+    if (n > cap) return -1;
+    memcpy(out, d, (size_t)n);
+    return n;
+}
+void t_pack_touch(int tip, int in_range, int id, int x, int y, uint8_t *out) {
+    ph_pack_touch(out, tip != 0, in_range != 0, (uint8_t)id, (uint16_t)x, (uint16_t)y);
+}
+void t_pack_gamepad(int buttons, int hat, int lx, int ly, int rx, int ry, uint8_t *out) {
+    ph_pack_gamepad(out, (uint16_t)buttons, (uint8_t)hat, (int8_t)lx, (int8_t)ly, (int8_t)rx, (int8_t)ry);
 }
 void t_set_ble_deliver(int d) { fake_ble_deliver = d != 0; }
 void t_race_keepawake_disable(void) { race_keepawake_disable = 1; }
@@ -303,6 +403,25 @@ const char *t_queue_dump(void) {
     bool first = true;
     while (i != hid_q_head && pos + 160 < sizeof(dump)) {
         const hid_event_t *e = &hid_queue[i];
+        if (e->type == EV_TOUCH || e->type == EV_GAMEPAD) {
+            if (e->type == EV_TOUCH) {
+                pos += (size_t)snprintf(dump + pos, sizeof(dump) - pos,
+                                        "%s{\"type\":%d,\"tr\":%u,\"delay\":%u,\"tip\":%u,\"in_range\":%u,"
+                                        "\"x\":%u,\"y\":%u}",
+                                        first ? "" : ",", (int)e->type, e->transport, e->delay_ms, e->u.touch.tip,
+                                        e->u.touch.in_range, e->u.touch.x, e->u.touch.y);
+            } else {
+                pos += (size_t)snprintf(dump + pos, sizeof(dump) - pos,
+                                        "%s{\"type\":%d,\"tr\":%u,\"delay\":%u,\"buttons\":%u,\"hat\":%u,"
+                                        "\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d}",
+                                        first ? "" : ",", (int)e->type, e->transport, e->delay_ms,
+                                        e->u.gamepad.buttons, e->u.gamepad.hat, e->u.gamepad.lx, e->u.gamepad.ly,
+                                        e->u.gamepad.rx, e->u.gamepad.ry);
+            }
+            first = false;
+            i = (uint16_t)((i + 1) % HID_QUEUE_CAP);
+            continue;
+        }
         pos += (size_t)snprintf(dump + pos, sizeof(dump) - pos,
                                 "%s{\"type\":%d,\"tr\":%u,\"flags\":%u,\"delay\":%u,\"a\":%u,\"b\":%d,\"c\":%d,"
                                 "\"usage\":%u,\"keys\":[%u,%u,%u,%u,%u,%u]}",

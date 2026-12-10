@@ -22,14 +22,18 @@
 #include "generated_config.h"
 #include "relay_client.h"
 #include "ble_hid.h"
+#include "hid_report_desc.h"
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
 #define HID_ITF_MOUSE    1
 #define HID_ITF_ABSMOUSE 2
 #define HID_ITF_CONSUMER 3
+#define HID_ITF_TOUCH    4
+#define HID_ITF_GAMEPAD  5
+#define HID_ITF_COUNT    6
 
 //--------------------------------------------------------------------+
 // HID Event Ring Buffer (enqueued from lwIP IRQ, drained on main loop)
@@ -40,6 +44,8 @@ typedef enum {
     EV_MOUSE_ABS = 3,
     EV_CONSUMER = 4,
     EV_WAIT = 5,      // no report; holds the queue for delay_ms (POST /batch "wait")
+    EV_TOUCH = 6,     // touchscreen digitizer contact
+    EV_GAMEPAD = 7,
 } hid_ev_type_t;
 
 // hid_event_t.flags
@@ -60,6 +66,8 @@ typedef struct {
     uint8_t ka_gen;    // keepawake_gen when a keep-awake nudge was queued
     uint16_t delay_ms;
     uint16_t usb_gen;  // usb_gen when queued (hid_queue_push)
+    uint16_t rel_gen;  // release_gen[transport] when queued (hid_queue_push)
+    uint32_t ble_epoch; // ble_hid_connection_epoch() when queued (0 = none)
     union {
         struct {
             uint8_t modifiers;
@@ -82,6 +90,21 @@ typedef struct {
         struct {
             uint16_t usage; // 0x0000 = release
         } consumer;
+        struct {
+            uint8_t tip;      // contact touching
+            uint8_t in_range; // contact present (cleared with tip on lift-off)
+            uint8_t contact_id;
+            uint16_t x;       // 0..32767
+            uint16_t y;
+        } touch;
+        struct {
+            uint16_t buttons; // bit n = HID button n + 1
+            uint8_t hat;      // 0..7 = N..NW clockwise, 8 = centered
+            int8_t lx;
+            int8_t ly;
+            int8_t rx;
+            int8_t ry;
+        } gamepad;
     } u;
 } hid_event_t;
 
@@ -106,10 +129,23 @@ static volatile uint32_t last_real_activity_ms = 0;
 static volatile bool usb_enabled = true;
 static volatile bool usb_attached = true;   // D+ pull-up connected (main loop)
 static volatile bool usb_configured = false; // tud_mount_cb .. tud_umount_cb/detach
+// POST /usb/enable {"enabled": false} latches a full detach cycle (release
+// reports, tud_disconnect(), a brief pause) that usb_power_task() completes
+// even when {"enabled": true} arrives before it ran; only then is the
+// re-enable honoured. usb_detaching is set while the cycle runs.
+static volatile bool usb_detach_latched = false;
+static volatile bool usb_detaching = false;
 // Advanced on every USB disable and host unmount. Events are stamped with it
 // when queued; hid_task() drops USB events from an older generation (also an
 // already-popped active event) so input never survives a detach.
 static volatile uint16_t usb_gen = 0;
+// Advanced by POST /kbd/release (index hid_transport_t): a release on one
+// transport advances that entry, "auto" advances USB and BLE, and every
+// release advances the AUTO entry. Events are stamped with the entry of the
+// transport they were queued for; hid_task() drops any report-carrying event
+// whose stamp is older (also an already-popped one), so input queued before
+// a release can never fire after it.
+static volatile uint16_t release_gen[3] = {0, 0, 0};
 
 // Last USB report actually delivered (hid_task), as opposed to the
 // queued/commanded state in current_mouse_buttons/current_abs_*. The BLE
@@ -118,6 +154,46 @@ static uint8_t usb_rel_sent_buttons = 0;
 static uint8_t usb_abs_sent_buttons = 0;
 static int16_t usb_abs_sent_x = 16384;
 static int16_t usb_abs_sent_y = 16384;
+// Touch contact / non-neutral gamepad state the USB host last received
+// (detach and /kbd/release lift or neutralise only what may be held). BLE
+// equivalents: ble_hid_touch_held(), ble_hid_gamepad_active().
+static bool usb_touch_sent_held = false;
+static bool usb_gamepad_sent_active = false;
+// Last touch position submitted per transport (index hid_transport_t), so a
+// release lifts the contact where the host last saw it.
+static uint16_t touch_sent_x[3] = {16384, 16384, 16384};
+static uint16_t touch_sent_y[3] = {16384, 16384, 16384};
+
+// Touch contact and gamepad state commanded by requests (like
+// current_mouse_buttons), bound to the transport the device was routed to
+// and that link's epoch (usb_gen, or the BLE verified-connection epoch). A host
+// releases everything when its link drops, so the state then no longer
+// applies. Only request handlers (serialised in the lwIP/async context) and
+// keepawake_task() under the same lock touch these.
+typedef struct {
+    bool down;
+    uint8_t tr;     // hid_transport_t holding the contact (USB or BLE)
+    uint16_t x;     // last commanded position (also the /touch/up default)
+    uint16_t y;
+    uint32_t epoch;
+} touch_state_t;
+
+typedef struct {
+    uint16_t buttons;
+    uint8_t hat;
+    int8_t lx;
+    int8_t ly;
+    int8_t rx;
+    int8_t ry;
+} gamepad_state_t;
+
+#define GAMEPAD_NEUTRAL ((gamepad_state_t){.hat = PH_GAMEPAD_HAT_CENTER})
+#define TOUCH_CONTACT_ID 0
+
+static touch_state_t touch_cmd = {.x = 16384, .y = 16384};
+static gamepad_state_t gamepad_cmd = {.hat = PH_GAMEPAD_HAT_CENTER};
+static uint8_t gamepad_tr = 0;
+static uint32_t gamepad_epoch = 0;
 
 // Keep-awake (POST /keepawake): RAM only, off after every boot.
 // keepawake_gen advances on every reconfiguration so queued nudges from an
@@ -135,6 +211,40 @@ static volatile bool pending_bootsel = false;
 static volatile bool pending_reboot = false;
 static absolute_time_t pending_action_at;
 
+// Out-of-band release slots (one 6-event lane per concrete transport: 0=USB,
+// 1=BLE) used by a transport-scoped /kbd/release when the other transport's
+// queued events leave no room in the main ring. Drained ahead of hid_queue so
+// a scoped release always succeeds without dropping the other host's queue.
+#define OOB_REL_CAP 6
+static hid_event_t oob_rel_q[2][OOB_REL_CAP];
+static uint8_t oob_rel_tail[2] = {0, 0};
+static uint8_t oob_rel_head[2] = {0, 0};
+
+static int oob_rel_lane(hid_transport_t t) {
+    return (t == HID_TRANSPORT_USB) ? 0 : 1;
+}
+
+static uint16_t oob_rel_count(void) {
+    critical_section_enter_blocking(&hid_q_lock);
+    uint16_t n = (uint16_t)((oob_rel_head[0] - oob_rel_tail[0]) + (oob_rel_head[1] - oob_rel_tail[1]));
+    critical_section_exit(&hid_q_lock);
+    return n;
+}
+
+static void hid_oob_release_push(const hid_event_t *ev) {
+    const uint32_t ble_epoch = ble_hid_connection_epoch();
+    int lane = oob_rel_lane((hid_transport_t)ev->transport);
+    critical_section_enter_blocking(&hid_q_lock);
+    if (oob_rel_head[lane] < OOB_REL_CAP) {
+        hid_event_t *dst = &oob_rel_q[lane][oob_rel_head[lane]++];
+        *dst = *ev;
+        dst->usb_gen = usb_gen;
+        dst->rel_gen = release_gen[ev->transport % 3];
+        dst->ble_epoch = ble_epoch;
+    }
+    critical_section_exit(&hid_q_lock);
+}
+
 static uint16_t hid_queue_count(void) {
     critical_section_enter_blocking(&hid_q_lock);
     uint16_t n = (uint16_t)((hid_q_head + HID_QUEUE_CAP - hid_q_tail) % HID_QUEUE_CAP);
@@ -148,11 +258,17 @@ static uint16_t hid_queue_free(void) {
 
 static bool hid_queue_push(const hid_event_t *ev) {
     bool ok = false;
+    // Read before entering the queue critical section (it takes the
+    // async-context lock). Requests and keep-awake enqueue in that context,
+    // so the epoch cannot change between their transport resolution and here.
+    const uint32_t ble_epoch = ble_hid_connection_epoch();
     critical_section_enter_blocking(&hid_q_lock);
     uint16_t next = (uint16_t)((hid_q_head + 1) % HID_QUEUE_CAP);
     if (next != hid_q_tail) {
         hid_queue[hid_q_head] = *ev;
         hid_queue[hid_q_head].usb_gen = usb_gen;
+        hid_queue[hid_q_head].rel_gen = release_gen[ev->transport % 3];
+        hid_queue[hid_q_head].ble_epoch = ble_epoch;
         hid_q_head = next;
         ok = true;
     }
@@ -172,10 +288,56 @@ static bool hid_queue_pop(hid_event_t *out) {
     return ok;
 }
 
-static void hid_queue_clear(void) {
+static bool hid_oob_release_peek(int lane, hid_event_t *out) {
+    bool ok = false;
     critical_section_enter_blocking(&hid_q_lock);
-    hid_q_head = 0;
-    hid_q_tail = 0;
+    if (oob_rel_tail[lane] < oob_rel_head[lane]) {
+        *out = oob_rel_q[lane][oob_rel_tail[lane]];
+        ok = true;
+    }
+    critical_section_exit(&hid_q_lock);
+    return ok;
+}
+
+static void hid_oob_release_advance(int lane) {
+    critical_section_enter_blocking(&hid_q_lock);
+    if (oob_rel_tail[lane] < oob_rel_head[lane]) {
+        oob_rel_tail[lane]++;
+        if (oob_rel_tail[lane] == oob_rel_head[lane]) {
+            oob_rel_tail[lane] = 0;
+            oob_rel_head[lane] = 0;
+        }
+    }
+    critical_section_exit(&hid_q_lock);
+}
+
+// POST /kbd/release: advances the release generation(s) of `scope` and
+// removes the queued events it covers -- every event for AUTO, otherwise only
+// events routed to that transport (input queued for the other transport and
+// "wait" steps are kept, in order). Under the queue lock, so no push can be
+// stamped with an old generation after the sweep.
+static void hid_queue_release(hid_transport_t scope) {
+    critical_section_enter_blocking(&hid_q_lock);
+    release_gen[HID_TRANSPORT_AUTO]++;
+    if (scope == HID_TRANSPORT_AUTO) {
+        release_gen[HID_TRANSPORT_USB]++;
+        release_gen[HID_TRANSPORT_BLE]++;
+        hid_q_head = 0;
+        hid_q_tail = 0;
+        oob_rel_tail[0] = oob_rel_head[0] = 0;
+        oob_rel_tail[1] = oob_rel_head[1] = 0;
+    } else {
+        release_gen[scope]++;
+        int lane = oob_rel_lane(scope);
+        oob_rel_tail[lane] = oob_rel_head[lane] = 0;
+        uint16_t w = hid_q_tail;
+        for (uint16_t r = hid_q_tail; r != hid_q_head; r = (uint16_t)((r + 1) % HID_QUEUE_CAP)) {
+            if (hid_queue[r].transport == (uint8_t)scope) continue;
+            if (w != r) hid_queue[w] = hid_queue[r];
+            w = (uint16_t)((w + 1) % HID_QUEUE_CAP);
+        }
+        hid_q_head = w;
+    }
     critical_section_exit(&hid_q_lock);
 }
 
@@ -188,6 +350,7 @@ static uint16_t hid_queue_retire_usb(void) {
     uint16_t dropped = 0;
     critical_section_enter_blocking(&hid_q_lock);
     usb_gen++;
+    oob_rel_tail[0] = oob_rel_head[0] = 0;
     uint16_t w = hid_q_tail;
     for (uint16_t r = hid_q_tail; r != hid_q_head; r = (uint16_t)((r + 1) % HID_QUEUE_CAP)) {
         if (hid_queue[r].transport == transport) {
@@ -208,6 +371,8 @@ static uint16_t hid_queue_retire_usb(void) {
 static void usb_reset_sent_state(void) {
     usb_rel_sent_buttons = 0;
     usb_abs_sent_buttons = 0;
+    usb_touch_sent_held = false;
+    usb_gamepad_sent_active = false;
 }
 
 void tud_mount_cb(void) {
@@ -230,7 +395,40 @@ void tud_umount_cb(void) {
 // is not enough: after tud_disconnect() TinyUSB keeps its configured state
 // until the next bus reset, so the software attach state gates it too.
 static bool usb_ready(void) {
-    return usb_enabled && usb_attached && usb_configured && tud_mounted();
+    return usb_enabled && usb_attached && usb_configured && !usb_detach_latched && !usb_detaching && tud_mounted();
+}
+
+//--------------------------------------------------------------------+
+// Commanded touch / gamepad state
+//--------------------------------------------------------------------+
+// Identifies the current link on a transport: USB input queued or commanded
+// before a detach/unmount belongs to an older usb_gen; a BLE slot switch,
+// disconnect or reconnect changes the verified-connection epoch.
+static uint32_t link_epoch(uint8_t tr) {
+    if (tr == HID_TRANSPORT_USB) return usb_gen;
+    if (tr == HID_TRANSPORT_BLE) return ble_hid_connection_epoch();
+    return 0;
+}
+
+static bool link_current(uint8_t tr, uint32_t epoch) {
+    if (tr == HID_TRANSPORT_USB) return epoch == usb_gen;
+    if (tr == HID_TRANSPORT_BLE) return epoch != 0 && epoch == ble_hid_connection_epoch();
+    return false;
+}
+
+static bool gamepad_is_neutral(const gamepad_state_t *g) {
+    return g->buttons == 0 && g->hat == PH_GAMEPAD_HAT_CENTER && g->lx == 0 && g->ly == 0 && g->rx == 0 &&
+           g->ry == 0;
+}
+
+// A commanded touch contact is down on a link that is still up.
+static bool touch_live(void) {
+    return touch_cmd.down && link_current(touch_cmd.tr, touch_cmd.epoch);
+}
+
+// A commanded non-neutral gamepad state on a link that is still up.
+static bool gamepad_live(void) {
+    return !gamepad_is_neutral(&gamepad_cmd) && link_current(gamepad_tr, gamepad_epoch);
 }
 
 //--------------------------------------------------------------------+
@@ -344,11 +542,14 @@ static const uint8_t ascii_to_hid[128][2] = {
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type,
                                uint8_t *buffer, uint16_t reqlen) {
-    (void)instance;
-    (void)report_id;
-    (void)report_type;
-    (void)buffer;
-    (void)reqlen;
+    // Touchscreen Contact Count Maximum feature report (hosts read it before
+    // using the digitizer). TinyUSB prepends the Report ID byte itself. Every
+    // other GET_REPORT returns no data, as before.
+    if (instance == HID_ITF_TOUCH && report_type == HID_REPORT_TYPE_FEATURE &&
+        report_id == PH_TOUCH_USB_FEATURE_REPORT_ID && reqlen >= PH_TOUCH_FEATURE_LEN) {
+        buffer[0] = PH_TOUCH_CONTACT_MAX;
+        return PH_TOUCH_FEATURE_LEN;
+    }
     return 0;
 }
 
@@ -524,9 +725,141 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
 }
 
 //--------------------------------------------------------------------+
+// JSON string comparison by decoded value
+//--------------------------------------------------------------------+
+// Streams the UTF-8 bytes a JSON string token decodes to: escapes are
+// expanded (\u surrogate pairs combined), so "tr\u0061nsport" and
+// "transport", or "\u00e9" and a raw UTF-8 e-acute, yield the same bytes.
+typedef struct {
+    const char *p;
+    uint8_t buf[4];
+    uint8_t n;
+    uint8_t i;
+} json_str_iter_t;
+
+#define JSON_ITER_END (-1)
+#define JSON_ITER_BAD (-2) // malformed token (only possible on unvalidated input)
+
+static void json_str_iter_init(json_str_iter_t *it, const char *tok) {
+    it->p = tok + 1; // past the opening quote
+    it->n = 0;
+    it->i = 0;
+}
+
+static int32_t json_hex4(const char *p) {
+    int32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = hex_val(p[i]); // stops at '\0' (not a hex digit)
+        if (h < 0) return -1;
+        v = (v << 4) | h;
+    }
+    return v;
+}
+
+static int json_str_iter_next(json_str_iter_t *it) {
+    if (it->i < it->n) return it->buf[it->i++];
+    char c = *it->p;
+    if (c == '"') return JSON_ITER_END;
+    if (c == '\0') return JSON_ITER_BAD;
+    it->p++;
+    if (c != '\\') return (uint8_t)c;
+    char e = *it->p++;
+    switch (e) {
+        case '"': case '\\': case '/': return (uint8_t)e;
+        case 'b': return '\b';
+        case 'f': return '\f';
+        case 'n': return '\n';
+        case 'r': return '\r';
+        case 't': return '\t';
+        case 'u': break;
+        default: return JSON_ITER_BAD;
+    }
+    int32_t cp = json_hex4(it->p);
+    if (cp < 0) return JSON_ITER_BAD;
+    it->p += 4;
+    if (cp >= 0xD800 && cp <= 0xDBFF && it->p[0] == '\\' && it->p[1] == 'u') {
+        int32_t lo = json_hex4(it->p + 2);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            it->p += 6;
+        }
+    }
+    if (cp < 0x80) {
+        it->buf[0] = (uint8_t)cp;
+        it->n = 1;
+    } else if (cp < 0x800) {
+        it->buf[0] = (uint8_t)(0xC0 | (cp >> 6));
+        it->buf[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        it->n = 2;
+    } else if (cp < 0x10000) {
+        it->buf[0] = (uint8_t)(0xE0 | (cp >> 12));
+        it->buf[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        it->buf[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        it->n = 3;
+    } else {
+        it->buf[0] = (uint8_t)(0xF0 | (cp >> 18));
+        it->buf[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+        it->buf[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        it->buf[3] = (uint8_t)(0x80 | (cp & 0x3F));
+        it->n = 4;
+    }
+    it->i = 1;
+    return it->buf[0];
+}
+
+// True when the JSON string tokens at a and b decode to the same value.
+static bool json_str_tokens_equal(const char *a, const char *b) {
+    json_str_iter_t ia, ib;
+    json_str_iter_init(&ia, a);
+    json_str_iter_init(&ib, b);
+    for (;;) {
+        int ca = json_str_iter_next(&ia), cb = json_str_iter_next(&ib);
+        if (ca == JSON_ITER_BAD || cb == JSON_ITER_BAD || ca != cb) return false;
+        if (ca == JSON_ITER_END) return true;
+    }
+}
+
+// True when the JSON string token at tok decodes exactly to key.
+static bool json_str_token_is(const char *tok, const char *key) {
+    json_str_iter_t it;
+    json_str_iter_init(&it, tok);
+    for (;; key++) {
+        int c = json_str_iter_next(&it);
+        if (c == JSON_ITER_BAD) return false;
+        if (c == JSON_ITER_END) return *key == '\0';
+        if (*key == '\0' || c != (uint8_t)*key) return false;
+    }
+}
+
+//--------------------------------------------------------------------+
 // Strict JSON validation (RFC 8259 grammar, nesting limited)
 //--------------------------------------------------------------------+
 #define JSON_MAX_DEPTH 16
+// Members per object. Keeps the duplicate-key check (each key against the
+// earlier ones) cheap; every request object has far fewer.
+#define JSON_MAX_KEYS 32
+
+static const char *json_skip_value(const char *p);
+
+// True when the object whose first member key is at `first` already has a
+// key equal (after decoding) to the key token at `key`, which follows it.
+// Only called on members the validator has already accepted.
+static bool json_key_seen_before(const char *first, const char *key) {
+    const char *q = first;
+    while (q < key) {
+        if (json_str_tokens_equal(q, key)) return true;
+        q = json_skip_value(q);                       // key
+        if (!q) return false;
+        q = json_skip_ws(q);
+        if (*q != ':') return false;
+        q = json_skip_value(q + 1);                   // value
+        if (!q) return false;
+        q = json_skip_ws(q);
+        if (*q != ',') return false;
+        q = json_skip_ws(q + 1);
+    }
+    return false;
+}
 
 static const char *json_validate_value(const char *p, int depth);
 
@@ -599,10 +932,17 @@ static const char *json_validate_value(const char *p, int depth) {
         if (depth >= JSON_MAX_DEPTH) return NULL;
         p = json_skip_ws(p + 1);
         if (*p == close) return p + 1;
+        const char *first_key = p;
+        int nkeys = 0;
         for (;;) {
             if (object) {
+                const char *key = p;
                 p = json_validate_string(p);
                 if (!p) return NULL;
+                // Ambiguous objects are invalid: a repeated key (also one
+                // spelled with different escapes) could be read differently
+                // here and by a client, proxy or the relay.
+                if (++nkeys > JSON_MAX_KEYS || json_key_seen_before(first_key, key)) return NULL;
                 p = json_skip_ws(p);
                 if (*p != ':') return NULL;
                 p++;
@@ -622,7 +962,7 @@ static const char *json_validate_value(const char *p, int depth) {
 }
 
 // True when body is exactly one valid JSON object (surrounding whitespace
-// allowed; no trailing garbage).
+// allowed; no trailing garbage; no duplicate keys in any object).
 static bool json_root_object(const char *body) {
     const char *p = json_skip_ws(body);
     if (*p != '{') return false;
@@ -668,21 +1008,21 @@ static const char *json_skip_value(const char *p) {
 }
 
 // Value of a top-level member of the JSON object `json` (nested objects and
-// arrays are skipped, unlike json_find_value), or NULL.
+// arrays are skipped, unlike json_find_value), or NULL. Member names are
+// compared after decoding their escapes, so "tr\u0061nsport" is "transport".
 static const char *json_member(const char *json, const char *key) {
     const char *p = json_skip_ws(json);
     if (*p != '{') return NULL;
     p = json_skip_ws(p + 1);
     if (*p == '}') return NULL;
-    size_t klen = strlen(key);
     while (*p == '"') {
-        const char *k = p + 1;
+        const char *k = p;
         const char *kend = json_skip_value(p);
         if (!kend) return NULL;
         p = json_skip_ws(kend);
         if (*p != ':') return NULL;
         const char *v = json_skip_ws(p + 1);
-        if ((size_t)(kend - 1 - k) == klen && strncmp(k, key, klen) == 0) return v;
+        if (json_str_token_is(k, key)) return v;
         p = json_skip_value(v);
         if (!p) return NULL;
         p = json_skip_ws(p);
@@ -690,6 +1030,39 @@ static const char *json_member(const char *json, const char *key) {
         p = json_skip_ws(p + 1);
     }
     return NULL;
+}
+
+// Checks that every direct member of the validated JSON object `obj` is
+// named in `allowed` (NULL-terminated), or is `extra1`/`extra2` when not
+// NULL. On failure writes the offending name (printable ASCII only, others
+// as '?', truncated) to bad and returns false.
+static bool json_only_members(const char *obj, const char *const *allowed, const char *extra1,
+                              const char *extra2, char *bad, size_t bad_cap) {
+    const char *p = json_skip_ws(obj);
+    if (*p != '{') return true;
+    p = json_skip_ws(p + 1);
+    while (*p == '"') {
+        const char *k = p;
+        bool ok = (extra1 && json_str_token_is(k, extra1)) || (extra2 && json_str_token_is(k, extra2));
+        for (const char *const *a = allowed; !ok && *a; a++) ok = json_str_token_is(k, *a);
+        if (!ok) {
+            if (json_string_at(k, bad, bad_cap) < 0) bad[0] = '\0';
+            for (char *c = bad; *c; c++) {
+                if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-' && *c != '.') *c = '?';
+            }
+            return false;
+        }
+        p = json_skip_value(k);
+        if (!p) return true;
+        p = json_skip_ws(p);
+        if (*p != ':') return true;
+        p = json_skip_value(p + 1);
+        if (!p) return true;
+        p = json_skip_ws(p);
+        if (*p != ',') return true;
+        p = json_skip_ws(p + 1);
+    }
+    return true;
 }
 
 static int json_get_int_array(const char *json, const char *key, int32_t *out, int max_len) {
@@ -1146,9 +1519,20 @@ static int dispatch_ble(const char *method, const char *path, const char *body,
 #define BATCH_WAIT_MAX_MS      5000
 #define BATCH_TOTAL_WAIT_MS    30000
 #define BATCH_MOVE_MAX         (127 * 64)
+// Touch and gamepad steps (also POST /touch/* and /gamepad/*).
+#define TOUCH_HOLD_DEFAULT_MS  40
+#define GAMEPAD_HOLD_DEFAULT_MS 100
+#define HOLD_MAX_MS            5000
+#define SWIPE_DURATION_DEFAULT_MS 250
+#define SWIPE_DURATION_MIN_MS  20
+#define SWIPE_DURATION_MAX_MS  5000
+#define SWIPE_STEPS_DEFAULT    12
+#define SWIPE_STEPS_MIN        2
+#define SWIPE_STEPS_MAX        40
 
 typedef struct {
     bool commit;
+    bool single;                       // POST /touch/*, /gamepad/*: no "steps[N]: " prefix
     hid_transport_t def_req;
     int step;
     uint8_t step_tr[BATCH_MAX_STEPS];  // pass 1 resolution, reused by pass 2
@@ -1157,6 +1541,14 @@ typedef struct {
     uint8_t buttons;
     int16_t abs_x;
     int16_t abs_y;
+    // Touch contact and gamepad state as the steps leave it. Both passes
+    // start from the pass 1 snapshot (start_*).
+    touch_state_t touch;
+    gamepad_state_t gp;
+    uint8_t gp_tr;
+    touch_state_t start_touch;
+    gamepad_state_t start_gp;
+    uint8_t start_gp_tr;
     bool used_usb;
     bool used_ble;
     int code;
@@ -1170,7 +1562,11 @@ static bool batch_fail(batch_ctx_t *b, int code, const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     b->code = code;
-    snprintf(b->err, sizeof(b->err), "steps[%d]: %s", b->step, msg);
+    if (b->single) {
+        snprintf(b->err, sizeof(b->err), "%s", msg);
+    } else {
+        snprintf(b->err, sizeof(b->err), "steps[%d]: %s", b->step, msg);
+    }
     return false;
 }
 
@@ -1178,6 +1574,21 @@ static void batch_emit(batch_ctx_t *b, const hid_event_t *ev) {
     b->events++;
     if (b->commit) hid_queue_push(ev);
 }
+
+// Rejects a member the op does not take: misspelled or unknown fields are a
+// 400 rather than silently ignored. "transport" is always allowed, and "op"
+// in a /batch step (not in a /touch/* or /gamepad/* body).
+static bool batch_fields(batch_ctx_t *b, const char *step, const char *const *allowed) {
+    char bad[24];
+    if (json_only_members(step, allowed, "transport", b->single ? NULL : "op", bad, sizeof(bad))) return true;
+    return batch_fail(b, 400, "unknown field: %s", bad);
+}
+
+#define BATCH_ONLY_FIELDS(...)                                              \
+    do {                                                                    \
+        static const char *const allowed_[] = {__VA_ARGS__};                \
+        if (!batch_fields(b, step, allowed_)) return false;                 \
+    } while (0)
 
 // Optional integer field: absent -> def; present but not an integer or
 // outside lo..hi -> batch error.
@@ -1191,7 +1602,19 @@ static bool batch_int(batch_ctx_t *b, const char *step, const char *key, int32_t
     return true;
 }
 
-static bool batch_transport(batch_ctx_t *b, const char *step, bool abs_only, hid_transport_t *out) {
+// Required integer field in lo..hi.
+static bool batch_req_int(batch_ctx_t *b, const char *step, const char *key, int32_t lo, int32_t hi,
+                          int32_t *out) {
+    if (!json_member(step, key)) return batch_fail(b, 400, "missing %s", key);
+    return batch_int(b, step, key, 0, lo, hi, out);
+}
+
+// Resolves the step's route. `pin` (touch contact or gamepad state held on
+// a transport, else NULL) keeps "auto" on the holding transport so a contact
+// or button is never released on a different host than it was pressed on;
+// another explicit transport is a conflict.
+static bool batch_transport_ex(batch_ctx_t *b, const char *step, bool abs_only, const uint8_t *pin,
+                               const char *held, hid_transport_t *out) {
     if (b->commit) {
         *out = (hid_transport_t)b->step_tr[b->step];
         return true;
@@ -1199,6 +1622,13 @@ static bool batch_transport(batch_ctx_t *b, const char *step, bool abs_only, hid
     hid_transport_t req = b->def_req;
     const char *v = json_member(step, "transport");
     if (v && !transport_from_value(v, &req)) return batch_fail(b, 400, "invalid transport (auto|usb|ble)");
+    if (pin) {
+        if (req != HID_TRANSPORT_AUTO && req != (hid_transport_t)*pin) {
+            return batch_fail(b, 409, "%s held on %s (release it there first)", held,
+                              transport_name((hid_transport_t)*pin));
+        }
+        req = (hid_transport_t)*pin;
+    }
     if (abs_only) {
         if (req == HID_TRANSPORT_BLE) return batch_fail(b, 400, "absolute mouse requires usb transport");
         if (!usb_ready()) {
@@ -1216,7 +1646,12 @@ static bool batch_transport(batch_ctx_t *b, const char *step, bool abs_only, hid
     return true;
 }
 
+static bool batch_transport(batch_ctx_t *b, const char *step, bool abs_only, hid_transport_t *out) {
+    return batch_transport_ex(b, step, abs_only, NULL, NULL, out);
+}
+
 static bool batch_step_key(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("modifiers", "hold_ms", "key", "keys", "action", NULL);
     int32_t mods, hold, key = -1;
     int32_t keys[6] = {0};
     int nkeys = 0;
@@ -1274,6 +1709,7 @@ static bool batch_step_key(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_type(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("text", "delay_ms", NULL);
     static char text[BATCH_TEXT_MAX + 1];
     const char *tv = json_member(step, "text");
     if (!tv) return batch_fail(b, 400, "missing text");
@@ -1304,6 +1740,7 @@ static bool batch_step_type(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_mouse_move(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("dx", "dy", "wheel", "pan", "buttons", NULL);
     int32_t dx, dy, wheel, pan, buttons;
     if (!batch_int(b, step, "dx", 0, -BATCH_MOVE_MAX, BATCH_MOVE_MAX, &dx)) return false;
     if (!batch_int(b, step, "dy", 0, -BATCH_MOVE_MAX, BATCH_MOVE_MAX, &dy)) return false;
@@ -1333,6 +1770,7 @@ static bool batch_step_mouse_move(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_mouse_click(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("button", "count", "hold_ms", NULL);
     int32_t button, count, hold;
     if (!batch_int(b, step, "button", 1, 1, 31, &button)) return false;
     if (!batch_int(b, step, "count", 1, 1, 3, &count)) return false;
@@ -1351,6 +1789,7 @@ static bool batch_step_mouse_click(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_mouse_abs(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x", "y", "button", "buttons", "click", NULL);
     int32_t x, y, button, buttons;
     bool click = false;
     if (!batch_int(b, step, "x", b->abs_x, 0, 32767, &x)) return false;
@@ -1386,6 +1825,7 @@ static bool batch_step_mouse_abs(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_mouse_scroll(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("dy", "dx", "wheel", "pan", NULL);
     int32_t dy, dx;
     const bool has_dy = json_member(step, "dy") != NULL, has_wheel = json_member(step, "wheel") != NULL;
     const bool has_dx = json_member(step, "dx") != NULL, has_pan = json_member(step, "pan") != NULL;
@@ -1406,6 +1846,7 @@ static bool batch_step_mouse_scroll(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_consumer(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("usage", "key", "hold_ms", NULL);
     int32_t usage = 0, hold;
     const char *err = NULL;
     if (!consumer_usage_from(step, &usage, &err)) return batch_fail(b, 400, "%s", err);
@@ -1421,6 +1862,7 @@ static bool batch_step_consumer(batch_ctx_t *b, const char *step) {
 }
 
 static bool batch_step_wait(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("ms", NULL);
     int32_t ms;
     if (!json_member(step, "ms")) return batch_fail(b, 400, "missing ms");
     if (!batch_int(b, step, "ms", 0, 0, BATCH_WAIT_MAX_MS, &ms)) return false;
@@ -1440,6 +1882,189 @@ static bool batch_step_wait(batch_ctx_t *b, const char *step) {
     return true;
 }
 
+static void batch_emit_touch(batch_ctx_t *b, hid_transport_t tr, bool down, int32_t x, int32_t y,
+                             uint16_t delay_ms) {
+    hid_event_t ev = {.type = EV_TOUCH, .transport = (uint8_t)tr, .delay_ms = delay_ms};
+    ev.u.touch.tip = down ? 1 : 0;
+    ev.u.touch.in_range = down ? 1 : 0;
+    ev.u.touch.contact_id = TOUCH_CONTACT_ID;
+    ev.u.touch.x = (uint16_t)x;
+    ev.u.touch.y = (uint16_t)y;
+    batch_emit(b, &ev);
+}
+
+static void batch_touch_set(batch_ctx_t *b, hid_transport_t tr, bool down, int32_t x, int32_t y) {
+    b->touch.down = down;
+    b->touch.tr = (uint8_t)tr;
+    b->touch.x = (uint16_t)x;
+    b->touch.y = (uint16_t)y;
+}
+
+// Route for a touch step: pinned to the transport holding the contact.
+static bool batch_touch_transport(batch_ctx_t *b, const char *step, hid_transport_t *out) {
+    return batch_transport_ex(b, step, false, b->touch.down ? &b->touch.tr : NULL, "touch contact", out);
+}
+
+static bool batch_step_touch_tap(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x", "y", "hold_ms", NULL);
+    int32_t x, y, hold;
+    if (!batch_req_int(b, step, "x", 0, PH_TOUCH_COORD_MAX, &x)) return false;
+    if (!batch_req_int(b, step, "y", 0, PH_TOUCH_COORD_MAX, &y)) return false;
+    if (!batch_int(b, step, "hold_ms", TOUCH_HOLD_DEFAULT_MS, 1, HOLD_MAX_MS, &hold)) return false;
+    hid_transport_t tr;
+    if (!batch_touch_transport(b, step, &tr)) return false;
+    batch_emit_touch(b, tr, true, x, y, (uint16_t)hold);
+    batch_emit_touch(b, tr, false, x, y, 20);
+    batch_touch_set(b, tr, false, x, y);
+    return true;
+}
+
+static bool batch_step_touch_down(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x", "y", NULL);
+    int32_t x, y;
+    if (!batch_req_int(b, step, "x", 0, PH_TOUCH_COORD_MAX, &x)) return false;
+    if (!batch_req_int(b, step, "y", 0, PH_TOUCH_COORD_MAX, &y)) return false;
+    hid_transport_t tr;
+    if (!batch_touch_transport(b, step, &tr)) return false;
+    batch_emit_touch(b, tr, true, x, y, 10);
+    batch_touch_set(b, tr, true, x, y);
+    return true;
+}
+
+static bool batch_step_touch_move(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x", "y", NULL);
+    int32_t x, y;
+    if (!batch_req_int(b, step, "x", 0, PH_TOUCH_COORD_MAX, &x)) return false;
+    if (!batch_req_int(b, step, "y", 0, PH_TOUCH_COORD_MAX, &y)) return false;
+    if (!b->touch.down) return batch_fail(b, 409, "no touch contact down (touch down first)");
+    hid_transport_t tr;
+    if (!batch_touch_transport(b, step, &tr)) return false;
+    batch_emit_touch(b, tr, true, x, y, 10);
+    batch_touch_set(b, tr, true, x, y);
+    return true;
+}
+
+// Lifts the contact (also when none is known to be down: a harmless
+// release). x and y default to the last commanded position.
+static bool batch_step_touch_up(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x", "y", NULL);
+    int32_t x, y;
+    if (!batch_int(b, step, "x", b->touch.x, 0, PH_TOUCH_COORD_MAX, &x)) return false;
+    if (!batch_int(b, step, "y", b->touch.y, 0, PH_TOUCH_COORD_MAX, &y)) return false;
+    hid_transport_t tr;
+    if (!batch_touch_transport(b, step, &tr)) return false;
+    batch_emit_touch(b, tr, false, x, y, 20);
+    batch_touch_set(b, tr, false, x, y);
+    return true;
+}
+
+// Touch down at (x1, y1), `steps` interpolated moves ending exactly at
+// (x2, y2) spread over duration_ms, then lift-off.
+static bool batch_step_touch_swipe(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("x1", "y1", "x2", "y2", "duration_ms", "steps", NULL);
+    int32_t x1, y1, x2, y2, duration, steps;
+    if (!batch_req_int(b, step, "x1", 0, PH_TOUCH_COORD_MAX, &x1)) return false;
+    if (!batch_req_int(b, step, "y1", 0, PH_TOUCH_COORD_MAX, &y1)) return false;
+    if (!batch_req_int(b, step, "x2", 0, PH_TOUCH_COORD_MAX, &x2)) return false;
+    if (!batch_req_int(b, step, "y2", 0, PH_TOUCH_COORD_MAX, &y2)) return false;
+    if (!batch_int(b, step, "duration_ms", SWIPE_DURATION_DEFAULT_MS, SWIPE_DURATION_MIN_MS,
+                   SWIPE_DURATION_MAX_MS, &duration)) {
+        return false;
+    }
+    if (!batch_int(b, step, "steps", SWIPE_STEPS_DEFAULT, SWIPE_STEPS_MIN, SWIPE_STEPS_MAX, &steps)) return false;
+    hid_transport_t tr;
+    if (!batch_touch_transport(b, step, &tr)) return false;
+    // Report i is followed by gap i + 1 so the moves span exactly duration_ms
+    // (integer gaps that sum to it).
+    int32_t elapsed = duration / steps;
+    batch_emit_touch(b, tr, true, x1, y1, (uint16_t)elapsed);
+    for (int32_t i = 1; i <= steps; i++) {
+        int32_t x = x1 + (x2 - x1) * i / steps;
+        int32_t y = y1 + (y2 - y1) * i / steps;
+        uint16_t gap = 8; // brief settle before lift-off after the last move
+        if (i < steps) {
+            int32_t next = duration * (i + 1) / steps;
+            gap = (uint16_t)(next - elapsed);
+            elapsed = next;
+        }
+        batch_emit_touch(b, tr, true, x, y, gap);
+    }
+    batch_emit_touch(b, tr, false, x2, y2, 20);
+    batch_touch_set(b, tr, false, x2, y2);
+    return true;
+}
+
+static void batch_emit_gamepad(batch_ctx_t *b, hid_transport_t tr, const gamepad_state_t *g, uint16_t delay_ms) {
+    hid_event_t ev = {.type = EV_GAMEPAD, .transport = (uint8_t)tr, .delay_ms = delay_ms};
+    ev.u.gamepad.buttons = g->buttons;
+    ev.u.gamepad.hat = g->hat;
+    ev.u.gamepad.lx = g->lx;
+    ev.u.gamepad.ly = g->ly;
+    ev.u.gamepad.rx = g->rx;
+    ev.u.gamepad.ry = g->ry;
+    batch_emit(b, &ev);
+}
+
+// Route for a gamepad step: pinned to the transport holding a non-neutral
+// state.
+static bool batch_gamepad_transport(batch_ctx_t *b, const char *step, hid_transport_t *out) {
+    const bool held = !gamepad_is_neutral(&b->gp);
+    if (!batch_transport_ex(b, step, false, held ? &b->gp_tr : NULL, "gamepad state", out)) return false;
+    b->gp_tr = (uint8_t)*out;
+    return true;
+}
+
+// Sets the whole gamepad state; omitted fields are neutral (buttons 0,
+// hat 8 = centered, sticks 0).
+static bool batch_step_gamepad_state(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("buttons", "hat", "lx", "ly", "rx", "ry", NULL);
+    int32_t buttons, hat, lx, ly, rx, ry;
+    const int32_t m = PH_GAMEPAD_AXIS_MAX;
+    if (!batch_int(b, step, "buttons", 0, 0, 0xFFFF, &buttons)) return false;
+    if (!batch_int(b, step, "hat", PH_GAMEPAD_HAT_CENTER, 0, PH_GAMEPAD_HAT_CENTER, &hat)) return false;
+    if (!batch_int(b, step, "lx", 0, -m, m, &lx)) return false;
+    if (!batch_int(b, step, "ly", 0, -m, m, &ly)) return false;
+    if (!batch_int(b, step, "rx", 0, -m, m, &rx)) return false;
+    if (!batch_int(b, step, "ry", 0, -m, m, &ry)) return false;
+    hid_transport_t tr;
+    if (!batch_gamepad_transport(b, step, &tr)) return false;
+    gamepad_state_t g = {.buttons = (uint16_t)buttons, .hat = (uint8_t)hat, .lx = (int8_t)lx, .ly = (int8_t)ly,
+                         .rx = (int8_t)rx, .ry = (int8_t)ry};
+    batch_emit_gamepad(b, tr, &g, 10);
+    b->gp = g;
+    return true;
+}
+
+// Presses buttons and/or a hat direction on top of the current state, holds
+// them, then returns to that state.
+static bool batch_step_gamepad_press(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS("buttons", "hat", "hold_ms", NULL);
+    int32_t buttons, hat, hold;
+    if (!batch_int(b, step, "buttons", 0, 0, 0xFFFF, &buttons)) return false;
+    if (!batch_int(b, step, "hat", PH_GAMEPAD_HAT_CENTER, 0, PH_GAMEPAD_HAT_CENTER, &hat)) return false;
+    if (!batch_int(b, step, "hold_ms", GAMEPAD_HOLD_DEFAULT_MS, 1, HOLD_MAX_MS, &hold)) return false;
+    if (buttons == 0 && hat == PH_GAMEPAD_HAT_CENTER) {
+        return batch_fail(b, 400, "gamepad press needs buttons or hat (0-7)");
+    }
+    hid_transport_t tr;
+    if (!batch_gamepad_transport(b, step, &tr)) return false;
+    gamepad_state_t press = b->gp;
+    press.buttons = (uint16_t)(press.buttons | (uint16_t)buttons);
+    if (hat != PH_GAMEPAD_HAT_CENTER) press.hat = (uint8_t)hat;
+    batch_emit_gamepad(b, tr, &press, (uint16_t)hold);
+    batch_emit_gamepad(b, tr, &b->gp, 20);
+    return true;
+}
+
+static bool batch_step_gamepad_release(batch_ctx_t *b, const char *step) {
+    BATCH_ONLY_FIELDS(NULL);
+    hid_transport_t tr;
+    if (!batch_gamepad_transport(b, step, &tr)) return false;
+    b->gp = GAMEPAD_NEUTRAL;
+    batch_emit_gamepad(b, tr, &b->gp, 10);
+    return true;
+}
+
 static bool batch_step(batch_ctx_t *b, const char *step) {
     char op[16];
     const char *ov = json_member(step, "op");
@@ -1453,18 +2078,53 @@ static bool batch_step(batch_ctx_t *b, const char *step) {
     if (strcmp(op, "mouse_scroll") == 0) return batch_step_mouse_scroll(b, step);
     if (strcmp(op, "consumer") == 0) return batch_step_consumer(b, step);
     if (strcmp(op, "wait") == 0) return batch_step_wait(b, step);
-    return batch_fail(b, 400, "unknown op (key|type|mouse_move|mouse_click|mouse_abs|mouse_scroll|consumer|wait)");
+    if (strcmp(op, "touch_tap") == 0) return batch_step_touch_tap(b, step);
+    if (strcmp(op, "touch_down") == 0) return batch_step_touch_down(b, step);
+    if (strcmp(op, "touch_move") == 0) return batch_step_touch_move(b, step);
+    if (strcmp(op, "touch_up") == 0) return batch_step_touch_up(b, step);
+    if (strcmp(op, "touch_swipe") == 0) return batch_step_touch_swipe(b, step);
+    if (strcmp(op, "gamepad_state") == 0) return batch_step_gamepad_state(b, step);
+    if (strcmp(op, "gamepad_press") == 0) return batch_step_gamepad_press(b, step);
+    if (strcmp(op, "gamepad_release") == 0) return batch_step_gamepad_release(b, step);
+    return batch_fail(b, 400, "unknown op (key|type|mouse_*|consumer|wait|touch_*|gamepad_*)");
 }
 
-// One pass over the steps array. Returns false with b->code/b->err set.
-static bool batch_run(batch_ctx_t *b, const char *steps, int *nsteps) {
-    static char step_buf[BATCH_STEP_MAX];
+// Starts a pass: pass 1 snapshots the commanded state, pass 2 replays from
+// the same snapshot.
+static void batch_begin(batch_ctx_t *b) {
     b->step = 0;
     b->events = 0;
     b->wait_ms = 0;
     b->buttons = current_mouse_buttons;
     b->abs_x = current_abs_x;
     b->abs_y = current_abs_y;
+    if (!b->commit) {
+        b->start_touch = touch_cmd;
+        b->start_touch.down = touch_live();
+        b->start_gp = gamepad_live() ? gamepad_cmd : GAMEPAD_NEUTRAL;
+        b->start_gp_tr = gamepad_tr;
+    }
+    b->touch = b->start_touch;
+    b->gp = b->start_gp;
+    b->gp_tr = b->start_gp_tr;
+}
+
+// After pass 2: the commanded state the enqueued events leave behind.
+static void batch_finish(const batch_ctx_t *b) {
+    current_mouse_buttons = b->buttons;
+    current_abs_x = b->abs_x;
+    current_abs_y = b->abs_y;
+    touch_cmd = b->touch;
+    touch_cmd.epoch = link_epoch(b->touch.tr);
+    gamepad_cmd = b->gp;
+    gamepad_tr = b->gp_tr;
+    gamepad_epoch = link_epoch(b->gp_tr);
+}
+
+// One pass over the steps array. Returns false with b->code/b->err set.
+static bool batch_run(batch_ctx_t *b, const char *steps, int *nsteps) {
+    static char step_buf[BATCH_STEP_MAX];
+    batch_begin(b);
     const char *p = json_skip_ws(steps + 1);
     while (*p != ']') {
         if (b->step >= BATCH_MAX_STEPS) return batch_fail(b, 400, "too many steps (max %d)", BATCH_MAX_STEPS);
@@ -1495,6 +2155,12 @@ static int handle_batch(const char *body, char *resp_buf, size_t resp_cap) {
     if (!json_root_object(body)) {
         return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid JSON body\"}\n");
     }
+    static const char *const root_fields[] = {"transport", "steps", NULL};
+    char bad[24];
+    if (!json_only_members(body, root_fields, NULL, NULL, bad, sizeof(bad))) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"unknown field: %s\"}\n", bad);
+        return 400;
+    }
     const char *steps = json_member(body, "steps");
     if (!steps || *steps != '[') {
         return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing steps array\"}\n");
@@ -1524,9 +2190,7 @@ static int handle_batch(const char *body, char *resp_buf, size_t resp_cap) {
         snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"%s\",\"step\":%d}\n", b.err, b.step);
         return 500;
     }
-    current_mouse_buttons = b.buttons;
-    current_abs_x = b.abs_x;
-    current_abs_y = b.abs_y;
+    batch_finish(&b);
     snprintf(resp_buf, resp_cap,
              "{\"ok\":true,\"steps\":%d,\"events\":%lu,\"wait_ms\":%lu,\"usb\":%s,\"ble\":%s}\n",
              nsteps, (unsigned long)b.events, (unsigned long)b.wait_ms,
@@ -1535,13 +2199,87 @@ static int handle_batch(const char *body, char *resp_buf, size_t resp_cap) {
 }
 
 //--------------------------------------------------------------------+
+// Touchscreen and gamepad endpoints (POST /touch/*, /gamepad/*)
+//--------------------------------------------------------------------+
+// Each request body is one step object, validated, routed and checked for
+// queue capacity exactly like that op in POST /batch, then enqueued whole.
+typedef bool (*batch_step_fn)(batch_ctx_t *b, const char *step);
+
+typedef struct {
+    const char *path;
+    batch_step_fn fn;
+    bool gamepad; // reply with the gamepad state, otherwise the touch state
+} step_route_t;
+
+static const step_route_t step_routes[] = {
+    {"/touch/tap", batch_step_touch_tap, false},
+    {"/touch/down", batch_step_touch_down, false},
+    {"/touch/move", batch_step_touch_move, false},
+    {"/touch/up", batch_step_touch_up, false},
+    {"/touch/swipe", batch_step_touch_swipe, false},
+    {"/gamepad/state", batch_step_gamepad_state, true},
+    {"/gamepad/press", batch_step_gamepad_press, true},
+    {"/gamepad/release", batch_step_gamepad_release, true},
+};
+
+static int handle_single_step(const step_route_t *route, const char *body, char *resp_buf, size_t resp_cap) {
+    static batch_ctx_t b;
+    memset(&b, 0, sizeof(b));
+    b.single = true;
+    if (!json_root_object(body)) {
+        return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid JSON body\"}\n");
+    }
+    b.commit = false;
+    batch_begin(&b);
+    if (!route->fn(&b, body)) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n", b.err);
+        return b.code;
+    }
+    uint16_t free_slots = hid_queue_free();
+    if (b.events > free_slots) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"queue full\",\"events\":%lu,\"free\":%u}\n",
+                 (unsigned long)b.events, (unsigned)free_slots);
+        return 429;
+    }
+    b.commit = true;
+    batch_begin(&b);
+    if (!route->fn(&b, body)) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n", b.err); // unreachable
+        return 500;
+    }
+    batch_finish(&b);
+    const char *tr = transport_name((hid_transport_t)b.step_tr[0]);
+    if (route->gamepad) {
+        snprintf(resp_buf, resp_cap,
+                 "{\"ok\":true,\"events\":%lu,\"transport\":\"%s\",\"buttons\":%u,\"hat\":%u,"
+                 "\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d}\n",
+                 (unsigned long)b.events, tr, (unsigned)gamepad_cmd.buttons, (unsigned)gamepad_cmd.hat,
+                 gamepad_cmd.lx, gamepad_cmd.ly, gamepad_cmd.rx, gamepad_cmd.ry);
+    } else {
+        snprintf(resp_buf, resp_cap,
+                 "{\"ok\":true,\"events\":%lu,\"transport\":\"%s\",\"down\":%s,\"x\":%u,\"y\":%u}\n",
+                 (unsigned long)b.events, tr, touch_cmd.down ? "true" : "false", (unsigned)touch_cmd.x,
+                 (unsigned)touch_cmd.y);
+    }
+    return 200;
+}
+
+//--------------------------------------------------------------------+
 // USB attach/detach and keep-awake endpoints
 //--------------------------------------------------------------------+
-// Reads the required direct boolean member "enabled" of a validated JSON
-// object body. Returns false with a 400 reply.
-static bool parse_enabled_body(const char *body, bool *enable, char *resp_buf, size_t resp_cap, int *code) {
+// Validates the JSON object body, rejects members not in `allowed`
+// (NULL-terminated) and reads the required boolean member "enabled".
+// Returns false with a 400 reply.
+static bool parse_enabled_body(const char *body, const char *const *allowed, bool *enable, char *resp_buf,
+                               size_t resp_cap, int *code) {
     if (!json_root_object(body)) {
         *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid JSON body\"}\n");
+        return false;
+    }
+    char bad[24];
+    if (!json_only_members(body, allowed, NULL, NULL, bad, sizeof(bad))) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"unknown field: %s\"}\n", bad);
+        *code = 400;
         return false;
     }
     if (!json_bool_at(json_member(body, "enabled"), enable)) {
@@ -1552,21 +2290,26 @@ static bool parse_enabled_body(const char *body, bool *enable, char *resp_buf, s
 }
 
 static int handle_usb_enable(const char *body, char *resp_buf, size_t resp_cap) {
+    static const char *const fields[] = {"enabled", NULL};
     bool enable;
     int code = 400;
-    if (!parse_enabled_body(body, &enable, resp_buf, resp_cap, &code)) return code;
+    if (!parse_enabled_body(body, fields, &enable, resp_buf, resp_cap, &code)) return code;
     uint16_t dropped = 0;
     if (!enable) {
         // Stop routing to USB first, then retire USB-bound input: queued
         // events are dropped and the generation change invalidates an event
         // hid_task() already popped. usb_power_task() then releases held
-        // reports and pulls D+ low.
+        // reports and pulls D+ low; the latch makes it finish that cycle
+        // even if {"enabled": true} arrives first.
         usb_enabled = false;
+        usb_detach_latched = true;
         dropped = hid_queue_retire_usb();
         // A discarded queued press must not be replayed by a later move
         // that omits "buttons" after re-attach.
         current_mouse_buttons = 0;
     } else {
+        // Re-attached by usb_power_task() once any pending detach cycle
+        // (release reports, tud_disconnect(), detach pause) has completed.
         usb_enabled = true;
     }
     snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usb_enabled\":%s,\"dropped\":%u}\n",
@@ -1584,9 +2327,10 @@ static int keepawake_reply(char *resp_buf, size_t resp_cap) {
 }
 
 static int handle_keepawake(const char *body, char *resp_buf, size_t resp_cap) {
+    static const char *const fields[] = {"enabled", "interval_s", "transport", NULL};
     bool enable;
     int code = 400;
-    if (!parse_enabled_body(body, &enable, resp_buf, resp_cap, &code)) return code;
+    if (!parse_enabled_body(body, fields, &enable, resp_buf, resp_cap, &code)) return code;
     int32_t interval = keepawake_interval_s;
     const char *iv = json_member(body, "interval_s");
     if (iv && (!json_int_at(iv, &interval) ||
@@ -1607,6 +2351,78 @@ static int handle_keepawake(const char *body, char *resp_buf, size_t resp_cap) {
     if (enable && !keepawake_enabled) keepawake_last_ms = to_ms_since_boot(get_absolute_time());
     keepawake_enabled = enable;
     return keepawake_reply(resp_buf, resp_cap);
+}
+
+//--------------------------------------------------------------------+
+// POST /kbd/release
+//--------------------------------------------------------------------+
+// Queues (commit) or counts the all-released reports for transport t: the
+// keyboard, relative mouse and consumer reports always, the absolute pointer
+// only when the USB host holds a button there (released where it last saw
+// the pointer), and the touch contact / gamepad only where one may be held
+// (last sent or pending, or still commanded), at the last position that
+// transport was sent. Returns the number of events.
+static int release_events(hid_transport_t t, bool touch_cmd_live, bool gamepad_cmd_live, bool commit, bool oob) {
+    hid_event_t evs[6];
+    int n = 0;
+    evs[n++] = (hid_event_t){.type = EV_KBD, .transport = (uint8_t)t, .delay_ms = 5};
+    evs[n++] = (hid_event_t){.type = EV_MOUSE_REL, .transport = (uint8_t)t, .delay_ms = 5};
+    evs[n++] = (hid_event_t){.type = EV_CONSUMER, .transport = (uint8_t)t, .delay_ms = 5};
+    if (t == HID_TRANSPORT_USB && usb_abs_sent_buttons != 0) {
+        hid_event_t a = {.type = EV_MOUSE_ABS, .transport = (uint8_t)t, .delay_ms = 5};
+        a.u.abs.x = usb_abs_sent_x;
+        a.u.abs.y = usb_abs_sent_y;
+        evs[n++] = a;
+    }
+    bool touch_held = (t == HID_TRANSPORT_USB) ? usb_touch_sent_held : ble_hid_touch_held();
+    if (touch_held || (touch_cmd_live && touch_cmd.tr == t)) {
+        hid_event_t lift = {.type = EV_TOUCH, .transport = (uint8_t)t, .delay_ms = 5};
+        lift.u.touch.contact_id = TOUCH_CONTACT_ID;
+        lift.u.touch.x = touch_sent_x[t];
+        lift.u.touch.y = touch_sent_y[t];
+        evs[n++] = lift;
+    }
+    bool gp_active = (t == HID_TRANSPORT_USB) ? usb_gamepad_sent_active : ble_hid_gamepad_active();
+    if (gp_active || (gamepad_cmd_live && gamepad_tr == t)) {
+        hid_event_t neutral = {.type = EV_GAMEPAD, .transport = (uint8_t)t, .delay_ms = 5};
+        neutral.u.gamepad.hat = PH_GAMEPAD_HAT_CENTER;
+        evs[n++] = neutral;
+    }
+    if (commit) {
+        for (int i = 0; i < n; i++) {
+            if (oob) {
+                hid_oob_release_push(&evs[i]);
+            } else {
+                hid_queue_push(&evs[i]);
+            }
+        }
+    }
+    return n;
+}
+
+// Retires the input queued for the released transport(s) -- including an
+// event hid_task() already popped, via the release generation checked under
+// the async-context lock this handler runs in -- then queues the releases.
+// Input queued for the other transport is always preserved; if it leaves too
+// little room in the ring, the release reports go through the transport's
+// dedicated out-of-band release lane instead of dropping the other host's work.
+static int handle_release(hid_transport_t scope, char *resp_buf, size_t resp_cap) {
+    const bool touch = touch_live(), gamepad = gamepad_live();
+    hid_queue_release(scope);
+    bool usb = (scope != HID_TRANSPORT_BLE) && usb_ready();
+    bool ble = (scope != HID_TRANSPORT_USB) && ble_hid_is_connected();
+    int needed = (usb ? release_events(HID_TRANSPORT_USB, touch, gamepad, false, false) : 0) +
+                 (ble ? release_events(HID_TRANSPORT_BLE, touch, gamepad, false, false) : 0);
+    bool use_oob = needed > (int)hid_queue_free();
+    current_mouse_buttons = 0;
+    if (usb) release_events(HID_TRANSPORT_USB, touch, gamepad, true, use_oob);
+    if (ble) release_events(HID_TRANSPORT_BLE, touch, gamepad, true, use_oob);
+    // A release limited to one transport keeps state held on the other.
+    if (scope == HID_TRANSPORT_AUTO || scope == (hid_transport_t)touch_cmd.tr) touch_cmd.down = false;
+    if (scope == HID_TRANSPORT_AUTO || scope == (hid_transport_t)gamepad_tr) gamepad_cmd = GAMEPAD_NEUTRAL;
+    snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usb\":%s,\"ble\":%s}\n",
+             usb ? "true" : "false", ble ? "true" : "false");
+    return 200;
 }
 
 int dispatch_api_request(const char *method, const char *path, const char *body,
@@ -1652,7 +2468,8 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  "\"ble_last_connected_ms\":%lu,\"ble_last_disconnect_reason\":%u,"
                  "\"ble_connect_count\":%lu,\"usb_enabled\":%s,"
                  "\"keepawake_enabled\":%s,\"keepawake_interval_s\":%u,"
-                 "\"keepawake_transport\":\"%s\",\"keepawake_nudges\":%lu}\n",
+                 "\"keepawake_transport\":\"%s\",\"keepawake_nudges\":%lu,"
+                 "\"touch_down\":%s,\"gamepad_active\":%s}\n",
                  HID_HOSTNAME, FW_VERSION,
                  uid_str, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  wifi_connected_ssid, ip_str, (long)rssi,
@@ -1679,7 +2496,9 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  keepawake_enabled ? "true" : "false",
                  (unsigned)keepawake_interval_s,
                  transport_name((hid_transport_t)keepawake_transport),
-                 (unsigned long)keepawake_nudges);
+                 (unsigned long)keepawake_nudges,
+                 touch_live() ? "true" : "false",
+                 gamepad_live() ? "true" : "false");
         return 200;
     }
 
@@ -1693,6 +2512,14 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/usb/enable") == 0) {
         return handle_usb_enable(body, resp_buf, resp_cap);
+    }
+
+    if (strcmp(method, "POST") == 0) {
+        for (size_t i = 0; i < sizeof(step_routes) / sizeof(step_routes[0]); i++) {
+            if (strcmp(path, step_routes[i].path) == 0) {
+                return handle_single_step(&step_routes[i], body, resp_buf, resp_cap);
+            }
+        }
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/keepawake") == 0) {
@@ -1783,24 +2610,7 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         // Release on the requested transport; "auto" releases on every
         // connected transport so nothing stays held anywhere.
         if (!parse_transport(body, &req_t, &explicit_t, resp_buf, resp_cap, &code)) return code;
-        hid_queue_clear();
-        current_mouse_buttons = 0;
-        bool usb = (req_t != HID_TRANSPORT_BLE) && usb_ready();
-        bool ble = (req_t != HID_TRANSPORT_USB) && ble_hid_is_connected();
-        for (int i = 0; i < 2; i++) {
-            hid_transport_t t = (i == 0) ? HID_TRANSPORT_USB : HID_TRANSPORT_BLE;
-            if ((i == 0 && !usb) || (i == 1 && !ble)) continue;
-            hid_event_t kbd_up = {.type = EV_KBD, .transport = t, .delay_ms = 5};
-            hid_event_t m_up = {.type = EV_MOUSE_REL, .transport = t, .delay_ms = 5};
-            hid_event_t cc_up = {.type = EV_CONSUMER, .transport = t, .delay_ms = 5};
-            cc_up.u.consumer.usage = 0;
-            hid_queue_push(&kbd_up);
-            hid_queue_push(&m_up);
-            hid_queue_push(&cc_up);
-        }
-        snprintf(resp_buf, resp_cap, "{\"ok\":true,\"usb\":%s,\"ble\":%s}\n",
-                 usb ? "true" : "false", ble ? "true" : "false");
-        return 200;
+        return handle_release(req_t, resp_buf, resp_cap);
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/consumer/key") == 0) {
@@ -2367,6 +3177,20 @@ static bool usb_send_event(const hid_event_t *ev) {
             uint16_t usage = ev->u.consumer.usage;
             return tud_hid_n_report(HID_ITF_CONSUMER, 0, &usage, 2);
         }
+        case EV_TOUCH: {
+            if (!tud_hid_n_ready(HID_ITF_TOUCH)) return false;
+            uint8_t r[PH_TOUCH_REPORT_LEN];
+            ph_pack_touch(r, ev->u.touch.tip, ev->u.touch.in_range, ev->u.touch.contact_id, ev->u.touch.x,
+                          ev->u.touch.y);
+            return tud_hid_n_report(HID_ITF_TOUCH, PH_TOUCH_USB_REPORT_ID, r, sizeof(r));
+        }
+        case EV_GAMEPAD: {
+            if (!tud_hid_n_ready(HID_ITF_GAMEPAD)) return false;
+            uint8_t r[PH_GAMEPAD_REPORT_LEN];
+            ph_pack_gamepad(r, ev->u.gamepad.buttons, ev->u.gamepad.hat, ev->u.gamepad.lx, ev->u.gamepad.ly,
+                            ev->u.gamepad.rx, ev->u.gamepad.ry);
+            return tud_hid_n_report(HID_ITF_GAMEPAD, 0, r, sizeof(r));
+        }
         case EV_WAIT:
             break; // handled in hid_task()
     }
@@ -2382,41 +3206,75 @@ static bool ble_send_event(const hid_event_t *ev) {
                                       ev->u.rel.wheel, ev->u.rel.pan);
         case EV_CONSUMER:
             return ble_hid_send_consumer(ev->u.consumer.usage);
+        case EV_TOUCH:
+            return ble_hid_send_touch(ev->u.touch.tip, ev->u.touch.in_range, ev->u.touch.contact_id,
+                                      ev->u.touch.x, ev->u.touch.y);
+        case EV_GAMEPAD:
+            return ble_hid_send_gamepad(ev->u.gamepad.buttons, ev->u.gamepad.hat, ev->u.gamepad.lx,
+                                        ev->u.gamepad.ly, ev->u.gamepad.rx, ev->u.gamepad.ry);
         default:
             return false; // no absolute pointer over BLE
     }
 }
 
+// True when a BLE-routed event belongs to the current verified BLE
+// connection (the epoch it was stamped with when queued).
+static bool ble_epoch_current(const hid_event_t *ev) {
+    return ev->ble_epoch != 0 && ev->ble_epoch == ble_hid_connection_epoch();
+}
+
 // True when the event must not be sent any more: USB input queued before the
-// latest USB disable/unmount, or a keep-awake nudge from an earlier
-// keep-awake configuration (or after keep-awake was turned off).
+// latest USB disable/unmount, input queued before a POST /kbd/release of its
+// transport, BLE input queued for an earlier (or no) BLE connection, or a
+// keep-awake nudge from an earlier keep-awake configuration (or after
+// keep-awake was turned off).
 static bool hid_event_stale(const hid_event_t *ev) {
     if (ev->transport == HID_TRANSPORT_USB && ev->usb_gen != usb_gen) return true;
+    if (ev->type != EV_WAIT && ev->rel_gen != release_gen[ev->transport % 3]) return true;
+    if (ev->transport == HID_TRANSPORT_BLE && !ble_epoch_current(ev)) return true;
     if ((ev->flags & HID_EVF_KEEPAWAKE) && (!keepawake_enabled || ev->ka_gen != keepawake_gen)) return true;
     return false;
 }
 
-// Submits ev on transport t. A keep-awake nudge is re-validated and
-// submitted under the async-context lock POST /keepawake holds while it
-// reconfigures, so a nudge from a disabled or replaced configuration can
-// never slip out between hid_event_stale() and the send. Returns 1 when
-// sent, 0 when the endpoint is busy (retry), -1 when the nudge went stale.
+static void hid_note_sent(const hid_event_t *ev, hid_transport_t t);
+
+// Submits ev on transport t. The event is re-validated, submitted and its
+// delivery recorded under the async-context lock that request handlers hold
+// (POST /keepawake reconfiguration, /kbd/release, /usb/enable, /ble/*, and
+// BTstack's connection changes), so nothing stale can slip out between
+// hid_event_stale() and the send, and a release always sees the sent state
+// the host actually has. Returns 1 when sent, 0 when the endpoint is busy
+// (retry), -1 when the event went stale.
 static int hid_submit(const hid_event_t *ev, hid_transport_t t) {
-    const bool keepawake = (ev->flags & HID_EVF_KEEPAWAKE) != 0;
-    if (keepawake) cyw43_arch_lwip_begin();
+    cyw43_arch_lwip_begin();
     int r = -1;
-    if (!keepawake || (keepawake_enabled && ev->ka_gen == keepawake_gen)) {
+    if (!hid_event_stale(ev) && (t != HID_TRANSPORT_BLE || ble_epoch_current(ev))) {
         r = (t == HID_TRANSPORT_USB ? usb_send_event(ev) : ble_send_event(ev)) ? 1 : 0;
+        if (r == 1) hid_note_sent(ev, t);
     }
-    if (keepawake) cyw43_arch_lwip_end();
+    cyw43_arch_lwip_end();
     return r;
 }
 
 // Records what the USB host has actually received (keep-awake button state
-// and the absolute-pointer release on detach use it). BLE delivery is only
-// known inside ble_hid.c (ble_hid_mouse_buttons_held()).
+// and the absolute-pointer / touch / gamepad releases on detach use it), and
+// the last touch position per transport (where a release lifts the
+// contact). BLE delivery is only known inside ble_hid.c
+// (ble_hid_mouse_buttons_held(), ble_hid_touch_held(), ...).
 static void hid_note_sent(const hid_event_t *ev, hid_transport_t t) {
+    if (ev->type == EV_TOUCH) {
+        touch_sent_x[t] = ev->u.touch.x;
+        touch_sent_y[t] = ev->u.touch.y;
+    }
     if (t != HID_TRANSPORT_USB) return;
+    if (ev->type == EV_TOUCH) {
+        usb_touch_sent_held = ev->u.touch.tip || ev->u.touch.in_range;
+    } else if (ev->type == EV_GAMEPAD) {
+        const gamepad_state_t g = {.buttons = ev->u.gamepad.buttons, .hat = ev->u.gamepad.hat,
+                                   .lx = ev->u.gamepad.lx, .ly = ev->u.gamepad.ly,
+                                   .rx = ev->u.gamepad.rx, .ry = ev->u.gamepad.ry};
+        usb_gamepad_sent_active = !gamepad_is_neutral(&g);
+    }
     if (ev->type == EV_MOUSE_REL) {
         usb_rel_sent_buttons = ev->u.rel.buttons;
     } else if (ev->type == EV_MOUSE_ABS) {
@@ -2426,7 +3284,53 @@ static void hid_note_sent(const hid_event_t *ev, hid_transport_t t) {
     }
 }
 
+// Drains per-transport out-of-band release lanes independently of active_ev so
+// a blocked event on one transport (e.g. a suspended USB host) can never stall
+// an emergency release on the other transport.
+static void hid_drain_oob_releases(void) {
+    for (int lane = 0; lane < 2; lane++) {
+        hid_event_t ev;
+        while (hid_oob_release_peek(lane, &ev)) {
+            if (hid_event_stale(&ev)) {
+                hid_oob_release_advance(lane);
+                continue;
+            }
+            hid_transport_t t = (lane == 0) ? HID_TRANSPORT_USB : HID_TRANSPORT_BLE;
+            if (t == HID_TRANSPORT_USB) {
+                if (!usb_ready()) {
+                    hid_oob_release_advance(lane);
+                    continue;
+                }
+                if (tud_suspended()) {
+                    tud_remote_wakeup();
+                    break;
+                }
+            } else {
+                if (ev.type == EV_MOUSE_ABS || !ble_hid_is_connected()) {
+                    hid_oob_release_advance(lane);
+                    continue;
+                }
+            }
+            int sent = hid_submit(&ev, t);
+            if (sent < 0) {
+                hid_oob_release_advance(lane);
+                continue;
+            }
+            if (sent > 0) {
+                uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+                hid_events_sent++;
+                last_hid_activity_ms = now_ms;
+                last_real_activity_ms = now_ms;
+                hid_oob_release_advance(lane);
+                break; // one report per lane per tick to respect endpoint pacing
+            }
+            break; // endpoint busy, retry next tick
+        }
+    }
+}
+
 static void hid_task(void) {
+    hid_drain_oob_releases();
     // Drop stale events before honouring any send deadline: an event popped
     // before a USB detach must not fire after a quick re-attach.
     for (;;) {
@@ -2472,6 +3376,8 @@ static void hid_task(void) {
     } else {
         if (active_ev.type == EV_MOUSE_ABS || !ble_hid_is_connected()) {
             // BLE link gone (or slot switched): drop rather than replay later.
+            // hid_submit() re-checks the event's connection epoch under the
+            // lock, so a quick reconnect never receives it either.
             has_active_ev = false;
             return;
         }
@@ -2479,12 +3385,11 @@ static void hid_task(void) {
 
     int sent = hid_submit(&active_ev, t);
     if (sent < 0) {
-        has_active_ev = false; // keep-awake disabled or reconfigured meanwhile
+        has_active_ev = false; // released, link changed, or keep-awake reconfigured meanwhile
         return;
     }
     if (sent) {
         uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        hid_note_sent(&active_ev, t);
         if (active_ev.flags & HID_EVF_KEEPAWAKE) {
             keepawake_nudges++;
         } else {
@@ -2500,11 +3405,17 @@ static void hid_task(void) {
 //--------------------------------------------------------------------+
 // Software USB detach / attach (main loop)
 //--------------------------------------------------------------------+
-static bool usb_detaching = false;
 static uint8_t usb_release_step = 0;
 static absolute_time_t usb_detach_deadline;
+// Earliest re-attach after a detach: the host must see D+ low long enough to
+// register the disconnect before a quick off/on re-attaches.
+static absolute_time_t usb_reattach_at;
+#define USB_DETACH_RELEASE_MS 150
+#define USB_DETACH_PAUSE_MS   50
 
-// Sends one all-released report; returns false while the endpoint is busy.
+// Sends the all-released report for interface `step` (nothing for an
+// interface whose host holds nothing that needs it); returns false while
+// the endpoint is busy.
 static bool usb_send_release(uint8_t step) {
     switch (step) {
         case 0:
@@ -2526,47 +3437,79 @@ static bool usb_send_release(uint8_t step) {
             }
             usb_abs_sent_buttons = 0;
             return true;
-        default: {
+        case 3: {
             if (!tud_hid_n_ready(HID_ITF_CONSUMER)) return false;
             uint16_t none = 0;
             return tud_hid_n_report(HID_ITF_CONSUMER, 0, &none, 2);
         }
+        case 4: {
+            // Lift a contact the host may hold, where it last saw it.
+            if (!usb_touch_sent_held) return true;
+            if (!tud_hid_n_ready(HID_ITF_TOUCH)) return false;
+            uint8_t r[PH_TOUCH_REPORT_LEN];
+            ph_pack_touch(r, false, false, TOUCH_CONTACT_ID, touch_sent_x[HID_TRANSPORT_USB],
+                          touch_sent_y[HID_TRANSPORT_USB]);
+            if (!tud_hid_n_report(HID_ITF_TOUCH, PH_TOUCH_USB_REPORT_ID, r, sizeof(r))) return false;
+            usb_touch_sent_held = false;
+            return true;
+        }
+        case 5: {
+            if (!usb_gamepad_sent_active) return true;
+            if (!tud_hid_n_ready(HID_ITF_GAMEPAD)) return false;
+            uint8_t r[PH_GAMEPAD_REPORT_LEN];
+            ph_pack_gamepad(r, 0, PH_GAMEPAD_HAT_CENTER, 0, 0, 0, 0);
+            if (!tud_hid_n_report(HID_ITF_GAMEPAD, 0, r, sizeof(r))) return false;
+            usb_gamepad_sent_active = false;
+            return true;
+        }
+        default:
+            return true;
     }
 }
 
+// One step of a detach cycle: sends the release reports while the host is
+// live (until USB_DETACH_RELEASE_MS elapses) and lets them leave the
+// endpoints. Returns true once D+ may be pulled low.
+static bool usb_detach_releases_done(void) {
+    bool host_live = usb_configured && tud_mounted() && !tud_suspended();
+    if (!host_live || absolute_time_diff_us(get_absolute_time(), usb_detach_deadline) <= 0) return true;
+    while (usb_release_step < HID_ITF_COUNT) {
+        if (!usb_send_release(usb_release_step)) return false; // retry on the next loop
+        usb_release_step++;
+    }
+    for (uint8_t itf = 0; itf < HID_ITF_COUNT; itf++) {
+        if (!tud_hid_n_ready(itf)) return false;
+    }
+    return true;
+}
+
 static void usb_power_task(void) {
-    if (usb_enabled) {
-        usb_detaching = false;
-        if (!usb_attached) {
-            usb_configured = false; // set again by tud_mount_cb after enumeration
-            tud_connect();
-            usb_attached = true;
+    // Start a latched (or otherwise required) detach cycle. A request that
+    // sets the latch again while the cycle runs is covered by it.
+    if (!usb_detaching && (usb_detach_latched || !usb_enabled)) {
+        usb_detach_latched = false;
+        if (usb_attached) {
+            usb_release_step = 0;
+            usb_detach_deadline = make_timeout_time_ms(USB_DETACH_RELEASE_MS);
+            usb_detaching = true;
         }
+    }
+    if (usb_detaching) {
+        if (!usb_detach_releases_done()) return;
+        tud_disconnect();
+        usb_attached = false;
+        usb_configured = false;
+        usb_reset_sent_state(); // the detached host sees all buttons released
+        usb_reattach_at = make_timeout_time_ms(USB_DETACH_PAUSE_MS);
+        usb_detaching = false;
         return;
     }
-    if (!usb_attached) return;
-    if (!usb_detaching) {
-        usb_detaching = true;
-        usb_release_step = 0;
-        usb_detach_deadline = make_timeout_time_ms(150);
+    // Honour (re-)enable only after the detach cycle and its pause.
+    if (usb_enabled && !usb_attached && absolute_time_diff_us(get_absolute_time(), usb_reattach_at) <= 0) {
+        usb_configured = false; // set again by tud_mount_cb after enumeration
+        tud_connect();
+        usb_attached = true;
     }
-    bool host_live = usb_configured && tud_mounted() && !tud_suspended();
-    if (host_live && absolute_time_diff_us(get_absolute_time(), usb_detach_deadline) > 0) {
-        while (usb_release_step < 4) {
-            if (!usb_send_release(usb_release_step)) return; // retry on the next loop
-            usb_release_step++;
-        }
-        // Let the release reports leave the endpoints before detaching.
-        if (!tud_hid_n_ready(HID_ITF_KBD) || !tud_hid_n_ready(HID_ITF_MOUSE) ||
-            !tud_hid_n_ready(HID_ITF_ABSMOUSE) || !tud_hid_n_ready(HID_ITF_CONSUMER)) {
-            return;
-        }
-    }
-    tud_disconnect();
-    usb_attached = false;
-    usb_configured = false;
-    usb_detaching = false;
-    usb_reset_sent_state(); // the detached host sees all buttons released
 }
 
 //--------------------------------------------------------------------+
@@ -2578,7 +3521,7 @@ static void keepawake_nudge_locked(void) {
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
     uint32_t interval_ms = (uint32_t)keepawake_interval_s * 1000u;
     if (now_ms - last_real_activity_ms < interval_ms || now_ms - keepawake_last_ms < interval_ms) return;
-    if (has_active_ev || hid_queue_count() != 0) return;
+    if (has_active_ev || hid_queue_count() != 0 || oob_rel_count() != 0) return;
 
     bool usb = usb_ready();
     bool ble = ble_hid_is_connected();
@@ -2605,6 +3548,10 @@ static void keepawake_nudge_locked(void) {
     uint8_t held = (t == HID_TRANSPORT_USB) ? (uint8_t)(usb_rel_sent_buttons | usb_abs_sent_buttons)
                                             : ble_hid_mouse_buttons_held();
     if (held != 0) return;
+    // Nor while a touch contact is down (commanded, or last delivered on
+    // this transport): a pointer nudge mid-gesture can cancel it.
+    if (touch_live()) return;
+    if (t == HID_TRANSPORT_USB ? usb_touch_sent_held : ble_hid_touch_held()) return;
 
     hid_event_t right = {.type = EV_MOUSE_REL, .transport = (uint8_t)t, .flags = HID_EVF_KEEPAWAKE,
                          .ka_gen = keepawake_gen, .delay_ms = 20};

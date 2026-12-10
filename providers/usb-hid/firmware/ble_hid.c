@@ -4,7 +4,10 @@
  * See ble_hid.h for the API contract. Summary of the design:
  *
  * - One composite HID service (Report IDs 1 keyboard, 2 relative mouse,
- *   3 consumer control) plus GAP, GATT, Battery and Device Information.
+ *   3 consumer control, 4 touchscreen digitizer, 5 gamepad) plus GAP, GATT,
+ *   Battery and Device Information. IDs 4 and 5 (0.6.0) are appended after
+ *   the original map and their GATT characteristics after the original
+ *   attributes, so IDs 1..3 and every earlier attribute handle are unchanged.
  * - Each slot advertises from its own deterministic Random Static address.
  *   Bonds live in BTstack's LE Device DB (TLV flash bank); the slot table
  *   records which bonded host identity belongs to which slot.
@@ -37,6 +40,7 @@
 #include "ble/gatt-service/hids_device.h"
 
 #include "generated_config.h"
+#include "hid_report_desc.h"
 #include "ble_hid_db.h" /* generated from ble_hid.gatt */
 
 #ifndef HID_USB_VID
@@ -52,16 +56,18 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.5.0"
+#define HID_FW_VERSION_STRING "0.6.0"
 #endif
-#define HID_FW_VERSION_BCD 0x0500
+#define HID_FW_VERSION_BCD 0x0600
 
 //--------------------------------------------------------------------+
-// HID report map (Report IDs 1..3)
+// HID report map (Report IDs 1..5)
 //--------------------------------------------------------------------+
 #define REPORT_ID_KEYBOARD 1
 #define REPORT_ID_MOUSE    2
 #define REPORT_ID_CONSUMER 3
+#define REPORT_ID_TOUCH    4
+#define REPORT_ID_GAMEPAD  5
 
 static const uint8_t hid_report_map[] = {
     // Keyboard (Report ID 1): modifiers, reserved, 6 keycodes; LED output
@@ -149,10 +155,20 @@ static const uint8_t hid_report_map[] = {
     0x95, 0x01,       //   Report Count (1)
     0x81, 0x00,       //   Input (Data, Array, Abs)
     0xC0,             // End Collection
+
+    // Touchscreen (Report ID 4): single contact, 0..32767, plus the
+    // Contact Count Maximum feature report, also Report ID 4 (ble_hid.gatt
+    // REPORT_REFERENCE 4, 3; hid_report_desc.h).
+    PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(REPORT_ID_TOUCH), ),
+
+    // Gamepad (Report ID 5): 16 buttons, hat, two sticks (hid_report_desc.h).
+    PH_HID_REPORT_DESC_GAMEPAD(PH_HID_REPORT_ID(REPORT_ID_GAMEPAD)),
 };
 
-// Keyboard input, keyboard LED output, mouse input, consumer input.
-#define HID_REPORT_COUNT 4
+// Keyboard input, keyboard LED output, mouse input, consumer input,
+// touch input, touch Contact Count Maximum feature, gamepad input
+// (one per Report characteristic in ble_hid.gatt).
+#define HID_REPORT_COUNT 7
 static hids_device_report_t hid_report_storage[HID_REPORT_COUNT];
 
 //--------------------------------------------------------------------+
@@ -255,15 +271,6 @@ static uint32_t directed_connects = 0;
 static uint32_t directed_fallbacks = 0;
 static uint32_t directed_start_ms = 0;
 static uint32_t directed_end_ms = 0;
-static uint32_t adv_err_count = 0;
-static uint16_t adv_err_opcode = 0;
-static uint8_t adv_err_status = 0;
-static uint32_t conn_fail_count = 0;
-static uint8_t conn_fail_status = 0;
-static uint8_t conn_fail_role = 0;
-// BTstack's own count of hci_connection_t entries
-// (BTSTACK_EVENT_NR_CONNECTIONS_CHANGED).
-static uint8_t hci_nr_connections = 0;
 
 // Health telemetry (verified connections only).
 static uint32_t last_connected_ms = 0;
@@ -272,16 +279,28 @@ static uint32_t connect_count = 0;
 
 static hci_con_handle_t con_handle = HCI_CON_HANDLE_INVALID;
 static bool con_verified = false;
+// Verified-connection epoch (ble_hid_connection_epoch()): a new nonzero value
+// for every verified connection, 0 from the moment the link starts to go
+// away (slot switch, pairing, disconnect, forget, a dropped link) so input
+// queued for one host session can never reach the next one.
+static uint32_t epoch_counter = 0;
+static uint32_t conn_epoch = 0;
 static uint8_t kbd_leds = 0;
 
 static bool report_pending = false;
 static uint8_t pending_report_id = 0;
 static uint8_t pending_report[8];
+_Static_assert(PH_TOUCH_REPORT_LEN <= sizeof(pending_report) && PH_GAMEPAD_REPORT_LEN <= sizeof(pending_report),
+               "every input report fits pending_report");
 static uint8_t pending_report_len = 0;
 static absolute_time_t pending_since;
 // Buttons of the last mouse report hids_device_send_input_report_for_id()
 // accepted on the current connection (keep-awake must not nudge over them).
 static uint8_t mouse_buttons_delivered = 0;
+// Likewise for the last accepted touch report (contact down or in range) and
+// gamepad report (any button, hat direction or stick off neutral).
+static bool touch_delivered = false;
+static bool gamepad_delivered = false;
 
 static char device_name[24];
 static uint8_t adv_data[31];
@@ -620,11 +639,19 @@ static void want_directed_reconnect(void) {
     directed_wanted = (adv_mode == ADV_RECONNECT);
 }
 
+static void end_epoch(void) {
+    conn_epoch = 0;
+    report_pending = false;
+}
+
 static void reset_connection_state(void) {
     con_handle = HCI_CON_HANDLE_INVALID;
     con_verified = false;
+    end_epoch();
     report_pending = false;
     mouse_buttons_delivered = 0;
+    touch_delivered = false;
+    gamepad_delivered = false;
     btstack_run_loop_remove_timer(&verify_timer);
 }
 
@@ -635,11 +662,14 @@ static void stop_pairing_timer(void) {
 static void note_verified_connection(void) {
     last_connected_ms = now_ms();
     connect_count++;
+    if (++epoch_counter == 0) epoch_counter = 1; // 0 means "no connection"
+    conn_epoch = epoch_counter;
 }
 
 // Disconnect if connected (advertising is re-applied on the disconnection
 // event); otherwise apply the advertising mode immediately.
 static void restart_link(void) {
+    end_epoch();
     if (con_handle != HCI_CON_HANDLE_INVALID) {
         gap_advertisements_enable(0);
         gap_disconnect(con_handle);
@@ -764,8 +794,16 @@ static uint16_t att_read_callback(hci_con_handle_t handle, uint16_t att_handle, 
     return 0;
 }
 
+static bool touch_report_held(const uint8_t *r) {
+    return (r[0] & 0x03) != 0; // tip switch or in range
+}
+
+static bool gamepad_report_active(const uint8_t *r) {
+    return r[0] || r[1] || (r[2] & 0x0F) != PH_GAMEPAD_HAT_CENTER || r[3] || r[4] || r[5] || r[6];
+}
+
 static void send_pending_report(hci_con_handle_t handle) {
-    if (!report_pending || handle != con_handle) return;
+    if (!report_pending || handle != con_handle || conn_epoch == 0) return;
     uint8_t status = hids_device_send_input_report_for_id(con_handle, pending_report_id, pending_report,
                                                           pending_report_len);
     // Only a report BTstack accepted changes what the host holds; a failed
@@ -773,7 +811,31 @@ static void send_pending_report(hci_con_handle_t handle) {
     if (status == ERROR_CODE_SUCCESS && pending_report_id == REPORT_ID_MOUSE) {
         mouse_buttons_delivered = pending_report[0];
     }
+    if (status == ERROR_CODE_SUCCESS && pending_report_id == REPORT_ID_TOUCH) {
+        touch_delivered = touch_report_held(pending_report);
+    }
+    if (status == ERROR_CODE_SUCCESS && pending_report_id == REPORT_ID_GAMEPAD) {
+        gamepad_delivered = gamepad_report_active(pending_report);
+    }
     report_pending = false;
+}
+
+// GATT Read of a Report characteristic value (HOGP Read Report; BTstack
+// answers with the report's descriptor size). Input reports read back as
+// released/neutral, the keyboard LED output as the host's last write, and
+// the touchscreen feature report as its Contact Count Maximum.
+static void get_report_callback(hci_con_handle_t handle, hid_report_type_t report_type, uint16_t report_id,
+                                uint16_t max_report_size, uint8_t *out_report) {
+    (void)handle;
+    if (max_report_size == 0) return;
+    memset(out_report, 0, max_report_size);
+    if (report_id == REPORT_ID_TOUCH && report_type == HID_REPORT_TYPE_FEATURE) {
+        out_report[0] = PH_TOUCH_CONTACT_MAX;
+    } else if (report_id == REPORT_ID_KEYBOARD && report_type == HID_REPORT_TYPE_OUTPUT) {
+        out_report[0] = kbd_leds;
+    } else if (report_id == REPORT_ID_GAMEPAD && report_type == HID_REPORT_TYPE_INPUT && max_report_size > 2) {
+        out_report[2] = PH_GAMEPAD_HAT_CENTER;
+    }
 }
 
 static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
@@ -899,6 +961,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
                         gap_delete_bonding((bd_addr_type_t)type, del);
                     }
                 }
+                end_epoch();
                 gap_disconnect(handle);
             }
             break;
@@ -962,6 +1025,7 @@ bool ble_hid_init(void) {
     sm_event_cb.callback = &packet_handler;
     sm_add_event_handler(&sm_event_cb);
     hids_device_register_packet_handler(packet_handler);
+    hids_device_register_get_report_callback(get_report_callback);
 
     btstack_run_loop_set_timer_handler(&pairing_timer, pairing_timeout_handler);
     btstack_run_loop_set_timer_handler(&verify_timer, verify_timeout_handler);
@@ -981,11 +1045,15 @@ bool ble_hid_enabled(void) {
 }
 
 bool ble_hid_is_connected(void) {
-    if (!ble_up) return false;
+    return ble_hid_connection_epoch() != 0;
+}
+
+uint32_t ble_hid_connection_epoch(void) {
+    if (!ble_up) return 0;
     ctx_lock();
-    bool r = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
+    uint32_t e = (con_handle != HCI_CON_HANDLE_INVALID && con_verified) ? conn_epoch : 0;
     ctx_unlock();
-    return r;
+    return e;
 }
 
 bool ble_hid_is_pairing(void) {
@@ -1109,6 +1177,7 @@ ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t time
     }
     if (r == BLE_HID_OK) {
         slot_rec_t *s = &store.slots[slot];
+        end_epoch();
         // Drop the link first so the old host's bond is not in use.
         if (con_handle != HCI_CON_HANDLE_INVALID) {
             gap_advertisements_enable(0);
@@ -1139,6 +1208,7 @@ ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t time
 ble_hid_result_t ble_hid_disconnect(void) {
     if (!ble_up) return BLE_HID_ERR_DISABLED;
     ctx_lock();
+    end_epoch();
     pairing = false;
     stop_pairing_timer();
     adv_mode = ADV_OFF;
@@ -1156,6 +1226,7 @@ ble_hid_result_t ble_hid_forget_slot(int slot) {
     ctx_lock();
     slot_rec_t *s = &store.slots[slot];
     if (slot == store.active_slot) {
+        end_epoch();
         pairing = false;
         stop_pairing_timer();
         adv_mode = ADV_OFF;
@@ -1175,7 +1246,7 @@ static bool submit_report(uint8_t report_id, const uint8_t *data, uint8_t len) {
     if (!ble_up) return false;
     bool ok = false;
     ctx_lock();
-    if (con_handle != HCI_CON_HANDLE_INVALID && con_verified) {
+    if (con_handle != HCI_CON_HANDLE_INVALID && con_verified && conn_epoch != 0) {
         if (report_pending && absolute_time_diff_us(pending_since, get_absolute_time()) > REPORT_STALE_MS * 1000) {
             report_pending = false; // can-send-now never arrived; drop the stale report
         }
@@ -1213,6 +1284,42 @@ bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int
 bool ble_hid_send_consumer(uint16_t usage) {
     uint8_t r[2] = {(uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8)};
     return submit_report(REPORT_ID_CONSUMER, r, sizeof(r));
+}
+
+bool ble_hid_send_touch(bool tip, bool in_range, uint8_t contact_id, uint16_t x, uint16_t y) {
+    uint8_t r[PH_TOUCH_REPORT_LEN];
+    ph_pack_touch(r, tip, in_range, contact_id, x, y);
+    return submit_report(REPORT_ID_TOUCH, r, sizeof(r));
+}
+
+bool ble_hid_send_gamepad(uint16_t buttons, uint8_t hat, int8_t lx, int8_t ly, int8_t rx, int8_t ry) {
+    uint8_t r[PH_GAMEPAD_REPORT_LEN];
+    ph_pack_gamepad(r, buttons, hat, lx, ly, rx, ry);
+    return submit_report(REPORT_ID_GAMEPAD, r, sizeof(r));
+}
+
+bool ble_hid_touch_held(void) {
+    if (!ble_up) return false;
+    ctx_lock();
+    bool held = false;
+    if (con_handle != HCI_CON_HANDLE_INVALID) {
+        held = touch_delivered ||
+               (report_pending && pending_report_id == REPORT_ID_TOUCH && touch_report_held(pending_report));
+    }
+    ctx_unlock();
+    return held;
+}
+
+bool ble_hid_gamepad_active(void) {
+    if (!ble_up) return false;
+    ctx_lock();
+    bool active = false;
+    if (con_handle != HCI_CON_HANDLE_INVALID) {
+        active = gamepad_delivered ||
+                 (report_pending && pending_report_id == REPORT_ID_GAMEPAD && gamepad_report_active(pending_report));
+    }
+    ctx_unlock();
+    return active;
 }
 
 uint8_t ble_hid_mouse_buttons_held(void) {

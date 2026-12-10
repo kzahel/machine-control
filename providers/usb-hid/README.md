@@ -8,29 +8,34 @@ names (`Pico-HID-<slot>`), and target IDs are unchanged.
 
 Status:
 
-- **Current** — firmware v0.1.0–v0.4.0 is hardware-verified: USB keyboard,
+- **Current** — firmware v0.1.0–v0.5.0 is hardware-verified: USB keyboard,
   relative/absolute mouse and Consumer Control, Wi-Fi/mDNS and the
   Bearer-authenticated HTTP API, the outbound `wss://` relay route
-  (`hidctl --via auto|lan|relay`), and BLE HID-over-GATT with six named,
-  flash-persisted host slots and per-command `transport` selection.
-- **Proposal** — v0.5.0 (milestone M6, see [`ROADMAP.md`](ROADMAP.md)) adds
-  directed BLE reconnect advertising and BLE health telemetry, software USB
-  detach (`hid usb on|off`), atomic batch sequences (`POST /batch`,
-  `hid batch`), expanded Consumer Control names, keep-awake
-  (`hid keepawake`), and a richer `hid doctor`. It builds for `pico2_w`
-  without warnings; `main.c` is exercised on the host through
+  (`hidctl --via auto|lan|relay`), BLE HID-over-GATT with six named,
+  flash-persisted host slots and per-command `transport` selection, and
+  (v0.5.0, milestone M6) directed BLE reconnect advertising, BLE health
+  telemetry, software USB detach, atomic batch sequences, expanded Consumer
+  Control names, keep-awake, and a richer `hid doctor`.
+- **Proposal** — v0.6.0 (milestone M7, see [`ROADMAP.md`](ROADMAP.md)) adds a
+  single-touch HID touchscreen digitizer and a standard HID gamepad on both
+  USB (interfaces 4 and 5) and BLE (Report IDs 4 and 5), with
+  `POST /touch/*`, `POST /gamepad/*`, matching batch ops, and
+  `hid touch` / `hid gamepad` (see
+  [Touchscreen and gamepad](#touchscreen-and-gamepad)). It builds for
+  `pico2_w` without warnings; `main.c` is exercised on the host through
   `tests/test_firmware_main_host.py`. It has not been flashed or verified on
   hardware yet.
 
 This is an **outer route**. A Raspberry Pi Pico 2 W plugs into the target's USB
-port as an ordinary keyboard, mouse, and consumer-control device. It joins
+port as an ordinary keyboard, mouse, consumer-control device, touchscreen,
+and gamepad. It joins
 2.4 GHz Wi-Fi and accepts authenticated HTTP/JSON commands from a controller.
 The target needs no software, network, or prior configuration. This suits
 initial bootstrap and recovery: BIOS/UEFI setup, OS installers, macOS Setup
 Assistant, Windows OOBE, and locked-down or freshly reset devices.
 
-The same dongle can also act as a Bluetooth LE keyboard, mouse, and remote
-for up to six paired hosts (TVs, phones, tablets, computers) and switch
+The same dongle can also act as a Bluetooth LE keyboard, mouse, remote,
+touchscreen, and gamepad for up to six paired hosts (TVs, phones, tablets, computers) and switch
 between them remotely. BLE needs a one-time pairing acceptance on each host
 and does not work in BIOS/UEFI or installers, so USB remains the bootstrap
 route.
@@ -53,11 +58,13 @@ Pico 2 W firmware  (C / Pico SDK + TinyUSB + lwIP, no RTOS)
    │  main loop drains the queue with per-event delays; each event carries a
    │  transport: usb, ble, or auto (USB when mounted, else the BLE host)
    ▼                                          ▼
-USB device: 4 HID interfaces, nothing else    BLE HOGP peripheral (BTstack on the CYW43439)
+USB device: 6 HID interfaces, nothing else    BLE HOGP peripheral (BTstack on the CYW43439)
    itf 0  Boot Keyboard     EP 0x81              Report ID 1  Keyboard (+ LED output)
    itf 1  Boot Rel. Mouse   EP 0x82              Report ID 2  Relative mouse (buttons, dx, dy, wheel, pan)
    itf 2  Absolute Mouse    EP 0x83              Report ID 3  Consumer Control (16-bit usage)
-   itf 3  Consumer Control  EP 0x84              + GAP, GATT, Battery (100 %), Device Information
+   itf 3  Consumer Control  EP 0x84              Report ID 4  Touchscreen (+ Contact Count Maximum feature)
+   itf 4  Touchscreen       EP 0x85              Report ID 5  Gamepad
+   itf 5  Gamepad           EP 0x86              + GAP, GATT, Battery (100 %), Device Information
    ▼                                             6 host slots, one Random Static address each
 target host (any OS, firmware setup,          ▼
 installer)                                    paired TV / phone / tablet / computer
@@ -95,6 +102,14 @@ Design choices:
   step's transport, and checks queue capacity before enqueueing anything, so
   a bad or oversized batch is rejected without partial input. `wait` steps
   hold the queue for exact firmware-timed gaps.
+- **Touch and gamepad.** The touchscreen (a single-contact HID digitizer)
+  and the gamepad are separate interfaces appended after interfaces 0..3 and
+  Report IDs 1..3, which are byte-for-byte unchanged, so BIOS/UEFI and macOS
+  keyboard recognition see the same boot keyboard and mouse. USB and BLE
+  share one descriptor and report packer (`firmware/hid_report_desc.h`). A
+  held touch contact or non-neutral gamepad state belongs to the transport
+  and link that received it; see
+  [Touchscreen and gamepad](#touchscreen-and-gamepad).
 - **Optional relay.** When `relay_url` is configured, the firmware keeps an
   outbound WebSocket to the relay (see [Relay client](#relay-client)), so the
   dongle is reachable from outside its LAN without inbound ports.
@@ -107,6 +122,7 @@ Files:
 | `firmware/relay_client.c`, `relay_client.h` | Outbound `wss://` relay client: DNS, TLS, WebSocket upgrade and framing, reconnect |
 | `firmware/mbedtls_config.h` | Lean Mbed TLS 3.6 configuration for the relay client |
 | `firmware/usb_descriptors.c` | Device, configuration, report, and string descriptors |
+| `firmware/hid_report_desc.h` | Touchscreen and gamepad report descriptors and report packers shared by USB and BLE |
 | `firmware/ble_hid.c`, `ble_hid.h` | BLE HOGP peripheral, six flash-persisted host slots, pairing/selection policy |
 | `firmware/ble_hid.gatt` | GATT profile (GAP, GATT, Battery, Device Information, HID); compiled to `ble_hid_db.h` |
 | `firmware/btstack_config.h` | BTstack configuration (LE peripheral, Secure Connections, CYW43 flow control) |
@@ -116,7 +132,8 @@ Files:
 | `scripts/hidctl.py`, `bin/hidctl` | Stdlib-only CLI client |
 | `tests/test_hidctl.py` | Client and build-script unit tests (loopback servers only, no real secrets) |
 | `tests/test_relay_client_host.py`, `tests/firmware_host/` | Host build of `relay_client.c` against stub lwIP, driven through ctypes |
-| `tests/test_firmware_main_host.py`, `tests/firmware_host/main_harness.c`, `main_stubs/` | Host build of `main.c` (batch, USB detach, keep-awake, consumer names, `/status`) against stub TinyUSB/lwIP/CYW43/BLE |
+| `tests/test_firmware_main_host.py`, `tests/firmware_host/main_harness.c`, `main_stubs/` | Host build of `main.c` (batch, touch, gamepad, USB detach, keep-awake, consumer names, `/status`, descriptors) against stub TinyUSB/lwIP/CYW43/BLE |
+| `tests/hid_desc_util.py` | Compiles the BLE report map with the host C compiler and parses HID report descriptors for the tests |
 | `ROADMAP.md` | Pico Hands feature backlog and milestone plan |
 | `relay/` | Node.js WebSocket/HTTP relay for off-LAN access; see [`relay/README.md`](relay/README.md) |
 
@@ -227,13 +244,15 @@ hold BOOTSEL while plugging the board in.
 
 `--dummy-build` uses placeholder values that include a relay URL, so the
 compile check builds and links the TLS and WebSocket code. The build prints
-the ELF's `text`/`data`/`bss` with `arm-none-eabi-size`. The v0.5.0 dummy
-build (relay, TLS, TinyUSB, and BTstack all linked) reports `text` 667,672
-and `bss` 105,280 bytes; the image is 663,580 bytes of flash (UF2 1,328,128
-bytes) and statically allocated RAM ends 111 KB into the 520 KB SRAM. The
-larger relay message buffer for 8 KB batches and the batch parser account
-for most of the 12 KB `bss` increase over v0.4.0 (`text` 655,464, `bss`
-93,496). Each LAN HTTP connection allocates its 12 KB request/response
+the ELF's `text`/`data`/`bss` with `arm-none-eabi-size`. The v0.6.0 dummy
+build (relay, TLS, TinyUSB, and BTstack all linked) reports `text` 682,408
+and `bss` 106,784 bytes; the image is 678,316 bytes of flash (UF2 1,357,312
+bytes) and statically allocated RAM ends about 112 KB into the 520 KB SRAM.
+Touch, gamepad, and their two USB interfaces add about 15 KB of `text` and
+1.5 KB of `bss` over v0.5.0 (`text` 667,672, `bss` 105,280). The larger
+relay message buffer for 8 KB batches and the batch parser accounted for
+most of the 12 KB `bss` increase from v0.4.0 to v0.5.0 (v0.4.0: `text`
+655,464, `bss` 93,496). Each LAN HTTP connection allocates its 12 KB request/response
 buffers from the heap while it is open. The v0.3.0 build was about 537 KB of
 `text`; BTstack and the CYW43439 Bluetooth firmware add about 118 KB. The 220 KB CYW43439 Wi-Fi firmware blob is part
 of `text`. A TLS connection also
@@ -281,10 +300,19 @@ servers accept TLS 1.2.
 The firmware is a BLE HID-over-GATT peripheral (HOGP) with one composite HID
 service: Report ID 1 keyboard (8 bytes, plus a 1-byte LED output report),
 Report ID 2 relative mouse (5 bytes: buttons, dx, dy, wheel, pan), and
-Report ID 3 consumer control (one 16-bit usage, 0x000..0x3FF). It also
-serves GAP (appearance: keyboard), GATT (database hash), a Battery Service
-fixed at 100 %, and Device Information with the same VID/PID as USB in the
-PnP ID. Absolute pointing is USB-only.
+Report ID 3 consumer control (one 16-bit usage, 0x000..0x3FF), Report ID 4
+touchscreen (7-byte input plus a 1-byte Contact Count Maximum feature report
+that reads 1), and Report ID 5 gamepad (7 bytes). It also serves GAP
+(appearance: keyboard), GATT (database hash), a Battery Service fixed at
+100 %, and Device Information with the same VID/PID as USB in the PnP ID.
+The absolute mouse is USB-only; the touchscreen works on both transports.
+
+v0.6.0 appends the three Report ID 4 and 5 characteristics after the HID
+Control Point, so every earlier attribute handle is unchanged, but the
+report map and the GATT database hash change. A host bonded under v0.5.0
+should re-read the database when it sees the new hash; if touch or gamepad
+input does nothing on such a host while keyboard input works, remove the
+device on the host and `ble pair` the slot again.
 
 Pairing uses LE Secure Connections with bonding and the `NoInputNoOutput`
 I/O capability ("Just Works"): the host shows a pair/connect prompt, and no
@@ -336,7 +364,7 @@ bound to another slot moves it: the other slot is marked unpaired.
 
 | Range | Use |
 | --- | --- |
-| `0x000000`.. | Firmware image (about 650 KB in v0.5.0) |
+| `0x000000`.. | Firmware image (about 680 KB in v0.6.0) |
 | `0x3FC000`-`0x3FCFFF` | BLE slot table: one 4 KB sector, `PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE` |
 | `0x3FD000`-`0x3FEFFF` | BTstack TLV flash bank (bonds), the SDK default `PICO_FLASH_BANK_STORAGE_OFFSET` |
 | `0x3FF000`-`0x3FFFFF` | Left free by the SDK for RP2350 erratum E10 |
@@ -359,8 +387,8 @@ connections since boot). `GET /ble/slots` carries the same values as
 `adv_mode`, `last_connected_ms`, `last_disconnect_reason`, and
 `connect_count`.
 
-The v0.5.0 changes leave the slot table format (magic, version 1, layout,
-CRC) untouched, so paired slots survive reflashing.
+The v0.5.0 and v0.6.0 changes leave the slot table format (magic, version
+1, layout, CRC) untouched, so paired slots survive reflashing.
 
 ## CLI (`bin/hidctl`)
 
@@ -397,7 +425,7 @@ the dongle as follows:
   is the same as `lan`.
 - **Transport:** `--transport auto|usb|ble`, then `$USB_HID_TRANSPORT`. When
   set, `type`, `key`, `consumer`, `release`, `move`, `click`, `scroll`,
-  `abs`, `drag`, `batch`, and `keepawake` send it as `"transport"`; otherwise the firmware uses
+  `abs`, `drag`, `batch`, `keepawake`, `touch`, and `gamepad` send it as `"transport"`; otherwise the firmware uses
   `auto` (USB when mounted, else the connected BLE host). The flag may also
   follow the subcommand (`hidctl type hi --transport ble`). `abs`, `drag`,
   and `click --x/--y` refuse `ble` before sending anything.
@@ -453,6 +481,12 @@ bin/hidctl usb on                                 # re-attach; the host re-enume
 bin/hidctl keepawake on --interval-s 120          # ±1 px nudge after 120 s idle; keepawake off
 bin/hidctl batch --file macro.json                # atomic sequence; also --json '...' or stdin
 bin/hidctl batch --dry-run --json '[{"op": "key", "key": "cmd+space"}]'   # print the normalized body
+bin/hidctl touch tap 0.5 0.5 --norm               # touchscreen tap (0..1 with --norm, or 0..32767)
+bin/hidctl touch swipe 0.5 0.8 0.5 0.2 --norm --duration-ms 300 --steps 16
+bin/hidctl touch down 1000 2000                   # then: touch move 1500 2000; touch up
+bin/hidctl gamepad press a                        # press, hold 100 ms, release; also dpad_up, start select
+bin/hidctl gamepad state --buttons lb --lx -127   # hold a whole state until changed or released
+bin/hidctl gamepad release                        # back to neutral
 bin/hidctl bootsel                                # reboot into the USB bootloader for reflashing
 bin/hidctl reboot
 
@@ -487,13 +521,21 @@ sending; `--dry-run` prints the result without contacting the dongle.
 | `op` | Fields (firmware) | `hidctl` conveniences | Events |
 | --- | --- | --- | --- |
 | `key` | `key` (keycode) or `keys` (≤6 keycodes), `modifiers`, `action` `tap`\|`down`\|`up`, `hold_ms` 4..2000 = 20 | `key: "cmd+space"`, `keys: ["ctrl", "c"]` | 2 (tap) or 1 |
-| `type` | `text` (≤512 US-ASCII), `delay_ms` 4..200 = 12 | — | 2 per character |
+| `type` | `text` (≤512 US-ASCII; ≤255 fit the queue), `delay_ms` 4..200 = 12 | — | 2 per character |
 | `mouse_move` | `dx`, `dy`, `wheel`, `pan` (±8128), `buttons`? | — | ±127 per report |
 | `mouse_click` | `button` mask 1..31 = 1, `count` 1..3, `hold_ms` 4..2000 = 25 | `button: "right"` | 2 per click |
 | `mouse_abs` | `x`, `y` 0..32767, `click`, `button`, `buttons`? (USB only) | `norm: true` with 0..1 coordinates, button names | 1, or 3 with `click` |
 | `mouse_scroll` | `dy` (wheel), `dx` (pan), ±127 | — | 1 |
 | `consumer` | `key` (name) or `usage` 1..0x3FF, `hold_ms` 4..2000 = 40 | `usage: "0x0223"` | 2 |
 | `wait` | `ms` 0..5000; all waits ≤ 30000 | — | 1 (0 for `ms: 0`) |
+| `touch_tap` | `x`, `y` 0..32767, `hold_ms` 1..5000 = 40 | `norm: true` with 0..1 coordinates | 2 |
+| `touch_down` | `x`, `y` | `norm` | 1 |
+| `touch_move` | `x`, `y` (409 without a contact down) | `norm` | 1 |
+| `touch_up` | `x`?, `y`? (default: last position) | `norm` | 1 |
+| `touch_swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` 20..5000 = 250, `steps` 2..40 = 12 | `norm` | `steps` + 2 |
+| `gamepad_state` | `buttons` 0..65535, `hat` 0..8, `lx` `ly` `rx` `ry` ±127; omitted fields neutral | button names, `dpad_*`, hat names | 1 |
+| `gamepad_press` | `buttons` and/or `hat` 0..7, `hold_ms` 1..5000 = 100 | button names, `dpad_*`, hat names | 2 |
+| `gamepad_release` | — | — | 1 |
 
 ```json
 {"transport": "usb", "steps": [
@@ -507,10 +549,18 @@ sending; `--dry-run` prints the result without contacting the dongle.
 The firmware rejects the whole batch with 400 (`"steps[N]: ..."` plus
 `"step": N`) for any invalid step, 409 when a step's transport has no
 connected host, and 429 (`events`, `free`) when the batch would not fit in
-the 511-event queue; nothing is enqueued in those cases. A `200` reply
+the 511-event queue; nothing is enqueued in those cases. `hidctl` computes
+the same expansion (the Events column) and refuses a batch of more than 511
+events, which no dongle could ever accept; `--dry-run` reports the count as
+`events`. Every object must use each field name once (also counting escaped
+spellings such as `"tr\u0061nsport"`) and only the fields listed for its
+`op` plus `op` and `transport`; anything else is a 400. A `200` reply
 (`steps`, `events`, `wait_ms`, `usb`, `ble`) means the whole batch was
 queued. Steps run in order with the same per-report timing as the single
-endpoints; `/kbd/release` still clears the queue mid-batch. Bodies of at
+endpoints; `/kbd/release` still clears the queue mid-batch (only the
+released transport's input when it names one). Touch contact
+and gamepad state carry from step to step and into later requests, so a
+batch may start with `touch_move` after an earlier `touch_down`. Bodies of at
 least 8 KB fit over both routes (LAN request buffer 10 KiB; relay default
 `MAX_BODY_BYTES` 9216); `hidctl` refuses bodies over 9216 bytes.
 
@@ -521,7 +571,10 @@ stays powered from the port and keeps serving Wi-Fi and BLE. It releases
 held keys, buttons, and consumer usages first, drops queued USB input, and
 makes `auto` choose BLE. USB requests then fail with 409 `usb disabled`.
 `hid usb on` reconnects; USB input is accepted again after the host
-re-enumerates. The setting is not persisted: every boot starts attached.
+re-enumerates. An `on` that arrives before the detach has finished still
+lets it complete (release reports, disconnect, a 50 ms pause) before the
+device re-attaches, so the host always sees a full unplug. The setting is
+not persisted: every boot starts attached.
 
 `hid keepawake on [--interval-s N] [--transport auto|usb|ble]` makes the
 dongle send a relative mouse move of +1 px and, 20 ms later, −1 px when no
@@ -533,6 +586,75 @@ button, do not count as activity for the idle timer or `events_sent`, and
 are counted in `keepawake_nudges`. Fields that are omitted keep their
 previous values; any `POST /keepawake` discards a nudge still queued under
 the previous settings. Keep-awake is off after every boot.
+
+### Touchscreen and gamepad
+
+**Touchscreen.** One contact (Contact Identifier 0) on a HID Digitizer
+Touch Screen, with absolute X and Y 0..32767 that the host maps to the
+whole screen. Unlike the absolute mouse it produces real touches: no
+cursor, pointer acceleration, or AssistiveTouch. `hid touch` takes
+coordinates like `hid abs`: integers 0..32767, or 0..1 fractions with
+`--norm`.
+
+- `tap X Y [--hold-ms 1..5000]` puts the contact down, holds it (default
+  40 ms), and lifts it.
+- `down X Y`, `move X Y`, `up [X Y]` drive a held contact. `move` without a
+  contact is 409 `no touch contact down`. `up` lifts at the last position
+  unless X Y are given, and is harmless when nothing is down.
+- `swipe X1 Y1 X2 Y2 [--duration-ms 20..5000] [--steps 2..40]` puts the
+  contact down at the start, sends `steps` (default 12) evenly interpolated
+  moves ending exactly at the end point, spaced so the last move arrives
+  `duration_ms` (default 250) after the down, and lifts 8 ms later. It costs
+  `steps` + 2 queue events and is refused whole with 429 when they do not
+  fit. `duration_ms` is a scheduling target: each report waits for the
+  transport's next polling opportunity (USB interrupt endpoints every 5 ms,
+  BLE once per connection interval, typically 15-30 ms), so a short or
+  many-step swipe can take longer, and moves closer together than the
+  polling interval are delivered no faster than it allows.
+
+**Gamepad.** 16 buttons, a hat switch, and two 8-bit sticks (X/Y left, Z/Rz
+right, -127..127; negative Y is up). Triggers are digital buttons.
+
+- `press BUTTON... [--hold-ms 1..5000]` adds the buttons and/or a d-pad
+  direction to the current state for `hold_ms` (default 100), then restores
+  that state.
+- `state [--buttons ...] [--hat ...] [--lx N] [--ly N] [--rx N] [--ry N]`
+  sets the whole state; omitted fields are neutral (no buttons, hat
+  centered, sticks 0). It stays until changed or released.
+- `release` returns to neutral.
+
+Button names map to HID buttons in Linux/Android evdev order: `a` 1, `b` 2,
+`c` 3, `x` 4, `y` 5, `z` 6, `lb`/`l1` 7, `rb`/`r1` 8, `lt`/`l2` 9,
+`rt`/`r2` 10, `select`/`back` 11, `start`/`menu` 12, `home`/`guide` 13, `l3`
+14, `r3` 15, and `btn1`..`btn16` for any button. `dpad_up`, `dpad_down`,
+`dpad_left`, and `dpad_right` set the hat; two of them make a diagonal.
+Hat values are 0..7 for N, NE, E, SE, S, SW, W, NW and 8 for centered (also
+`up`, `up_right`, ..., `center`). `--buttons` and batch `buttons` take names
+joined by `+` or `,`, or a `0xMASK`; a JSON integer is a mask, and a bare
+decimal string is refused as ambiguous.
+
+**Which transport holds it.** A held contact or non-neutral gamepad state
+belongs to the transport and link that received it. While it is held,
+`auto` requests for that device go to the same transport, and a request
+for the other transport gets 409 (`touch contact held on ble (release it
+there first)`). A USB detach, BLE disconnect, or slot change ends it,
+because the host drops the device's state with the link. `hid release`
+(`/kbd/release`) lifts the contact at the last position the host saw and
+returns the gamepad to neutral on the transports it releases, and
+`hid usb off` does the same before detaching. Keep-awake skips its nudges
+while a contact is down. `/status` reports `touch_down` and
+`gamepad_active`.
+
+Host support is not yet verified on hardware. Android, ChromeOS, Linux, and
+Windows have native HID touchscreen and generic HID gamepad drivers.
+For Windows' touchscreen profile the USB touchscreen interface declares
+Report IDs (input 1, Contact Count Maximum feature 2, answered through
+`GET_REPORT`) and both transports' descriptors give X and Y a physical
+extent (0..3000 in 0.1 mm units); over BLE the touchscreen input and
+feature reports both use Report ID 4. Windows games that use only XInput do not see a
+generic HID gamepad. Apple's GameController framework on macOS, iOS, and
+tvOS accepts only supported controller models, and iOS/iPadOS may not
+accept an external HID touchscreen at all.
 
 ### Through the common CLI
 
@@ -561,6 +683,8 @@ bin/machine-control --registry /path/to/registry.json --target dongle-1 hid key 
 bin/machine-control --target dongle-1 hid usb off
 bin/machine-control --target dongle-1 hid batch --file macro.json
 bin/machine-control --target dongle-1 hid keepawake on --interval-s 120
+bin/machine-control --target dongle-1 hid touch tap 0.5 0.5 --norm
+bin/machine-control --target dongle-1 hid gamepad press a
 ```
 
 `doctor` makes these read-only checks and prints one JSON object:
@@ -582,7 +706,8 @@ bin/machine-control --target dongle-1 hid keepawake on --interval-s 120
   `ble_pairing`, and `ble_state`; with 0.5.0, `usb_enabled`, `ble_adv_mode`,
   `ble_connect_count`, `ble_last_connected_ms`, `ble_last_disconnect_reason`,
   `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, and
-  `keepawake_nudges`. `checks.health.route` says whether `lan` or `relay`
+  `keepawake_nudges`; with 0.6.0, `touch_down` and `gamepad_active`.
+  `checks.health.route` says whether `lan` or `relay`
   answered.
 - `checks.relay`: `{"ok": true, "relay_configured": false}` without a
   relay. Otherwise `relay_configured`, `relay_url`, `device_id`,
@@ -601,7 +726,8 @@ the active BLE slot. With 0.5.0 firmware the report also has top-level
 `last_disconnect_reason_name` for common HCI codes). `diagnostics` is a list
 of plain-language notes: USB detached or not mounted, a suspended host, BLE
 pairing or advertising without a connected host and the last disconnect
-reason, keep-awake being on, or firmware older than 0.5.0. If the dongle cannot be
+reason, keep-awake being on, a held touch contact or active gamepad, or
+firmware older than 0.5.0 or 0.6.0. If the dongle cannot be
 resolved, for example when several are registered and none is selected,
 `doctor` prints `{"ok": false, "error": ...}`. In every failure case it exits
 1.
@@ -619,7 +745,8 @@ in constant time. Errors use `{"ok": false, "error": "..."}` with status 400
 (bad request), 401 (unauthorized), 404, 409 (the requested transport or slot
 is not available: `usb not mounted`, `ble not connected`, `no hid transport
 ...`, `usb disabled ...`, `slot not paired`, `name already used by another
-slot`), 413 (LAN request over 10 KiB including headers), 429 (queue full), or
+slot`, `no touch contact down`, `touch contact held on <transport>`,
+`gamepad state held on <transport>`), 413 (LAN request over 10 KiB including headers), 429 (queue full), or
 503 (`ble unavailable`).
 
 Input endpoints accept an optional `"transport": "auto" | "usb" | "ble"`.
@@ -629,7 +756,13 @@ response names it (`"transport": "usb"`). If the chosen route has no
 connected host, the request fails with 409 instead of being queued (0.3.0
 accepted and silently dropped input while USB was unmounted).
 `/kbd/release` with `auto` releases on every connected transport and never
-fails for lack of one. `/mouse/abs` and `/mouse/click` with `x`/`y` are
+fails for lack of one. With `usb` or `ble` it drops only that transport's
+queued input (input queued for the other transport still runs) and falls
+back to releasing everywhere only if the other transport's queued input
+leaves no room for the release reports. Input dropped by a release never
+fires later, even an event the main loop had already taken from the queue,
+and BLE input queued for one connection is never sent after a slot switch,
+pairing, disconnect, or reconnect. `/mouse/abs` and `/mouse/click` with `x`/`y` are
 USB-only: `"transport": "ble"` gets 400 `absolute mouse requires usb
 transport`.
 A `200` response means the event was **queued**, not that the target acted on
@@ -638,16 +771,24 @@ it. Check the effect with a separate observation route.
 | Method & path | Body | Effect |
 | --- | --- | --- |
 | `GET /health` | — | `{"ok", "hostname", "version", "usb_mounted"}`; no auth |
-| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `usb_enabled`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error`, `ble_enabled`, `ble_connected`, `ble_slot`, `ble_pairing`, `ble_state`, `ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`, `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, `keepawake_nudges`. `usb_mounted` is false while USB is software-detached |
+| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `usb_enabled`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error`, `ble_enabled`, `ble_connected`, `ble_slot`, `ble_pairing`, `ble_state`, `ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`, `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, `keepawake_nudges`, `touch_down`, `gamepad_active`. `usb_mounted` is false while USB is software-detached |
 | `POST /kbd/type` | `{"text": str ≤239, "delay_ms": 4..200 = 12}` | US-ASCII press/release per character; returns `chars`; non-ASCII skipped |
 | `POST /kbd/key` | `{"modifiers": u8, "keys": [≤6 usages], "action": "tap"\|"down"\|"up", "hold_ms": 4..2000 = 20}` | Boot keyboard report |
-| `POST /kbd/release` | `{"transport"?}` | Clears the queue; sends keyboard, mouse-button, and consumer (`0x0000`) releases; returns `usb`/`ble` booleans for where they went |
+| `POST /kbd/release` | `{"transport"?}` | Clears the queue (only the named transport's input with `usb`/`ble`); sends keyboard, mouse-button, and consumer (`0x0000`) releases, plus an absolute-pointer button, touch lift, and gamepad neutral where those are held; returns `usb`/`ble` booleans for where they went |
 | `POST /consumer/key` | `{"usage": 1..0x3FF}` or `{"key": "vol_up"}`, `"hold_ms": 4..2000 = 40` | Consumer usage press, hold, release (`0x0000`); returns `usage` |
 | `POST /mouse/move` | `{"dx", "dy", "wheel", "pan", "buttons"?}` | Relative; large deltas split into ±127 steps (≤64); returns `steps` |
 | `POST /mouse/abs` | `{"x": 0..32767, "y": 0..32767, "buttons"?, "wheel"?, "pan"?}` | Absolute pointer; `buttons` updates held-button state |
 | `POST /mouse/click` | `{"button": mask = 1, "count": 1..3, "x"?, "y"?}` | Click; with x and y, moves the absolute pointer first |
 | `POST /mouse/scroll` | `{"wheel": ±127, "pan": ±127}` | Relative wheel/pan |
 | `POST /batch` | `{"transport"?, "steps": [≤64 steps]}` | Validates everything, then queues the whole sequence (see [Batch sequences](#batch-sequences)); returns `steps`, `events`, `wait_ms`, `usb`, `ble` |
+| `POST /touch/tap` | `{"x", "y": 0..32767, "hold_ms": 1..5000 = 40}` | Touch down, hold, lift |
+| `POST /touch/down` | `{"x", "y"}` | Puts the contact down (or moves it if already down) |
+| `POST /touch/move` | `{"x", "y"}` | Moves the held contact; 409 without one |
+| `POST /touch/up` | `{"x"?, "y"?}` | Lifts the contact, by default at its last position |
+| `POST /touch/swipe` | `{"x1", "y1", "x2", "y2", "duration_ms": 20..5000 = 250, "steps": 2..40 = 12}` | Down, interpolated moves, lift; 429 (`events`, `free`) if it does not fit |
+| `POST /gamepad/state` | `{"buttons"?: 0..65535, "hat"?: 0..8, "lx"?, "ly"?, "rx"?, "ry"?: ±127}` | Sets the whole state; omitted fields neutral |
+| `POST /gamepad/press` | `{"buttons"?, "hat"?: 0..7, "hold_ms": 1..5000 = 100}` | Adds buttons/hat for `hold_ms`, then restores the state |
+| `POST /gamepad/release` | `{}` | Neutral (no buttons, hat 8, sticks 0) |
 | `POST /usb/enable` | `{"enabled": bool}` | Software attach/detach of the USB device; returns `usb_enabled` and `dropped` (queued USB events removed) |
 | `POST /keepawake` | `{"enabled": bool, "interval_s"?: 5..3600, "transport"?}` | Keep-awake nudges; returns the `keepawake_*` fields |
 | `GET /ble/slots` | — | `{"ok", "enabled", "active_slot", "connected", "pairing", "pairing_remaining_s", "state", "error", "adv_mode", "last_connected_ms", "last_disconnect_reason", "connect_count", "slots": [{"slot", "name", "paired", "active", "addr"}]}`; `addr` is the slot's own BLE address, never the host's |
@@ -661,6 +802,11 @@ it. Check the effect with a separate observation route.
 Button mask: `1` left, `2` right, `4` middle, `8` back, `16` forward. The
 modifier byte uses the standard boot-keyboard bits (`0x01` LCtrl, `0x02`
 LShift, `0x04` LAlt, `0x08` LGUI, `0x10`–`0x80` right-hand modifiers).
+
+The touch and gamepad endpoints run the same validation as their batch ops
+(errors without the `steps[N]: ` prefix) and reply `{"ok", "events",
+"transport", ...}` with the resulting state: `down`, `x`, `y` for touch, and
+`buttons`, `hat`, `lx`, `ly`, `rx`, `ry` for the gamepad.
 
 ## LED patterns
 
@@ -743,12 +889,12 @@ providers/usb-hid/scripts/build-and-flash.py --dummy-build --clean
 (cd providers/usb-hid/relay && npm ci && npm test)
 ```
 
-`FirmwareBleConfigTests` parses the BLE report map in `ble_hid.c` and checks
-the report sizes, the GATT report references and encryption flags, and the
-slot-sector placement. `test_cli_wiring.py` runs `bin/machine-control hid`
+`FirmwareBleConfigTests` compiles the BLE report map from `ble_hid.c` (via
+`tests/hid_desc_util.py`) and checks the report sizes, the GATT report
+references and encryption flags, and the slot-sector placement. `test_cli_wiring.py` runs `bin/machine-control hid`
 against a temporary registry and a loopback server to check `--help`,
-`list`, `--target` to `--dongle` forwarding, and the `usb`, `batch`, and
-`keepawake` requests. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
+`list`, `--target` to `--dongle` forwarding, and the `usb`, `batch`,
+`keepawake`, `touch`, and `gamepad` requests. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
 `firmware/relay_client.c` with the host C compiler, stub lwIP/Pico headers,
 and the SDK's Mbed TLS SHA-1/base64 sources; it is skipped when no compiler
 or Pico SDK is found. `test_firmware_main_host.py` compiles the real
@@ -756,6 +902,10 @@ or Pico SDK is found. `test_firmware_main_host.py` compiles the real
 compiler is needed) and drives `dispatch_api_request()` and the main-loop
 tasks with a fake clock and fake USB/BLE hosts: batch validation and
 atomicity, queue capacity, wait timing, per-step transports, USB detach and
-re-attach, keep-awake timing, consumer names, and the `/status` fields. The
+re-attach, keep-awake timing, consumer names, the `/status` fields, touch
+taps and swipe interpolation, gamepad state and presses, transport pinning
+and release of held touch/gamepad state, and the touchscreen and gamepad
+descriptors (USB descriptors, the BLE report map with Report IDs 1..3
+byte-identical to v0.5.0, and the USB interface layout). The
 firmware compile check requires the toolchain above and is not part of
 `bin/check`.
