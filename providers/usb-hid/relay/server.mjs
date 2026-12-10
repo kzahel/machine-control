@@ -25,7 +25,7 @@ const MAX_DRAIN_BYTES = 1024 * 1024;
 const LIMITS = {
   requestTimeoutMs: { min: 1, max: 30000, default: 5000 },
   pingIntervalMs: { min: 10, max: 600000, default: 25000 },
-  maxBodyBytes: { min: 1, max: 65536, default: 4096 },
+  maxBodyBytes: { min: 1, max: 65536, default: 9216 },
   maxInflightPerDevice: { min: 1, max: 1024, default: 16 },
 };
 

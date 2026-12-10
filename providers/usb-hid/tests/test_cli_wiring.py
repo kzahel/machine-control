@@ -35,11 +35,17 @@ class StatusServer:
 
     def __init__(self) -> None:
         self.auth: list[str | None] = []
+        self.posts: list[tuple[str, dict]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                outer.posts.append((self.path, json.loads(self.rfile.read(length) or b"{}")))
+                self.do_GET()
 
             def do_GET(self):
                 outer.auth.append(self.headers.get("Authorization"))
@@ -137,6 +143,40 @@ class CliWiringTests(unittest.TestCase):
         res = self.run_cli("--registry", str(self.registry), "--target", "missing", "hid", "status")
         self.assertEqual(res.returncode, 1)
         self.assertIn("'missing' not found", res.stderr)
+        self.assertEqual(self.server.auth, [])
+
+    def test_hid_help_lists_pico_hands_m6_commands(self) -> None:
+        res = self.run_cli("hid", "--help")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Pico Hands", res.stdout)
+        for cmd in ("usb", "batch", "keepawake"):
+            self.assertIn(cmd, res.stdout)
+
+    def test_usb_keepawake_and_batch_forwarded(self) -> None:
+        base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")
+        res = self.run_cli(*base, "usb", "off")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self.run_cli(*base, "keepawake", "on", "--interval-s", "120", "--transport", "ble")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self.run_cli(*base, "batch", "--json", '[{"op": "key", "key": "enter"}, {"op": "wait", "ms": 50}]')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.server.posts, [
+            ("/usb/enable", {"enabled": False}),
+            ("/keepawake", {"enabled": True, "interval_s": 120, "transport": "ble"}),
+            ("/batch", {"steps": [{"op": "key", "modifiers": 0, "keys": [0x28]}, {"op": "wait", "ms": 50}]}),
+        ])
+        self.assertEqual(self.server.auth, [f"Bearer {FAKE_TOKEN_A}"] * 3)
+        self.assertNotIn(FAKE_TOKEN_A, res.stdout + res.stderr)
+
+    def test_batch_dry_run_and_invalid_batch_send_nothing(self) -> None:
+        res = self.run_cli("hid", "batch", "--dry-run", "--json", '{"steps": [{"op": "consumer", "key": "mute"}]}')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["request"]["body"],
+                         {"steps": [{"op": "consumer", "usage": 0xE2}]})
+        res = self.run_cli("--registry", str(self.registry), "--target", "dongle-a", "hid",
+                           "batch", "--json", '[{"op": "wait", "ms": 9999}]')
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("wait ms must be an integer 0-5000", res.stderr)
         self.assertEqual(self.server.auth, [])
 
     def test_ambiguous_without_target(self) -> None:

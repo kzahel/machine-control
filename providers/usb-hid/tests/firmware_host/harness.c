@@ -128,7 +128,7 @@ u8_t pbuf_free(struct pbuf *p) { (void)p; return 1; }
 //--------------------------------------------------------------------+
 static char last_method[16];
 static char last_path[256];
-static char last_body[4096];
+static char last_body[16384];
 static int last_auth = -1;
 static int dispatch_count = 0;
 

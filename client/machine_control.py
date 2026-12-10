@@ -4252,7 +4252,7 @@ Commands:
   ios system-logs start|collect    Bounded physical-iOS os_log capture
   ios crashes list|collect         Inventory and copy crash reports
   ios snapshot|press|fill|home     Typed physical-iOS XCTest operations
-  hid [HIDCTL OPTIONS] COMMAND ... Outer hardware USB/BLE HID dongle route
+  hid [HIDCTL OPTIONS] COMMAND ... Pico Hands outer USB/BLE HID dongle route
                                     (providers/usb-hid hidctl; hid --help).
                                     --target ALIAS selects --dongle ALIAS;
                                     --registry PATH is passed through

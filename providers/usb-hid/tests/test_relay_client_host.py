@@ -322,10 +322,21 @@ class RelayClientHostTests(unittest.TestCase):
         self.assertEqual(frames[0], (True, 0xA, b"pp"))
         self.assertEqual(json.loads(frames[1][2])["id"], "frag")
 
+    def test_8kb_batch_body_passes_intact(self) -> None:
+        self.h.connect()
+        steps = [{"op": "type", "text": "z" * 100, "delay_ms": 4} for _ in range(64)]
+        body = {"transport": "auto", "steps": steps}
+        raw = json.dumps(body, separators=(",", ":"))
+        self.assertGreaterEqual(len(raw), 8192)
+        replies = self.h.request({"id": "batch", "method": "POST", "path": "/batch", "body": body}, chunk=1460)
+        self.assertEqual(replies[0]["status"], 200)
+        self.assertEqual(replies[0]["body"]["body_len"], len(raw))
+        self.assertEqual(json.loads(self.lib.t_last_body()), body)
+
     def test_oversized_message_replies_413_and_stays_connected(self) -> None:
         self.h.connect()
         replies = self.h.request({"id": "huge", "method": "POST", "path": "/kbd/type",
-                                  "body": {"text": "y" * 3000}})
+                                  "body": {"text": "y" * 11000}})
         self.assertEqual(replies, [{"id": "huge", "status": 413,
                                     "body": {"ok": False, "error": "request too large"}}])
         self.assertEqual(self.lib.t_dispatch_count(), 0)

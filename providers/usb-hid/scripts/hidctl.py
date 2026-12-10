@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""CLI client for the Pico 2 W Wireless USB HID Dongle.
+"""CLI client for Pico Hands, the Pico 2 W wireless USB + BLE HID dongle.
+
+Pico Hands (``providers/usb-hid``) gives agents physical-layer keyboard,
+mouse, and remote-control input over the LAN or an outbound relay. The
+command names (``hidctl``, ``bin/machine-control hid``), registry platform
+(``usb-hid``), and environment variables are unchanged from earlier releases.
 
 Dongles are resolved from a private testbed registry (entries whose
 ``machine_control.platform`` is ``usb-hid``) plus a local secrets file that
@@ -23,6 +28,9 @@ the dongle is mounted on a USB host, otherwise to the BLE host connected on
 the active slot; ``usb`` or ``ble`` force one. Absolute pointer commands
 (``abs``, ``drag``, ``click --x/--y``) exist only on USB. ``ble`` subcommands
 manage the six named BLE host slots (pair, select, disconnect, forget).
+``usb on|off`` attaches or software-detaches the USB HID device (``auto``
+then routes to BLE). ``batch`` sends an ordered, atomically validated
+sequence of steps in one request; ``keepawake`` enables a subtle idle nudge.
 
 Routes (``--via``): ``lan`` talks to the dongle's HTTP API directly; ``relay``
 goes through ``<relay_url>/d/<device_id>/...``; ``auto`` (default) tries the
@@ -101,21 +109,28 @@ KEYCODES = {
     "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52,
 }
 
-# USB HID Consumer page (0x0C) usages.
+# USB HID Consumer page (0x0C) usages. The firmware accepts the same names
+# ({"key": "vol_up"}) and keeps an identical table (checked by tests).
 CONSUMER_USAGES = {
     "power": 0x0030,
+    "sleep": 0x0032,
     "menu": 0x0040,
     "menu_pick": 0x0041,
     "menu_up": 0x0042,
     "menu_down": 0x0043,
     "menu_left": 0x0044,
     "menu_right": 0x0045,
+    "captions": 0x0061,
+    "brightness_up": 0x006F,
+    "brightness_down": 0x0070,
     "next": 0x00B5,
     "prev": 0x00B6,
+    "stop": 0x00B7,
     "play_pause": 0x00CD,
     "mute": 0x00E2,
     "vol_up": 0x00E9,
     "vol_down": 0x00EA,
+    "search": 0x0221,
     "home": 0x0223,
     "back": 0x0224,
 }
@@ -125,6 +140,21 @@ CONSUMER_USAGE_MAX = 0x03FF
 BUTTONS = {"left": 1, "right": 2, "middle": 4, "back": 8, "forward": 16}
 DRAG_BUTTONS = ("left", "right", "middle")
 
+# POST /batch limits (must match firmware/main.c).
+BATCH_MAX_STEPS = 64
+BATCH_WAIT_MAX_MS = 5000
+BATCH_TOTAL_WAIT_MAX_MS = 30000
+BATCH_TEXT_MAX = 512
+# Largest serialized step object the firmware copies out (BATCH_STEP_MAX - 1).
+BATCH_STEP_MAX_BYTES = 1023
+# Request body cap: the relay's default MAX_BODY_BYTES; the firmware accepts
+# slightly more over the LAN.
+BATCH_MAX_BYTES = 9216
+BATCH_OPS = ("key", "type", "mouse_move", "mouse_click", "mouse_abs", "mouse_scroll", "consumer", "wait")
+
+KEEPAWAKE_INTERVAL_MIN = 5
+KEEPAWAKE_INTERVAL_MAX = 3600
+
 
 class HidctlError(Exception):
     """A user-facing error; the message never contains secret values."""
@@ -133,7 +163,7 @@ class HidctlError(Exception):
 # --------------------------------------------------------------------------
 # Parsing helpers
 # --------------------------------------------------------------------------
-def parse_combo(combo: str) -> tuple[int, list[int]]:
+def _combo_parts(combo: str) -> tuple[int, list[int]]:
     mods = 0
     keys: list[int] = []
     for raw in combo.split("+"):
@@ -144,10 +174,15 @@ def parse_combo(combo: str) -> tuple[int, list[int]]:
             mods |= MODIFIERS[part]
         elif part in KEYCODES:
             keys.append(KEYCODES[part])
-        elif part.startswith("0x"):
-            keys.append(int(part, 16) & 0xFF)
+        elif re.fullmatch(r"0x[0-9a-f]{1,2}", part):
+            keys.append(int(part, 16))
         else:
             raise ValueError(f"Unknown key or modifier: {raw!r}")
+    return mods, keys
+
+
+def parse_combo(combo: str) -> tuple[int, list[int]]:
+    mods, keys = _combo_parts(combo)
     return mods, keys[:6]
 
 
@@ -215,6 +250,288 @@ def drag_sequence(x1: int, y1: int, x2: int, y2: int, button_mask: int, steps: i
         })
     seq.append({"x": x2, "y": y2, "buttons": 0})
     return seq
+
+
+def _button_mask(value, where: str, lo: int = 1) -> int:
+    if isinstance(value, str):
+        if value.lower() not in BUTTONS:
+            raise ValueError(f"{where}: unknown button {value!r} (use {', '.join(BUTTONS)} or a mask {lo}-31)")
+        return BUTTONS[value.lower()]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{where}: button must be a name or an integer mask")
+    if not lo <= value <= 31:
+        raise ValueError(f"{where}: button mask {value} out of range ({lo}-31)")
+    return value
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _batch_int(step: dict, key: str, lo: int, hi: int, where: str) -> None:
+    """Checks an optional integer field in place (absent is fine)."""
+    if key in step:
+        value = step[key]
+        if not _is_int(value) or not lo <= value <= hi:
+            raise ValueError(f"{where}: {key} must be an integer {lo}..{hi}, got {value!r}")
+
+
+def _batch_transport(step: dict, where: str) -> None:
+    if "transport" in step and (not isinstance(step["transport"], str)
+                                or step["transport"] not in TRANSPORT_CHOICES):
+        raise ValueError(f"{where}: transport must be one of {', '.join(TRANSPORT_CHOICES)}")
+
+
+# Fields each POST /batch op accepts (firmware/main.c batch_step_*), plus
+# hidctl-only conveniences that normalize_batch() translates away ("norm").
+BATCH_MOVE_MAX = 127 * 64
+BATCH_FIELDS = {
+    "key": {"key", "keys", "modifiers", "hold_ms", "action"},
+    "type": {"text", "delay_ms"},
+    "mouse_move": {"dx", "dy", "wheel", "pan", "buttons"},
+    "mouse_click": {"button", "count", "hold_ms"},
+    "mouse_abs": {"x", "y", "button", "buttons", "click", "norm"},
+    "mouse_scroll": {"dy", "dx", "wheel", "pan"},
+    "consumer": {"usage", "key", "hold_ms"},
+    "wait": {"ms"},
+}
+
+
+def _normalize_key_step(step: dict, where: str) -> None:
+    if "key" in step and "keys" in step:
+        raise ValueError(f"{where}: use key or keys, not both")
+    _batch_int(step, "modifiers", 0, 255, where)
+    _batch_int(step, "hold_ms", 4, 2000, where)
+    action = step.get("action", "tap")
+    if action not in ("tap", "down", "up") or not isinstance(action, str):
+        raise ValueError(f"{where}: action must be tap, down or up")
+    mods = step.get("modifiers", 0)
+    keys: list[int] | None = None
+    translated = False  # key names were turned into modifiers + keycodes
+    if "key" in step:
+        key = step["key"]
+        if isinstance(key, str):
+            try:
+                combo_mods, keys = _combo_parts(key)
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from None
+            mods |= combo_mods
+            translated = True
+            step.pop("key")
+        elif not _is_int(key) or not 0 <= key <= 255:
+            raise ValueError(f"{where}: key must be a key combo string or a keycode 0..255")
+    elif "keys" in step:
+        raw = step["keys"]
+        if not isinstance(raw, list):
+            raise ValueError(f"{where}: keys must be a list of key names or keycodes")
+        if any(isinstance(k, str) for k in raw):
+            if not all(isinstance(k, str) for k in raw):
+                raise ValueError(f"{where}: keys must be all key names or all keycodes")
+            try:
+                combo_mods, keys = _combo_parts("+".join(raw))
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from None
+            mods |= combo_mods
+            translated = True
+        else:
+            if not all(_is_int(k) and 0 <= k <= 255 for k in raw):
+                raise ValueError(f"{where}: keys must be keycodes 0..255")
+            keys = list(raw)
+    if keys is not None:
+        if len(keys) > 6:
+            raise ValueError(f"{where}: at most 6 keys per step (got {len(keys)})")
+        if keys:
+            step["keys"] = keys
+        else:
+            step.pop("keys", None)
+    if translated:
+        step["modifiers"] = mods
+    if action != "up" and "key" not in step and not step.get("keys") and not mods:
+        raise ValueError(f"{where}: key step needs key, keys or modifiers")
+
+
+def _normalize_abs_step(step: dict, where: str, batch_transport) -> None:
+    transport = step.get("transport", batch_transport)
+    if transport == "ble":
+        raise ValueError(f"{where}: mouse_abs needs the absolute pointer, which only exists on USB")
+    norm = step.pop("norm", False)
+    if not isinstance(norm, bool):
+        raise ValueError(f"{where}: norm must be true or false")
+    for axis in ("x", "y"):
+        if axis not in step:
+            continue
+        value = step[axis]
+        if norm:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise ValueError(f"{where}: {axis} must be a number 0..1 with norm, got {value!r}")
+            step[axis] = to_abs_coord(float(value), True)
+        elif not _is_int(value) or not 0 <= value <= ABS_MAX:
+            raise ValueError(f"{where}: {axis} must be an integer 0..{ABS_MAX} "
+                             f"(or a 0..1 fraction with norm), got {value!r}")
+    if "button" in step:
+        step["button"] = _button_mask(step["button"], where)
+    if "buttons" in step:
+        step["buttons"] = _button_mask(step["buttons"], where, lo=0)
+    if "click" in step and not isinstance(step["click"], bool):
+        raise ValueError(f"{where}: click must be true or false")
+
+
+def _normalize_consumer_step(step: dict, where: str) -> None:
+    if "key" in step and "usage" in step:
+        raise ValueError(f"{where}: use usage or key, not both")
+    _batch_int(step, "hold_ms", 4, 2000, where)
+    if "key" in step:
+        value = step.pop("key")
+        if not isinstance(value, str):
+            raise ValueError(f"{where}: key must be a consumer key name")
+    elif "usage" in step:
+        value = step["usage"]
+    else:
+        raise ValueError(f"{where}: consumer step needs usage or key")
+    if isinstance(value, str):
+        try:
+            step["usage"] = parse_consumer(value)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+    elif not _is_int(value) or not 1 <= value <= CONSUMER_USAGE_MAX:
+        raise ValueError(f"{where}: usage must be a name or an integer 1..0x{CONSUMER_USAGE_MAX:04X}")
+
+
+def _normalize_step(raw, where: str, batch_transport) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: step must be an object")
+    step = dict(raw)
+    op = step.get("op")
+    if not isinstance(op, str) or op not in BATCH_OPS:
+        raise ValueError(f"{where}: op must be one of {', '.join(BATCH_OPS)}")
+    unknown = set(step) - BATCH_FIELDS[op] - {"op", "transport"}
+    if unknown:
+        raise ValueError(f"{where}: unknown field(s) for {op}: {', '.join(sorted(map(str, unknown)))}")
+    _batch_transport(step, where)
+    if op == "key":
+        _normalize_key_step(step, where)
+    elif op == "type":
+        text = step.get("text")
+        if not isinstance(text, str):
+            raise ValueError(f"{where}: type needs a text string")
+        if len(text) > BATCH_TEXT_MAX:
+            raise ValueError(f"{where}: text longer than {BATCH_TEXT_MAX} characters")
+        if any(ord(c) > 0x7E or (ord(c) < 0x20 and c not in "\b\t\n\r") for c in text):
+            raise ValueError(f"{where}: text must be printable US-ASCII (plus \\b \\t \\n \\r)")
+        _batch_int(step, "delay_ms", 4, 200, where)
+    elif op == "mouse_move":
+        for key in ("dx", "dy", "wheel", "pan"):
+            _batch_int(step, key, -BATCH_MOVE_MAX, BATCH_MOVE_MAX, where)
+        if "buttons" in step:
+            step["buttons"] = _button_mask(step["buttons"], where, lo=0)
+    elif op == "mouse_click":
+        if "button" in step:
+            step["button"] = _button_mask(step["button"], where)
+        _batch_int(step, "count", 1, 3, where)
+        _batch_int(step, "hold_ms", 4, 2000, where)
+    elif op == "mouse_abs":
+        _normalize_abs_step(step, where, batch_transport)
+    elif op == "mouse_scroll":
+        if "dy" in step and "wheel" in step:
+            raise ValueError(f"{where}: use dy or wheel, not both")
+        if "dx" in step and "pan" in step:
+            raise ValueError(f"{where}: use dx or pan, not both")
+        for key in ("dy", "dx", "wheel", "pan"):
+            _batch_int(step, key, -127, 127, where)
+    elif op == "consumer":
+        _normalize_consumer_step(step, where)
+    elif op == "wait":
+        ms = step.get("ms")
+        if not _is_int(ms) or not 0 <= ms <= BATCH_WAIT_MAX_MS:
+            raise ValueError(f"{where}: wait ms must be an integer 0-{BATCH_WAIT_MAX_MS}")
+    return step
+
+
+def normalize_batch(data, transport: str | None = None) -> dict:
+    """Validate a batch and translate hidctl conveniences into the firmware's
+    POST /batch body. Raises ValueError without sending anything.
+
+    Accepts ``{"transport": ..., "steps": [...]}`` or a bare list of steps.
+    Conveniences: ``key`` as a combo string ("cmd+space"), button names,
+    consumer names or 0xHEX strings, and ``mouse_abs`` ``"norm": true``.
+    An explicit batch-level ``transport`` wins over ``transport``."""
+    if isinstance(data, list):
+        data = {"steps": data}
+    if not isinstance(data, dict):
+        raise ValueError("batch must be a JSON object with \"steps\" or a list of steps")
+    unknown = set(data) - {"steps", "transport"}
+    if unknown:
+        raise ValueError(f"unknown batch field(s): {', '.join(sorted(unknown))}")
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("batch needs a non-empty \"steps\" list")
+    if len(steps) > BATCH_MAX_STEPS:
+        raise ValueError(f"batch has {len(steps)} steps (max {BATCH_MAX_STEPS})")
+    out: dict = {}
+    batch_transport = data["transport"] if "transport" in data else transport
+    if "transport" in data or batch_transport is not None:
+        if not isinstance(batch_transport, str) or batch_transport not in TRANSPORT_CHOICES:
+            raise ValueError(f"batch transport must be one of {', '.join(TRANSPORT_CHOICES)}")
+        out["transport"] = batch_transport
+    total_wait = 0
+    norm_steps = []
+    for i, raw in enumerate(steps):
+        step = _normalize_step(raw, f"steps[{i}]", batch_transport)
+        if step["op"] == "wait":
+            total_wait += step["ms"]
+            if total_wait > BATCH_TOTAL_WAIT_MAX_MS:
+                raise ValueError(f"batch waits total more than {BATCH_TOTAL_WAIT_MAX_MS} ms")
+        # Same compact encoding call() sends, so this is the firmware's view.
+        step_size = len(json.dumps(step, separators=(",", ":")).encode("utf-8"))
+        if step_size > BATCH_STEP_MAX_BYTES:
+            raise ValueError(f"steps[{i}]: step is {step_size} bytes serialized "
+                             f"(max {BATCH_STEP_MAX_BYTES}); split it")
+        norm_steps.append(step)
+    out["steps"] = norm_steps
+    size = len(json.dumps(out, separators=(",", ":")).encode("utf-8"))
+    if size > BATCH_MAX_BYTES:
+        raise ValueError(f"batch body is {size} bytes (max {BATCH_MAX_BYTES}); split it")
+    return out
+
+
+def load_batch_source(json_text: str | None, file: str | None, stdin=None):
+    """Read batch JSON from --json, --file (``-`` = stdin), or stdin."""
+    if json_text is not None and file is not None:
+        raise ValueError("use --json or --file, not both")
+    if json_text is not None:
+        text, where = json_text, "--json"
+    elif file is not None and file != "-":
+        try:
+            text = _expand(file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read batch file {file}: {exc.__class__.__name__}") from None
+        where = file
+    else:
+        stream = stdin if stdin is not None else sys.stdin
+        if stream.isatty():
+            raise ValueError("batch needs --json, --file, or JSON on stdin")
+        text, where = stream.read(), "stdin"
+    try:
+        return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid batch JSON from {where}: {exc.msg} at line {exc.lineno}") from None
+    except _DuplicateKey as exc:
+        raise ValueError(f"invalid batch JSON from {where}: duplicate key {exc.args[0]!r}") from None
+
+
+class _DuplicateKey(Exception):
+    pass
+
+
+def _reject_duplicate_keys(pairs):
+    """json object_pairs_hook: a repeated key is ambiguous (Python keeps the
+    last value, the firmware reads the first), so reject it."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKey(key)
+        out[key] = value
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -584,7 +901,7 @@ def http_json(url: str, method: str, payload: dict | None, headers: dict | None 
     conn_cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
     conn = conn_cls(host, port, timeout=timeout)
     conn.sock = sock
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
     hdrs = {"Accept": "application/json", **(headers or {})}
     if data is not None:
         hdrs["Content-Type"] = "application/json"
@@ -705,10 +1022,74 @@ def run_drag(call: Caller, seq: list[dict]) -> dict:
 # --------------------------------------------------------------------------
 # Doctor
 # --------------------------------------------------------------------------
-STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "rssi", "ip",
+STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "usb_enabled", "rssi", "ip",
                  "kbd_leds", "queue_depth", "events_sent", "uptime_ms",
                  "relay_configured", "relay_connected", "relay_state", "relay_error",
-                 "ble_enabled", "ble_connected", "ble_slot", "ble_pairing", "ble_state")
+                 "ble_enabled", "ble_connected", "ble_slot", "ble_pairing", "ble_state",
+                 "ble_adv_mode", "ble_connect_count", "ble_last_connected_ms",
+                 "ble_last_disconnect_reason",
+                 "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges")
+
+# Common HCI disconnect reasons (Bluetooth Core Vol 1 Part F).
+HCI_REASONS = {
+    0x05: "authentication failure",
+    0x08: "connection timeout (host out of range or asleep)",
+    0x13: "remote user terminated (host disconnected)",
+    0x14: "remote device terminated: low resources",
+    0x15: "remote device terminated: power off",
+    0x16: "connection terminated by Pico Hands (select/pair/forget/verify)",
+    0x1A: "unsupported remote feature",
+    0x22: "LL response timeout",
+    0x3B: "unacceptable connection parameters",
+    0x3D: "MIC failure (bond keys mismatch; re-pair the slot)",
+    0x3E: "connection failed to be established",
+}
+
+M6_VERSION = (0, 5, 0)
+
+
+def _version_tuple(text) -> tuple | None:
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def doctor_diagnostics(status: dict) -> list[str]:
+    """Plain-language guidance from a /status summary (never secrets)."""
+    notes: list[str] = []
+    version = _version_tuple(status.get("version"))
+    if version is not None and version < M6_VERSION:
+        notes.append(f"firmware {status.get('version')} predates 0.5.0: usb on|off, batch, keepawake, "
+                     "named consumer keys, and BLE health telemetry need a reflash")
+    usb_enabled = status.get("usb_enabled")
+    if usb_enabled is False:
+        notes.append("USB HID is software-detached (hid usb off); 'auto' routes to BLE. "
+                     "Run 'hid usb on' to re-attach")
+    elif status.get("usb_mounted") is False and usb_enabled is not False:
+        notes.append("USB is not mounted: check the cable/host port, or the host may be powered off")
+    if status.get("usb_suspended"):
+        notes.append("USB host is suspended (asleep); the next report sends a remote wakeup")
+    if status.get("ble_enabled"):
+        adv = status.get("ble_adv_mode")
+        reason = status.get("ble_last_disconnect_reason") or 0
+        if not status.get("ble_connected"):
+            if status.get("ble_pairing"):
+                notes.append(f"BLE slot {status.get('ble_slot')} is in pairing mode; pair it from the host's "
+                             "Bluetooth settings")
+            elif adv in ("directed", "undirected"):
+                notes.append(f"BLE slot {status.get('ble_slot')} is advertising ({adv}) but its host is not "
+                             "connected: wake the host and make sure Bluetooth is on")
+            elif adv == "off" and status.get("ble_state") == "idle":
+                notes.append("BLE is idle (no paired slot selected, or 'hid ble disconnect'); "
+                             "use 'hid ble select' or 'hid ble pair'")
+        if reason:
+            name = HCI_REASONS.get(reason, "see Bluetooth Core error codes")
+            notes.append(f"last BLE disconnect reason 0x{reason:02X}: {name}")
+        if status.get("ble_connect_count") == 0 and not status.get("ble_connected"):
+            notes.append("no verified BLE connection since boot")
+    if status.get("keepawake_enabled"):
+        notes.append(f"keep-awake is on: ±1 px nudge after {status.get('keepawake_interval_s')} s without input "
+                     f"(transport {status.get('keepawake_transport')}); 'hid keepawake off' disables it")
+    return notes
 
 RelayProbe = Callable[[str, bool], dict]
 
@@ -826,24 +1207,37 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         checks["health"]["route"] = route
     checks["relay"] = check_relay(dongle, relay_probe)
 
-    usb_mounted = checks["status"].get("usb_mounted", checks["health"].get("usb_mounted"))
-    ble_connected = checks["status"].get("ble_connected")
+    st = checks["status"]
+    usb_mounted = st.get("usb_mounted", checks["health"].get("usb_mounted"))
+    ble_connected = st.get("ble_connected")
     transports = [name for name, up in (("usb", usb_mounted), ("ble", ble_connected)) if up]
-    return {
+    report = {
         "ok": all(c.get("ok") for c in checks.values()),
-        "ready": bool(checks["status"].get("ok") and transports),
+        "ready": bool(st.get("ok") and transports),
         "transports": transports,
-        "ble_slot": checks["status"].get("ble_slot"),
+        "ble_slot": st.get("ble_slot"),
+        "usb_enabled": st.get("usb_enabled"),
+        "keepawake": ({"enabled": st.get("keepawake_enabled"), "interval_s": st.get("keepawake_interval_s"),
+                       "transport": st.get("keepawake_transport")}
+                      if "keepawake_enabled" in st else None),
+        "ble": ({k: st.get(k) for k in ("ble_state", "ble_adv_mode", "ble_connect_count",
+                                         "ble_last_connected_ms", "ble_last_disconnect_reason")}
+                if "ble_adv_mode" in st else None),
+        "diagnostics": doctor_diagnostics(st) if st.get("ok") else [],
         "dongle": dongle.public_view(),
         "checks": checks,
     }
+    reason = st.get("ble_last_disconnect_reason")
+    if report["ble"] is not None and reason:
+        report["ble"]["last_disconnect_reason_name"] = HCI_REASONS.get(reason)
+    return report
 
 
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Control a Wireless USB HID Dongle (Pico 2 W)")
+    ap = argparse.ArgumentParser(description="Pico Hands: control the Pico 2 W wireless USB + BLE HID dongle")
     ap.add_argument("--dongle", default=None, help="Registry dongle id/alias (default: $USB_HID_DONGLE)")
     ap.add_argument("--registry", default=None, help="Testbed registry JSON (default: $USB_HID_REGISTRY)")
     ap.add_argument("--secrets", default=None, help="Secrets JSON (default: $USB_HID_SECRETS_FILE)")
@@ -867,7 +1261,8 @@ def build_parser() -> argparse.ArgumentParser:
                             help="HID output: auto, usb, or ble")
 
     sub.add_parser("list", help="Print discovered dongles as JSON (no secrets)")
-    sub.add_parser("doctor", help="Read-only readiness check (secrets file, /health, /status, relay) as JSON")
+    sub.add_parser("doctor", help="Read-only readiness check (secrets file, /health, /status, relay, "
+                                  "USB/BLE/keep-awake diagnostics) as JSON")
     sub.add_parser("devices", help="List devices connected to the relay (GET <relay_url>/devices)")
     sub.add_parser("health", help="Unauthenticated liveness check")
     sub.add_parser("status", help="Authenticated device status")
@@ -881,7 +1276,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--action", choices=["tap", "down", "up"], default="tap")
     p_key.add_argument("--hold-ms", type=int, default=20)
 
-    p_cons = sub.add_parser("consumer", help="Tap a Consumer Control usage (media/TV/system)", parents=[hid_parent])
+    p_cons = sub.add_parser("consumer", help="Tap a Consumer Control usage (media/TV/remote/system)",
+                            parents=[hid_parent])
     p_cons.add_argument("usage", help="Name (" + ", ".join(CONSUMER_USAGES) + ") or 0xHEX")
     p_cons.add_argument("--hold-ms", type=int, default=40)
 
@@ -930,6 +1326,30 @@ def build_parser() -> argparse.ArgumentParser:
     ble_sub.add_parser("disconnect", help="Drop the BLE link and stop advertising")
     p_forget = ble_sub.add_parser("forget", help="Delete a slot's bond and name")
     p_forget.add_argument("slot_or_name")
+
+    p_usb = sub.add_parser("usb", help="Attach (on) or software-detach (off) the USB HID device")
+    p_usb.add_argument("state", choices=("on", "off"))
+
+    p_batch = sub.add_parser(
+        "batch", parents=[hid_parent],
+        help="Send an atomic sequence of steps in one request (--json, --file, or stdin)",
+        description="Steps: key (key combo or keycodes, hold_ms, action), type (text, delay_ms), "
+                    "mouse_move (dx, dy, wheel, pan), mouse_click (button, count, hold_ms), "
+                    "mouse_abs (x, y, norm, click, button), mouse_scroll (dy, dx), "
+                    "consumer (key or usage, hold_ms), wait (ms 0-5000, total <= 30000). "
+                    f"Each step may set transport. At most {BATCH_MAX_STEPS} steps and "
+                    f"{BATCH_MAX_BYTES} bytes; the dongle validates the whole batch before "
+                    "enqueueing any of it.")
+    p_batch.add_argument("--json", dest="batch_json", default=None, help="Batch JSON text")
+    p_batch.add_argument("--file", dest="batch_file", default=None, help="Batch JSON file ('-' for stdin)")
+    p_batch.add_argument("--dry-run", action="store_true", help="Print the normalized request body; send nothing")
+
+    p_awake = sub.add_parser("keepawake", parents=[hid_parent],
+                             help="Enable/disable a subtle ±1 px mouse nudge after idle time")
+    p_awake.add_argument("state", choices=("on", "off"))
+    p_awake.add_argument("--interval-s", type=int, default=None,
+                         help=f"Idle seconds before a nudge ({KEEPAWAKE_INTERVAL_MIN}-{KEEPAWAKE_INTERVAL_MAX}; "
+                              "firmware default 60, otherwise unchanged)")
 
     sub.add_parser("bootsel", help="Reboot the dongle into the BOOTSEL USB bootloader")
     sub.add_parser("reboot", help="Reboot the dongle normally")
@@ -1027,6 +1447,20 @@ def dispatch(args: argparse.Namespace, call: Caller) -> dict:
         return run_drag(call, [_with_transport(args, p) for p in seq])
     if cmd == "scroll":
         return call("POST", "/mouse/scroll", _with_transport(args, {"wheel": args.wheel, "pan": args.pan}))
+    if cmd == "usb":
+        return call("POST", "/usb/enable", {"enabled": args.state == "on"})
+    if cmd == "batch":
+        body = normalize_batch(load_batch_source(args.batch_json, args.batch_file), _transport(args))
+        if args.dry_run:
+            return {"ok": True, "dry_run": True, "request": {"method": "POST", "path": "/batch", "body": body}}
+        return call("POST", "/batch", body)
+    if cmd == "keepawake":
+        payload: dict = {"enabled": args.state == "on"}
+        if args.interval_s is not None:
+            if not KEEPAWAKE_INTERVAL_MIN <= args.interval_s <= KEEPAWAKE_INTERVAL_MAX:
+                raise ValueError(f"--interval-s must be {KEEPAWAKE_INTERVAL_MIN}-{KEEPAWAKE_INTERVAL_MAX}")
+            payload["interval_s"] = args.interval_s
+        return call("POST", "/keepawake", _with_transport(args, payload))
     if cmd == "bootsel":
         return call("POST", "/reboot/bootsel", {})
     if cmd == "reboot":
@@ -1040,6 +1474,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "list":
             dongles = discover_dongles(args.registry, args.secrets)
             print(json.dumps([d.public_view() for d in dongles], indent=2))
+            return 0
+        if args.cmd == "batch" and args.dry_run:
+            res = dispatch(args, lambda *_: {})
+            print(json.dumps(res, indent=2))
             return 0
 
         try:

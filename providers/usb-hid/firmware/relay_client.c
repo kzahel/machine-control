@@ -109,11 +109,11 @@ static const char relay_ca_pem[] =
 //--------------------------------------------------------------------+
 // Limits and timing
 //--------------------------------------------------------------------+
-#define RELAY_MAX_MSG             2048   // largest accepted request message (bytes)
+#define RELAY_MAX_MSG             10240  // largest accepted request message (8 KB POST /batch + framing)
 #define RELAY_CTRL_MAX            125    // RFC 6455 control frame payload limit
 #define RELAY_HDR_BUF             1024   // upgrade response headers
 #define RELAY_TX_CAP              8192   // queued outbound bytes (frames + upgrade request)
-#define RELAY_RESP_CAP            1280   // dispatch_api_request JSON body (/ble/slots is the largest)
+#define RELAY_RESP_CAP            1536   // dispatch_api_request JSON body (/status is the largest)
 #define RELAY_REPLY_CAP           (RELAY_RESP_CAP + 128)
 #define RELAY_ID_MAX              64
 #define RELAY_PATH_MAX            160

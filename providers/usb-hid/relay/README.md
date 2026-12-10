@@ -51,7 +51,7 @@ logged.
 | `RELAY_SECRETS_FILE` | — | Path to a JSON secrets file (below) |
 | `REQUEST_TIMEOUT_MS` | `5000` | Per-request wait for the device reply, 1..30000 |
 | `PING_INTERVAL_MS` | `25000` | WebSocket ping interval, 10..600000; a socket that misses one pong is terminated |
-| `MAX_BODY_BYTES` | `4096` | Largest accepted HTTP request body, 1..65536 |
+| `MAX_BODY_BYTES` | `9216` | Largest accepted HTTP request body, 1..65536 (fits an 8 KB `POST /batch`) |
 | `MAX_INFLIGHT_PER_DEVICE` | `16` | Concurrent forwarded requests per device, 1..1024 |
 | `TRUST_PROXY` | off | `1`/`true`: take `remote_addr` from the last `X-Forwarded-For` entry. Enable only behind a proxy that sets it |
 

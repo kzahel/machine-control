@@ -186,7 +186,8 @@ class ParseConsumerTests(unittest.TestCase):
             "vol_up": 0x00E9, "vol_down": 0x00EA, "mute": 0x00E2, "play_pause": 0x00CD,
             "next": 0x00B5, "prev": 0x00B6, "home": 0x0223, "back": 0x0224, "power": 0x0030,
             "menu": 0x0040, "menu_pick": 0x0041, "menu_up": 0x0042, "menu_down": 0x0043,
-            "menu_left": 0x0044, "menu_right": 0x0045,
+            "menu_left": 0x0044, "menu_right": 0x0045, "stop": 0x00B7, "sleep": 0x0032,
+            "search": 0x0221, "captions": 0x0061, "brightness_up": 0x006F, "brightness_down": 0x0070,
         }
         for name, usage in expected.items():
             with self.subTest(name=name):
@@ -1454,5 +1455,380 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.4.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.5.0"', main_c)
         self.assertIn('{\\"ok\\":false,\\"error\\":\\"absolute mouse requires usb transport\\"}', main_c)
+
+
+class M6CommandTests(unittest.TestCase):
+    """usb on|off, keepawake, and batch payloads (Pico Hands v0.5.0)."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("USB_HID_TRANSPORT", None)
+
+    def run_cmd(self, *argv: str) -> list[tuple]:
+        calls = []
+        args = hidctl.build_parser().parse_args(list(argv))
+        hidctl.dispatch(args, lambda m, p, b: calls.append((m, p, b)) or {"ok": True})
+        return calls
+
+    def test_usb_on_off(self) -> None:
+        self.assertEqual(self.run_cmd("usb", "off"), [("POST", "/usb/enable", {"enabled": False})])
+        self.assertEqual(self.run_cmd("usb", "on"), [("POST", "/usb/enable", {"enabled": True})])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hidctl.build_parser().parse_args(["usb", "maybe"])
+
+    def test_keepawake_payloads(self) -> None:
+        self.assertEqual(self.run_cmd("keepawake", "on"), [("POST", "/keepawake", {"enabled": True})])
+        self.assertEqual(self.run_cmd("keepawake", "on", "--interval-s", "30", "--transport", "ble"),
+                         [("POST", "/keepawake", {"enabled": True, "interval_s": 30, "transport": "ble"})])
+        self.assertEqual(self.run_cmd("--transport", "usb", "keepawake", "off"),
+                         [("POST", "/keepawake", {"enabled": False, "transport": "usb"})])
+        for bad in ("4", "3601"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "--interval-s must be 5-3600"):
+                self.run_cmd("keepawake", "on", "--interval-s", bad)
+
+    def test_batch_from_json_flag(self) -> None:
+        batch = {"steps": [{"op": "key", "key": "cmd+space"}, {"op": "wait", "ms": 200},
+                           {"op": "type", "text": "notes\n"}]}
+        calls = self.run_cmd("batch", "--json", json.dumps(batch))
+        self.assertEqual(calls, [("POST", "/batch", {"steps": [
+            {"op": "key", "modifiers": 0x08, "keys": [0x2C]},
+            {"op": "wait", "ms": 200},
+            {"op": "type", "text": "notes\n"},
+        ]})])
+
+    def test_batch_from_file_and_stdin(self) -> None:
+        steps = [{"op": "consumer", "key": "play_pause"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "macro.json"
+            path.write_text(json.dumps(steps), encoding="utf-8")
+            self.assertEqual(self.run_cmd("batch", "--file", str(path)),
+                             [("POST", "/batch", {"steps": [{"op": "consumer", "usage": 0x00CD}]})])
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"steps": steps}))):
+            self.assertEqual(self.run_cmd("batch", "--transport", "ble"),
+                             [("POST", "/batch", {"transport": "ble",
+                                                  "steps": [{"op": "consumer", "usage": 0x00CD}]})])
+        with mock.patch.object(sys, "stdin", io.StringIO("[]")):
+            with self.assertRaisesRegex(ValueError, "non-empty"):
+                self.run_cmd("batch", "--file", "-")
+
+    def test_batch_source_errors(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not both"):
+            hidctl.load_batch_source("[]", "x.json")
+        with self.assertRaisesRegex(ValueError, "invalid batch JSON from --json"):
+            hidctl.load_batch_source("{nope", None)
+        with self.assertRaisesRegex(ValueError, "cannot read batch file"):
+            hidctl.load_batch_source(None, "/nonexistent/macro.json")
+        tty = mock.Mock()
+        tty.isatty.return_value = True
+        with self.assertRaisesRegex(ValueError, "--json, --file, or JSON on stdin"):
+            hidctl.load_batch_source(None, None, stdin=tty)
+
+    def test_batch_duplicate_keys_rejected(self) -> None:
+        # Python keeps the last duplicate, the firmware reads the first.
+        for raw, key in (('[{"op": "wait", "ms": 1, "ms": 2}]', "ms"),
+                         ('{"steps": [{"op": "wait", "ms": 1}], "steps": []}', "steps"),
+                         ('[{"op": "key", "key": 4, "op": "wait"}]', "op")):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(ValueError, f"duplicate key '{key}'"):
+                    hidctl.load_batch_source(raw, None)
+        self.assertEqual(hidctl.load_batch_source('[{"op": "wait", "ms": 1}, {"op": "wait", "ms": 2}]', None),
+                         [{"op": "wait", "ms": 1}, {"op": "wait", "ms": 2}])
+
+    def test_batch_step_byte_limit(self) -> None:
+        # {"op":"type","text":"..."} is 23 bytes plus the escaped text.
+        fits = [{"op": "type", "text": "\n" * 488 + "a" * 24}]  # 1023 bytes serialized
+        self.assertEqual(hidctl.normalize_batch(fits)["steps"], fits)
+        over = [{"op": "wait", "ms": 1}, {"op": "type", "text": "\n" * 489 + "a" * 23}]  # 1024 bytes
+        with self.assertRaisesRegex(ValueError, r"^steps\[1\]: step is 1024 bytes serialized \(max 1023\)"):
+            hidctl.normalize_batch(over)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(hidctl, "resolve_dongle", side_effect=AssertionError("resolved")):
+            rc = hidctl.main(["batch", "--dry-run", "--json", json.dumps(over)])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn('"dry_run"', out.getvalue())
+
+    def test_batch_dry_run_needs_no_dongle(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(hidctl, "resolve_dongle", side_effect=AssertionError("resolved")):
+            rc = hidctl.main(["batch", "--dry-run", "--json", '[{"op":"mouse_click","button":"right"}]'])
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["request"], {"method": "POST", "path": "/batch",
+                                          "body": {"steps": [{"op": "mouse_click", "button": 2}]}})
+
+    def test_new_consumer_names_in_payloads(self) -> None:
+        for name, usage in (("stop", 0xB7), ("sleep", 0x32), ("search", 0x221), ("captions", 0x61),
+                            ("brightness_up", 0x6F), ("brightness-down", 0x70)):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_cmd("consumer", name),
+                                 [("POST", "/consumer/key", {"usage": usage, "hold_ms": 40})])
+
+
+class NormalizeBatchTests(unittest.TestCase):
+    def test_conveniences(self) -> None:
+        body = hidctl.normalize_batch([
+            {"op": "key", "key": "shift+tab", "hold_ms": 50},
+            {"op": "key", "keys": ["ctrl", "c"]},
+            {"op": "key", "key": 0x28},
+            {"op": "mouse_abs", "x": 1.0, "y": 0.25, "norm": True, "click": True, "button": "left"},
+            {"op": "mouse_abs", "x": 100, "y": 200},
+            {"op": "consumer", "usage": "0x0223"},
+            {"op": "consumer", "key": "vol_up", "transport": "ble"},
+        ], transport="usb")
+        self.assertEqual(body, {"transport": "usb", "steps": [
+            {"op": "key", "hold_ms": 50, "modifiers": 0x02, "keys": [0x2B]},
+            {"op": "key", "keys": [0x06], "modifiers": 0x01},
+            {"op": "key", "key": 0x28},
+            {"op": "mouse_abs", "x": 32767, "y": 8192, "click": True, "button": 1},
+            {"op": "mouse_abs", "x": 100, "y": 200},
+            {"op": "consumer", "usage": 0x0223},
+            {"op": "consumer", "transport": "ble", "usage": 0x00E9},
+        ]})
+
+    def test_batch_transport_wins_over_flag(self) -> None:
+        body = hidctl.normalize_batch({"transport": "ble", "steps": [{"op": "wait", "ms": 1}]}, transport="usb")
+        self.assertEqual(body["transport"], "ble")
+        self.assertNotIn("transport", hidctl.normalize_batch([{"op": "wait", "ms": 1}]))
+
+    def test_rejections(self) -> None:
+        cases = [
+            ("nope", "JSON object"),
+            ({"steps": []}, "non-empty"),
+            ({"steps": [{"op": "wait", "ms": 1}], "extra": 1}, "unknown batch field"),
+            ({"transport": "wifi", "steps": [{"op": "wait", "ms": 1}]}, "batch transport"),
+            ([{"op": "wait", "ms": 0}] * 65, "max 64"),
+            ([{"op": "fly"}], r"steps\[0\]: op must be one of"),
+            ([1], "step must be an object"),
+            ([{"op": "key", "key": "cmd+bogus"}], "Unknown key"),
+            ([{"op": "key", "keys": ["a", 5]}], "all key names or all keycodes"),
+            ([{"op": "type"}], "text string"),
+            ([{"op": "type", "text": "é"}], "printable US-ASCII"),
+            ([{"op": "type", "text": "x" * 513}], "longer than 512"),
+            ([{"op": "mouse_click", "button": "thumb"}], "unknown button"),
+            ([{"op": "mouse_abs", "x": 1, "y": 1, "transport": "ble"}], "only exists on USB"),
+            ({"transport": "ble", "steps": [{"op": "mouse_abs", "x": 1, "y": 1}]}, "only exists on USB"),
+            ([{"op": "consumer", "key": "warp"}], "Unknown consumer usage"),
+            ([{"op": "wait", "ms": 5001}], "0-5000"),
+            ([{"op": "wait", "ms": True}], "0-5000"),
+            ([{"op": "wait", "ms": 5000}] * 7, "30000"),
+            ([{"op": "key", "key": 4, "transport": "x"}], r"steps\[0\]: transport"),
+            ([{"op": "type", "text": "a" * 500, "delay_ms": 4}] * 20, "bytes"),
+        ]
+        for data, pattern in cases:
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                hidctl.normalize_batch(data)
+
+    def test_strict_field_types_ranges_and_conflicts(self) -> None:
+        # Every case must raise a step-indexed ValueError (never TypeError or
+        # a silently accepted body), mirroring firmware/main.c batch_step_*.
+        cases = [
+            ({"op": "mouse_move", "dx": 9000}, r"steps\[0\]: dx must be an integer -8128\.\.8128"),
+            ({"op": "mouse_move", "dy": None}, r"steps\[0\]: dy must be an integer"),
+            ({"op": "mouse_move", "dx": True}, r"steps\[0\]: dx must be an integer"),
+            ({"op": "mouse_move", "dx": 1.5}, r"steps\[0\]: dx must be an integer"),
+            ({"op": "mouse_move", "buttons": 32}, r"steps\[0\]: button mask 32 out of range"),
+            ({"op": "mouse_abs", "x": None, "y": 1}, r"steps\[0\]: x must be an integer 0\.\.32767"),
+            ({"op": "mouse_abs", "x": 40000}, r"steps\[0\]: x must be an integer"),
+            ({"op": "mouse_abs", "x": -1}, r"steps\[0\]: x must be an integer"),
+            ({"op": "mouse_abs", "x": 10.5}, r"steps\[0\]: x must be an integer"),
+            ({"op": "mouse_abs", "x": "1"}, r"steps\[0\]: x must be an integer"),
+            ({"op": "mouse_abs", "x": 1.5, "norm": True}, r"steps\[0\]: x must be a number 0\.\.1"),
+            ({"op": "mouse_abs", "x": True, "norm": True}, r"steps\[0\]: x must be a number 0\.\.1"),
+            ({"op": "mouse_abs", "x": 0.5, "norm": "yes"}, r"steps\[0\]: norm must be true or false"),
+            ({"op": "mouse_abs", "click": "yes"}, r"steps\[0\]: click must be true or false"),
+            ({"op": "mouse_abs", "button": 0}, r"steps\[0\]: button mask 0 out of range \(1-31\)"),
+            ({"op": "mouse_abs", "button": None}, r"steps\[0\]: button must be a name or an integer"),
+            ({"op": "mouse_click", "count": 4}, r"steps\[0\]: count must be an integer 1\.\.3"),
+            ({"op": "mouse_click", "count": None}, r"steps\[0\]: count must be an integer"),
+            ({"op": "mouse_click", "button": 99}, r"steps\[0\]: button mask 99 out of range"),
+            ({"op": "mouse_click", "hold_ms": 1}, r"steps\[0\]: hold_ms must be an integer 4\.\.2000"),
+            ({"op": "mouse_scroll", "dy": 200}, r"steps\[0\]: dy must be an integer -127\.\.127"),
+            ({"op": "mouse_scroll", "dy": 1, "wheel": 2}, r"steps\[0\]: use dy or wheel, not both"),
+            ({"op": "mouse_scroll", "dx": 1, "pan": 2}, r"steps\[0\]: use dx or pan, not both"),
+            ({"op": "key", "key": "cmd+a", "keys": [4]}, r"steps\[0\]: use key or keys, not both"),
+            ({"op": "key", "key": "a", "keys": ["b"]}, r"steps\[0\]: use key or keys, not both"),
+            ({"op": "key", "key": None}, r"steps\[0\]: key must be a key combo string or a keycode"),
+            ({"op": "key", "key": 256}, r"steps\[0\]: key must be a key combo string or a keycode"),
+            ({"op": "key", "key": True}, r"steps\[0\]: key must be a key combo string or a keycode"),
+            ({"op": "key", "keys": [4, None]}, r"steps\[0\]: keys must be keycodes 0\.\.255"),
+            ({"op": "key", "keys": [4, 256]}, r"steps\[0\]: keys must be keycodes 0\.\.255"),
+            ({"op": "key", "keys": "a"}, r"steps\[0\]: keys must be a list"),
+            ({"op": "key", "keys": [1, 2, 3, 4, 5, 6, 7]}, r"steps\[0\]: at most 6 keys"),
+            ({"op": "key", "key": "a+b+c+d+e+f+g"}, r"steps\[0\]: at most 6 keys"),
+            ({"op": "key", "key": "cmd+a", "modifiers": None}, r"steps\[0\]: modifiers must be an integer"),
+            ({"op": "key", "key": "cmd+a", "modifiers": "1"}, r"steps\[0\]: modifiers must be an integer"),
+            ({"op": "key", "modifiers": 256}, r"steps\[0\]: modifiers must be an integer 0\.\.255"),
+            ({"op": "key", "key": 4, "action": "hold"}, r"steps\[0\]: action must be tap, down or up"),
+            ({"op": "key", "key": 4, "action": None}, r"steps\[0\]: action must be tap, down or up"),
+            ({"op": "key"}, r"steps\[0\]: key step needs key, keys or modifiers"),
+            ({"op": "key", "key": "0x1ff"}, r"steps\[0\]: Unknown key or modifier"),
+            ({"op": "type", "text": "hi", "delay_ms": 300}, r"steps\[0\]: delay_ms must be an integer 4\.\.200"),
+            ({"op": "consumer", "usage": 0xE9, "key": "mute"}, r"steps\[0\]: use usage or key, not both"),
+            ({"op": "consumer", "usage": None}, r"steps\[0\]: usage must be a name or an integer"),
+            ({"op": "consumer", "usage": 0x400}, r"steps\[0\]: usage must be a name or an integer"),
+            ({"op": "consumer", "key": 5}, r"steps\[0\]: key must be a consumer key name"),
+            ({"op": "consumer"}, r"steps\[0\]: consumer step needs usage or key"),
+            ({"op": "consumer", "key": "warp"}, r"steps\[0\]: Unknown consumer usage"),
+            ({"op": "wait", "ms": None}, r"steps\[0\]: wait ms must be an integer"),
+            ({"op": "wait", "ms": 1, "dx": 3}, r"steps\[0\]: unknown field\(s\) for wait: dx"),
+            ({"op": "key", "key": 4, "transport": None}, r"steps\[0\]: transport must be one of"),
+            ({"op": "key", "key": 4, "transport": ["usb"]}, r"steps\[0\]: transport must be one of"),
+            ({"op": ["key"]}, r"steps\[0\]: op must be one of"),
+        ]
+        for step, pattern in cases:
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    hidctl.normalize_batch([step])
+                # The same step later in a batch reports its own index.
+                with self.assertRaisesRegex(ValueError, pattern.replace(r"steps\[0\]", r"steps\[1\]")):
+                    hidctl.normalize_batch([{"op": "wait", "ms": 1}, step])
+        with self.assertRaisesRegex(ValueError, "batch transport"):
+            hidctl.normalize_batch({"transport": None, "steps": [{"op": "wait", "ms": 1}]})
+
+    def test_valid_edge_values_are_accepted(self) -> None:
+        body = hidctl.normalize_batch([
+            {"op": "mouse_move", "dx": 8128, "dy": -8128, "buttons": "left"},
+            {"op": "mouse_abs", "x": 0, "y": 32767, "buttons": 0, "click": False},
+            {"op": "mouse_abs", "x": 0, "y": 1, "norm": True},
+            {"op": "mouse_scroll", "wheel": -127, "pan": 127},
+            {"op": "key", "action": "up"},
+            {"op": "key", "key": "cmd"},
+            {"op": "key", "keys": [], "modifiers": 2},
+            {"op": "consumer", "usage": 1, "hold_ms": 4},
+        ])
+        self.assertEqual(body["steps"], [
+            {"op": "mouse_move", "dx": 8128, "dy": -8128, "buttons": 1},
+            {"op": "mouse_abs", "x": 0, "y": 32767, "buttons": 0, "click": False},
+            {"op": "mouse_abs", "x": 0, "y": 32767},
+            {"op": "mouse_scroll", "wheel": -127, "pan": 127},
+            {"op": "key", "action": "up"},
+            {"op": "key", "modifiers": 0x08},
+            {"op": "key", "modifiers": 2},
+            {"op": "consumer", "usage": 1, "hold_ms": 4},
+        ])
+
+    def test_dry_run_reports_invalid_step_cleanly(self) -> None:
+        for raw in ('[{"op":"mouse_abs","x":null}]', '[{"op":"mouse_move","dx":9000}]',
+                    '[{"op":"key","key":"cmd+a","keys":[4]}]', '[{"op":"key","key":"a","modifiers":null}]'):
+            with self.subTest(raw=raw):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                        mock.patch.object(hidctl, "resolve_dongle", side_effect=AssertionError("resolved")):
+                    rc = hidctl.main(["batch", "--dry-run", "--json", raw])
+                self.assertNotEqual(rc, 0)
+                self.assertNotIn('"dry_run": true', out.getvalue())
+                self.assertIn("steps[0]", out.getvalue() + err.getvalue())
+                self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+
+    def test_limits_match_firmware(self) -> None:
+        main_c = (SCRIPTS.parent / "firmware" / "main.c").read_text(encoding="utf-8")
+        import re
+        consts = dict(re.findall(r"#define (BATCH_\w+)\s+(\d+)", main_c))
+        self.assertEqual(int(consts["BATCH_MAX_STEPS"]), hidctl.BATCH_MAX_STEPS)
+        self.assertEqual(int(consts["BATCH_WAIT_MAX_MS"]), hidctl.BATCH_WAIT_MAX_MS)
+        self.assertEqual(int(consts["BATCH_TOTAL_WAIT_MS"]), hidctl.BATCH_TOTAL_WAIT_MAX_MS)
+        self.assertEqual(int(consts["BATCH_TEXT_MAX"]), hidctl.BATCH_TEXT_MAX)
+        self.assertIn("#define BATCH_MOVE_MAX         (127 * 64)", main_c)
+        self.assertEqual(hidctl.BATCH_MOVE_MAX, 127 * 64)
+        req = int(re.search(r"#define HTTP_REQ_BUF_SIZE (\d+)", main_c).group(1))
+        self.assertGreaterEqual(req, hidctl.BATCH_MAX_BYTES + 512)
+        relay_c = (SCRIPTS.parent / "firmware" / "relay_client.c").read_text(encoding="utf-8")
+        msg = int(re.search(r"#define RELAY_MAX_MSG\s+(\d+)", relay_c).group(1))
+        self.assertGreaterEqual(msg, hidctl.BATCH_MAX_BYTES + 256)
+        server = (SCRIPTS.parent / "relay" / "server.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"maxBodyBytes: {{ min: 1, max: 65536, default: {hidctl.BATCH_MAX_BYTES} }}", server)
+        self.assertIn("#define KEEPAWAKE_INTERVAL_MIN_S 5", main_c)
+        self.assertIn("#define KEEPAWAKE_INTERVAL_MAX_S 3600", main_c)
+
+    def test_compact_request_bodies(self) -> None:
+        server = FakeServer()
+        try:
+            hidctl.http_json(f"{server.url}/batch", "POST", {"steps": [{"op": "wait", "ms": 1}]})
+        finally:
+            server.close()
+        self.assertEqual(server.requests[0]["body"], {"steps": [{"op": "wait", "ms": 1}]})
+
+
+class DoctorM6Tests(TempWorld):
+    STATUS = DoctorTests.STATUS
+    dongle = DoctorTests.dongle
+    fake_call = DoctorTests.fake_call
+    assert_clean = DoctorTests.assert_clean
+    M6_STATUS = dict(DoctorTests.STATUS, version="0.5.0", usb_enabled=True, ble_enabled=True,
+                     ble_connected=False, ble_slot=1, ble_pairing=False, ble_state="advertising",
+                     ble_adv_mode="directed", ble_connect_count=3, ble_last_connected_ms=42000,
+                     ble_last_disconnect_reason=0x13, keepawake_enabled=True, keepawake_interval_s=60,
+                     keepawake_transport="auto", keepawake_nudges=7)
+
+    def test_m6_fields_and_diagnostics(self) -> None:
+        call, _ = self.fake_call({"ok": True, "usb_mounted": True}, self.M6_STATUS)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertTrue(report["ready"])
+        self.assertTrue(report["usb_enabled"])
+        self.assertEqual(report["keepawake"], {"enabled": True, "interval_s": 60, "transport": "auto"})
+        self.assertEqual(report["ble"], {"ble_state": "advertising", "ble_adv_mode": "directed",
+                                         "ble_connect_count": 3, "ble_last_connected_ms": 42000,
+                                         "ble_last_disconnect_reason": 0x13,
+                                         "last_disconnect_reason_name":
+                                             "remote user terminated (host disconnected)"})
+        st = report["checks"]["status"]
+        for key in ("usb_enabled", "ble_adv_mode", "ble_connect_count", "ble_last_connected_ms",
+                    "ble_last_disconnect_reason", "keepawake_enabled", "keepawake_interval_s",
+                    "keepawake_transport", "keepawake_nudges"):
+            self.assertIn(key, st)
+        text = "\n".join(report["diagnostics"])
+        self.assertIn("advertising (directed)", text)
+        self.assertIn("0x13: remote user terminated", text)
+        self.assertIn("keep-awake is on", text)
+        self.assert_clean(report)
+
+    def test_usb_detached_guidance(self) -> None:
+        status = dict(self.M6_STATUS, usb_enabled=False, usb_mounted=False, ble_connected=True,
+                      ble_adv_mode="off", ble_state="ready", ble_last_disconnect_reason=0,
+                      keepawake_enabled=False)
+        call, _ = self.fake_call({"ok": True, "usb_mounted": False}, status)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertEqual(report["transports"], ["ble"])
+        self.assertFalse(report["usb_enabled"])
+        self.assertTrue(any("hid usb on" in n for n in report["diagnostics"]))
+        self.assertFalse(any("reason" in n for n in report["diagnostics"]))
+
+    def test_old_firmware_and_idle_ble(self) -> None:
+        call, _ = self.fake_call({"ok": True, "usb_mounted": True},
+                                 dict(self.STATUS, version="0.4.0", ble_enabled=True, ble_connected=False,
+                                      ble_state="idle", ble_slot=0))
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertIsNone(report["keepawake"])
+        self.assertIsNone(report["ble"])
+        self.assertIsNone(report["usb_enabled"])
+        self.assertTrue(any("predates 0.5.0" in n for n in report["diagnostics"]))
+
+    def test_unreachable_has_no_diagnostics(self) -> None:
+        call, _ = self.fake_call(None, self.M6_STATUS)
+        self.assertEqual(hidctl.run_doctor(self.dongle(), call)["diagnostics"], [])
+
+    def test_diagnostic_helper(self) -> None:
+        notes = hidctl.doctor_diagnostics({"version": "0.5.0", "usb_mounted": False, "usb_enabled": True,
+                                           "usb_suspended": True, "ble_enabled": True, "ble_pairing": True,
+                                           "ble_slot": 4, "ble_connected": False, "ble_connect_count": 0,
+                                           "ble_last_disconnect_reason": 0x3D})
+        text = "\n".join(notes)
+        self.assertIn("USB is not mounted", text)
+        self.assertIn("suspended", text)
+        self.assertIn("slot 4 is in pairing mode", text)
+        self.assertIn("MIC failure", text)
+        self.assertIn("no verified BLE connection since boot", text)
+
+
+class BrandingTests(unittest.TestCase):
+    def test_help_mentions_pico_hands_and_new_commands(self) -> None:
+        text = hidctl.build_parser().format_help()
+        self.assertIn("Pico Hands", text)
+        for cmd in ("usb", "batch", "keepawake"):
+            self.assertIn(cmd, text)

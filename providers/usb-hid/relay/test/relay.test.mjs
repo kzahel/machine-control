@@ -166,7 +166,7 @@ describe('configuration', () => {
       const relay = createRelayServer(merged);
       assert.equal(relay.config.port, 5000);
       assert.equal(relay.config.requestTimeoutMs, 2500);
-      assert.equal(relay.config.maxBodyBytes, 4096);
+      assert.equal(relay.config.maxBodyBytes, 9216);
       assert.equal(relay.config.maxInflightPerDevice, 16);
       assert.equal(relay.config.pingIntervalMs, 25000);
       assert.ok(!JSON.stringify(relay.config).includes(DEVICE_TOKEN));
@@ -386,10 +386,29 @@ describe('HTTP API', () => {
     assert.equal(after.status, 503);
   });
 
+  test('8 KB POST /batch bodies are forwarded intact within the firmware frame cap', async () => {
+    const { base, wsBase } = await startRelay();
+    const device = await connectDevice(wsBase, {
+      handler(frame, ws) {
+        ws.send(JSON.stringify({ id: frame.id, status: 200, body: { ok: true, steps: frame.body.steps.length } }));
+      },
+    });
+    const steps = [];
+    for (let i = 0; i < 64; i += 1) steps.push({ op: 'type', text: 'x'.repeat(100), delay_ms: 4 });
+    const body = JSON.stringify({ transport: 'auto', steps });
+    assert.ok(Buffer.byteLength(body) >= 8192 && Buffer.byteLength(body) <= 9216);
+    const res = await call(base, '/d/pico-hid-1/batch', { method: 'POST', body });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { ok: true, steps: 64 });
+    assert.deepEqual(device.frames[0].body, JSON.parse(body));
+    // firmware/relay_client.c RELAY_MAX_MSG
+    assert.ok(Buffer.byteLength(JSON.stringify(device.frames[0])) <= 10240);
+  });
+
   test('oversized HTTP bodies return 413 and are not forwarded', async () => {
     const { base, wsBase } = await startRelay();
     const device = await connectDevice(wsBase);
-    const big = JSON.stringify({ text: 'a'.repeat(5000) });
+    const big = JSON.stringify({ text: 'a'.repeat(10000) });
     const res = await call(base, '/d/pico-hid-1/kbd/type', { method: 'POST', body: big });
     assert.equal(res.status, 413);
     assert.deepEqual(res.json, { ok: false, error: 'payload too large' });

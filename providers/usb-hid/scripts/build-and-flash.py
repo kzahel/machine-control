@@ -271,7 +271,7 @@ def report_size() -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build and flash Pico 2 W wireless HID firmware")
+    ap = argparse.ArgumentParser(description="Build and flash Pico Hands (Pico 2 W wireless USB + BLE HID) firmware")
     ap.add_argument("--secrets", type=Path, default=DEFAULT_SECRETS)
     ap.add_argument("--build-only", action="store_true", help="Build UF2 without flashing")
     ap.add_argument("--dummy-build", action="store_true", help="Build with dummy placeholder config (compile check)")

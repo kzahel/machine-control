@@ -1,15 +1,19 @@
 ---
 name: usb-hid
-description: Drive a target through a registered wireless HID dongle (Pico 2 W keyboard, mouse and consumer-control over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
+description: Drive a target through Pico Hands, a registered wireless HID dongle (Pico 2 W keyboard, mouse and consumer-control over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
 ---
 
-# Wireless USB HID dongle
+# Pico Hands (wireless USB + BLE HID dongle)
+
+**Pico Hands** is the name of the `providers/usb-hid` dongle. Skill name,
+commands, registry platform (`usb-hid`), and environment variables are
+unchanged.
 
 The dongle is plugged into the target's USB port and acts as an ordinary
 keyboard, boot mouse, absolute pointer, and Consumer Control device. The
 controller sends it authenticated HTTP/JSON commands over Wi-Fi, either
 directly on the LAN or through an optional relay that the dongle reaches
-with an outbound `wss://` connection. Firmware 0.4.0 can also send the same
+with an outbound `wss://` connection. Firmware 0.4.0 and later can also send the same
 keyboard, relative mouse, and consumer input over Bluetooth LE to one of six
 paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts)).
 The client
@@ -73,7 +77,12 @@ and do not pass it on the command line.
 Run `doctor` before you send input. It exits 0 only when every check passes;
 `"ready": true` means the dongle answered an authenticated status request and
 at least one output is connected; `transports` lists them (`usb`, `ble`) and
-`ble_slot` is the active BLE slot. If its `secrets_file` check reports the file
+`ble_slot` is the active BLE slot. With firmware 0.5.0, `diagnostics` lists
+plain-language problems (USB detached or unmounted, a BLE host advertising
+but not connected and the last disconnect reason, keep-awake on, old
+firmware), and `usb_enabled`, `keepawake`, and `ble` (`ble_adv_mode`,
+`ble_connect_count`, `ble_last_connected_ms`, `ble_last_disconnect_reason`)
+summarize state. If its `secrets_file` check reports the file
 missing, without a token, or readable by others, report that
 credential-handoff gap; do not guess the token. Check individual parts with:
 
@@ -83,7 +92,8 @@ hidctl status      # adds Wi-Fi, usb_suspended, queue_depth, events_sent, versio
 ```
 
 `usb_mounted: false` means the dongle is unplugged, the target is off, or
-the target has not enumerated it yet. With firmware 0.4.0, input with no
+the target has not enumerated it yet, or USB was software-detached with
+`hidctl usb off` (`usb_enabled: false`). Since firmware 0.4.0, input with no
 connected USB or BLE host is refused with HTTP 409 (`no hid transport`,
 `usb not mounted`, or `ble not connected`) instead of being queued.
 
@@ -126,24 +136,65 @@ hidctl key cmd+space                    # modifiers: ctrl alt/opt shift cmd/gui/
 hidctl key ctrl+alt+del
 hidctl key f2 --hold-ms 200             # longer hold for slow firmware key scanning
 hidctl key shift --action down          # explicit hold ... then --action up or release
-hidctl consumer vol_up                  # vol_up vol_down mute play_pause next prev home back
-hidctl consumer menu_pick               # power menu menu_pick menu_up/down/left/right, or 0xHEX
+hidctl consumer vol_up                  # vol_up vol_down mute play_pause next prev stop home back search
+hidctl consumer menu_pick               # menu menu_pick menu_up/down/left/right power sleep captions
+hidctl consumer brightness_up           # brightness_up brightness_down, or any 0xHEX usage
 hidctl move 120 -40                     # relative (works in BIOS)
 hidctl abs 0.5 0.5 --norm               # absolute pointer, 0..1 normalized or 0..32767
 hidctl click --x 0.25 --y 0.8 --norm [--button right] [--count 2]
 hidctl drag --from-x 0.2 --from-y 0.5 --to-x 0.8 --to-y 0.5 --norm [--button left] [--steps 12]
 hidctl scroll -3 [--pan 2]
 hidctl release                          # clear queue; release all keys, buttons, consumer usage
+hidctl batch --file steps.json          # atomic multi-step sequence (also --json '...' or stdin)
+hidctl batch --dry-run --json '[...]'   # validate and print the request; send nothing
+hidctl usb off                          # software-detach USB (host sees unplug); usb on re-attaches
+hidctl keepawake on --interval-s 120    # ±1 px nudge after idle; keepawake off
 hidctl bootsel                          # reboot dongle to its USB bootloader (reflash only)
 hidctl reboot                           # restart the dongle
 ```
 
 `--transport auto|usb|ble` (global, after a HID subcommand, or
 `$USB_HID_TRANSPORT`) picks the output for `type`, `key`, `consumer`,
-`release`, `move`, `click`, `scroll`, `abs`, and `drag`. Without it the
+`release`, `move`, `click`, `scroll`, `abs`, `drag`, `batch` (default for
+steps without their own `transport`), and `keepawake`. Without it the
 firmware uses `auto`: USB when mounted, otherwise the BLE host on the active
 slot. The response names the transport used. `abs`, `drag`, and
 `click --x/--y` are USB-only.
+
+### Batches
+
+Prefer `batch` for a known multi-step sequence (open a launcher, wait, type,
+press Enter): one request, firmware-timed gaps, and no half-sent sequence.
+Steps: `key` (`key: "cmd+space"` or keycodes, `action`, `hold_ms`), `type`
+(`text` ≤512, `delay_ms`), `mouse_move`, `mouse_click` (`button` name or
+mask, `count`), `mouse_abs` (`x`, `y`, `norm`, `click`; USB only),
+`mouse_scroll` (`dy`, `dx`), `consumer` (`key` name or `usage`), and `wait`
+(`ms` ≤5000, total ≤30000). At most 64 steps and 9216 bytes; each step may
+set `transport`.
+
+```sh
+hidctl batch --json '{"steps": [{"op": "key", "key": "cmd+space"}, {"op": "wait", "ms": 400},
+  {"op": "type", "text": "Terminal\n"}]}'
+```
+
+An invalid step, an unavailable transport (409), or a full queue (429)
+rejects the whole batch and nothing is sent. A `200` still means queued, not
+done: observe the target after the batch and between batches. If a batch is
+interrupted by an observation showing the wrong state, run `hidctl release`
+(it clears the rest of the queue).
+
+### USB detach and keep-awake
+
+- `hidctl usb off` makes the target see the dongle unplugged while it stays
+  powered and keeps serving BLE; `auto` then goes to BLE, and USB requests
+  fail with 409 `usb disabled`. Use it when the dongle only draws power from
+  one host but should type on a BLE host, or to simulate a hot unplug.
+  `hidctl usb on` re-attaches; wait for `usb_mounted: true`. Every reboot
+  starts attached.
+- `hidctl keepawake on [--interval-s N] [--transport ...]` nudges the
+  pointer +1/−1 px after `N` idle seconds (default 60) so a target does not
+  sleep or lock during long observation. It does not wake a suspended USB
+  host. Turn it off when done (`keepawake off`); every reboot starts off.
 
 Normalized coordinates cover the target's whole absolute-pointer space. On a
 multi-monitor or scaled target, calibrate them with a screenshot first.
@@ -175,7 +226,11 @@ hidctl ble forget 1                                 # delete the bond and name
   with `ble slots` that the slot is `paired` afterwards.
 - `select` of an unpaired slot fails with 409. After `select`, wait for
   `ble_connected: true` in `status` (usually 1-3 s; a sleeping TV may need to
-  wake) before sending input.
+  wake) before sending input. Firmware 0.5.0 first sends a short directed
+  advertising burst to the bonded host (`ble_adv_mode: "directed"`, about
+  1.3 s) and then falls back to `undirected`; `ble_last_disconnect_reason`
+  and `ble_connect_count` in `status` help diagnose a host that does not
+  come back.
 - One host can be bound to only one slot; pairing it on another slot marks
   the old slot unpaired. If a host still lists an old `Pico-HID-<slot>`
   after `ble pair` or `ble forget`, remove that entry on the host first.

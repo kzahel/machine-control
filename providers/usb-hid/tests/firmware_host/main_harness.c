@@ -1,0 +1,327 @@
+/*
+ * Host-side harness for firmware/main.c.
+ *
+ * Compiles the real main.c (included below, so its static state and helpers
+ * are reachable) against main_stubs/ so tests/test_firmware_main_host.py can
+ * drive dispatch_api_request() and the main-loop tasks through ctypes with a
+ * fake clock, fake USB host, and fake BLE link. Sent reports are captured as
+ * JSON lines.
+ */
+#include <stddef.h>
+#include <stdlib.h>
+
+// Lets tests make the HTTP connection allocation fail (main.c hook).
+void *test_http_conn_calloc(size_t size);
+#define HTTP_CONN_CALLOC() test_http_conn_calloc(sizeof(http_conn_t))
+
+#define main firmware_main
+#include "main.c"
+#undef main
+
+#include "ble_directed.h"
+
+#include <stdarg.h>
+
+uint64_t test_now_us = 1000000;
+const ip_addr_t test_ip_any = {0};
+cyw43_t cyw43_state;
+int test_lwip_lock_depth = 0;
+
+//--------------------------------------------------------------------+
+// Report capture
+//--------------------------------------------------------------------+
+static char reports[1 << 16];
+static size_t reports_len = 0;
+static int last_report_lock_depth = -1; // async-context lock depth at the last report
+
+static void log_report(const char *fmt, ...) {
+    last_report_lock_depth = test_lwip_lock_depth;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(reports + reports_len, sizeof(reports) - reports_len, fmt, ap);
+    va_end(ap);
+    if (n > 0 && reports_len + (size_t)n + 1 < sizeof(reports)) {
+        reports_len += (size_t)n;
+        reports[reports_len++] = '\n';
+        reports[reports_len] = '\0';
+    }
+}
+
+//--------------------------------------------------------------------+
+// Fake USB device stack
+//--------------------------------------------------------------------+
+static bool fake_cfg = false;        // TinyUSB cfg_num != 0 (stale after disconnect)
+static bool fake_suspended = false;
+static bool fake_pullup = true;
+static bool fake_ready = true;
+static int fake_connects = 0;
+static int fake_disconnects = 0;
+static int fake_wakeups = 0;
+
+bool tusb_init(void) { return true; }
+void tud_task(void) {}
+bool tud_mounted(void) { return fake_cfg; }
+// When armed, the next tud_suspended() poll (hid_task, just before it
+// submits a USB report) runs POST /keepawake {"enabled": false} as if the
+// request landed there -- unless the async-context lock is held, which is
+// exactly what serialises a real request against the submission.
+static int race_keepawake_disable = 0;
+int dispatch_api_request(const char *method, const char *path, const char *body,
+                         bool authenticated, char *resp_buf, size_t resp_cap);
+bool tud_suspended(void) {
+    if (race_keepawake_disable) {
+        if (test_lwip_lock_depth == 0) {
+            static char r[256];
+            race_keepawake_disable = 0;
+            dispatch_api_request("POST", "/keepawake", "{\"enabled\": false}", true, r, sizeof(r));
+        }
+    }
+    return fake_suspended;
+}
+bool tud_remote_wakeup(void) { fake_wakeups++; return true; }
+bool tud_connect(void) { fake_pullup = true; fake_connects++; return true; }
+bool tud_disconnect(void) { fake_pullup = false; fake_disconnects++; return true; }
+bool tud_hid_n_ready(uint8_t instance) { (void)instance; return fake_ready && fake_pullup && fake_cfg; }
+
+bool tud_hid_n_report(uint8_t instance, uint8_t report_id, const void *report, uint16_t len) {
+    (void)report_id;
+    uint16_t usage = 0;
+    if (len >= 2) memcpy(&usage, report, 2);
+    log_report("{\"t\":\"usb\",\"itf\":%u,\"kind\":\"consumer\",\"usage\":%u}", instance, usage);
+    return true;
+}
+
+bool tud_hid_n_keyboard_report(uint8_t instance, uint8_t report_id, uint8_t modifier, const uint8_t keycode[6]) {
+    (void)instance; (void)report_id;
+    uint8_t k[6] = {0};
+    if (keycode) memcpy(k, keycode, 6);
+    log_report("{\"t\":\"usb\",\"kind\":\"kbd\",\"mods\":%u,\"keys\":[%u,%u,%u,%u,%u,%u]}",
+               modifier, k[0], k[1], k[2], k[3], k[4], k[5]);
+    return true;
+}
+
+bool tud_hid_n_mouse_report(uint8_t instance, uint8_t report_id, uint8_t buttons, int8_t x, int8_t y,
+                            int8_t vertical, int8_t horizontal) {
+    (void)instance; (void)report_id;
+    log_report("{\"t\":\"usb\",\"kind\":\"rel\",\"buttons\":%u,\"dx\":%d,\"dy\":%d,\"wheel\":%d,\"pan\":%d}",
+               buttons, x, y, vertical, horizontal);
+    return true;
+}
+
+bool tud_hid_n_abs_mouse_report(uint8_t instance, uint8_t report_id, uint8_t buttons, int16_t x, int16_t y,
+                                int8_t vertical, int8_t horizontal) {
+    (void)instance; (void)report_id;
+    log_report("{\"t\":\"usb\",\"kind\":\"abs\",\"buttons\":%u,\"x\":%d,\"y\":%d,\"wheel\":%d,\"pan\":%d}",
+               buttons, x, y, vertical, horizontal);
+    return true;
+}
+
+//--------------------------------------------------------------------+
+// Fake BLE HID and relay
+//--------------------------------------------------------------------+
+static bool fake_ble = false;
+static bool fake_ble_deliver = true; // BTstack accepts submitted reports
+static uint8_t fake_ble_held = 0;     // ble_hid.c mouse_buttons_delivered
+
+bool ble_hid_init(void) { return true; }
+void ble_hid_task(void) {}
+bool ble_hid_enabled(void) { return true; }
+bool ble_hid_is_connected(void) { return fake_ble; }
+bool ble_hid_is_pairing(void) { return false; }
+int ble_hid_active_slot(void) { return 0; }
+const char *ble_hid_state_name(void) { return fake_ble ? "ready" : "advertising"; }
+const char *ble_hid_last_error(void) { return ""; }
+const char *ble_hid_adv_mode_name(void) { return fake_ble ? "off" : "undirected"; }
+uint32_t ble_hid_last_connected_ms(void) { return 1234; }
+uint8_t ble_hid_last_disconnect_reason(void) { return 0x13; }
+uint32_t ble_hid_connect_count(void) { return 2; }
+bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) { (void)slot; memset(out, 0, sizeof(*out)); return true; }
+int ble_hid_find_slot(const char *name) { (void)name; return -1; }
+ble_hid_result_t ble_hid_select_slot(int slot) { (void)slot; return BLE_HID_OK; }
+ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t t) {
+    (void)slot; (void)name; (void)t;
+    return BLE_HID_OK;
+}
+ble_hid_result_t ble_hid_disconnect(void) { return BLE_HID_OK; }
+ble_hid_result_t ble_hid_forget_slot(int slot) { (void)slot; return BLE_HID_OK; }
+uint8_t ble_hid_kbd_leds(void) { return 0; }
+int ble_hid_slots_json(char *buf, size_t cap) { return snprintf(buf, cap, "{\"ok\":true}"); }
+const char *ble_hid_result_message(ble_hid_result_t r) { (void)r; return "error"; }
+
+bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]) {
+    log_report("{\"t\":\"ble\",\"kind\":\"kbd\",\"mods\":%u,\"keys\":[%u,%u,%u,%u,%u,%u]}",
+               modifiers, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5]);
+    return true;
+}
+bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan) {
+    log_report("{\"t\":\"ble\",\"kind\":\"rel\",\"buttons\":%u,\"dx\":%d,\"dy\":%d,\"wheel\":%d,\"pan\":%d}",
+               buttons, dx, dy, wheel, pan);
+    if (fake_ble_deliver) fake_ble_held = buttons;
+    return true;
+}
+uint8_t ble_hid_mouse_buttons_held(void) { return fake_ble ? fake_ble_held : 0; }
+bool ble_hid_send_consumer(uint16_t usage) {
+    log_report("{\"t\":\"ble\",\"kind\":\"consumer\",\"usage\":%u}", usage);
+    return true;
+}
+
+//--------------------------------------------------------------------+
+// Fake lwIP TCP (HTTP server tests)
+//--------------------------------------------------------------------+
+static int fake_alloc_fail = 0;
+static int fake_aborts = 0;
+static void *fake_last_arg = NULL;
+static char tcp_out[4096];
+static size_t tcp_out_len = 0;
+
+void *test_http_conn_calloc(size_t size) { return fake_alloc_fail ? NULL : calloc(1, size); }
+void tcp_abort(struct tcp_pcb *p) { (void)p; fake_aborts++; }
+void tcp_arg(struct tcp_pcb *p, void *a) { (void)p; fake_last_arg = a; }
+u16_t tcp_sndbuf(struct tcp_pcb *p) { (void)p; return 0xFFFF; }
+err_t tcp_write(struct tcp_pcb *p, const void *d, u16_t len, u8_t f) {
+    (void)p; (void)f;
+    if (tcp_out_len + len >= sizeof(tcp_out)) return ERR_MEM;
+    memcpy(tcp_out + tcp_out_len, d, len);
+    tcp_out_len += len;
+    tcp_out[tcp_out_len] = '\0';
+    return ERR_OK;
+}
+
+void relay_client_task(bool wifi_up) { (void)wifi_up; }
+bool relay_client_enabled(void) { return false; }
+bool relay_client_connected(void) { return false; }
+const char *relay_client_state_name(void) { return "disabled"; }
+const char *relay_client_last_error(void) { return ""; }
+
+void reset_usb_boot(uint32_t a, uint32_t b) { (void)a; (void)b; }
+void watchdog_reboot(uint32_t a, uint32_t b, uint32_t c) { (void)a; (void)b; (void)c; }
+
+//--------------------------------------------------------------------+
+// Exports for ctypes
+//--------------------------------------------------------------------+
+static char resp[API_RESP_BUF_SIZE];
+static char dump[1 << 16];
+
+void t_init(void) {
+    critical_section_init(&hid_q_lock);
+    next_hid_send_at = get_absolute_time();
+}
+
+int t_dispatch(const char *method, const char *path, const char *body) {
+    return dispatch_api_request(method, path, body, true, resp, sizeof(resp));
+}
+const char *t_resp(void) { return resp; }
+
+// Host enumerates (SET_CONFIGURATION) when the pull-up is connected.
+void t_usb_enumerate(void) {
+    if (!fake_pullup) return;
+    fake_cfg = true;
+    tud_mount_cb();
+}
+void t_usb_unplug(void) {
+    fake_cfg = false;
+    tud_umount_cb();
+}
+void t_set_usb_suspended(int s) { fake_suspended = s != 0; }
+void t_set_usb_ready(int r) { fake_ready = r != 0; }
+void t_set_ble(int c) {
+    fake_ble = c != 0;
+    if (!fake_ble) fake_ble_held = 0;
+}
+void t_set_ble_deliver(int d) { fake_ble_deliver = d != 0; }
+void t_race_keepawake_disable(void) { race_keepawake_disable = 1; }
+int t_last_report_lock_depth(void) { return last_report_lock_depth; }
+int t_mouse_buttons(void) { return current_mouse_buttons; }
+int t_usb_pullup(void) { return fake_pullup ? 1 : 0; }
+int t_usb_connects(void) { return fake_connects; }
+int t_usb_disconnects(void) { return fake_disconnects; }
+int t_usb_ready(void) { return usb_ready() ? 1 : 0; }
+int t_lock_depth(void) { return test_lwip_lock_depth; }
+int t_usb_wakeups(void) { return fake_wakeups; }
+
+// lwIP accept callback with a fake pcb; returns its err_t.
+int t_http_accept(int fail_alloc) {
+    static struct tcp_pcb pcb;
+    fake_alloc_fail = fail_alloc;
+    fake_last_arg = NULL;
+    int err = http_accept_cb(NULL, &pcb, ERR_OK);
+    fake_alloc_fail = 0;
+    if (err == ERR_OK && fake_last_arg) http_close((http_conn_t *)fake_last_arg);
+    return err;
+}
+int t_tcp_aborts(void) { return fake_aborts; }
+
+// Feeds raw[0..len) to a fresh HTTP connection in `chunk`-byte segments
+// (0 = one segment) and returns the response bytes written ("" = none yet).
+const char *t_http_request(const char *raw, int len, int chunk) {
+    static struct tcp_pcb pcb;
+    tcp_out_len = 0;
+    tcp_out[0] = '\0';
+    fake_last_arg = NULL;
+    if (http_accept_cb(NULL, &pcb, ERR_OK) != ERR_OK || !fake_last_arg) return "accept failed";
+    http_conn_t *c = (http_conn_t *)fake_last_arg;
+    c->pcb = &pcb;
+    int off = 0;
+    if (chunk <= 0) chunk = len;
+    while (off < len && !c->responded) {
+        int n = (len - off < chunk) ? len - off : chunk;
+        struct pbuf p = {.tot_len = (u16_t)n, .payload = raw + off};
+        http_recv_cb(c, &pcb, &p, ERR_OK);
+        off += n;
+    }
+    http_close(c);
+    return tcp_out;
+}
+
+// ble_directed.h state machine (ble_hid.c directed advertising).
+int t_ble_directed_step(int *state, int ev, int status) {
+    ble_directed_state_t st = (ble_directed_state_t)*state;
+    int act = (int)ble_directed_step(&st, (ble_directed_event_t)ev, (uint8_t)status);
+    *state = (int)st;
+    return act;
+}
+
+// Runs the main-loop tasks for `ms` milliseconds of fake time (1 ms ticks;
+// keep-awake on its 50 ms poll like the firmware).
+void t_run(uint32_t ms) {
+    for (uint32_t i = 0; i < ms; i++) {
+        tud_task();
+        usb_power_task();
+        hid_task();
+        if ((test_now_us / 1000u) % 50u == 0) keepawake_task();
+        test_now_us += 1000u;
+    }
+}
+void t_advance_ms(uint32_t ms) { test_now_us += (uint64_t)ms * 1000u; }
+
+int t_queue_count(void) { return hid_queue_count() + (has_active_ev ? 1 : 0); }
+
+const char *t_queue_dump(void) {
+    size_t pos = 0;
+    pos += (size_t)snprintf(dump + pos, sizeof(dump) - pos, "[");
+    uint16_t i = hid_q_tail;
+    bool first = true;
+    while (i != hid_q_head && pos + 160 < sizeof(dump)) {
+        const hid_event_t *e = &hid_queue[i];
+        pos += (size_t)snprintf(dump + pos, sizeof(dump) - pos,
+                                "%s{\"type\":%d,\"tr\":%u,\"flags\":%u,\"delay\":%u,\"a\":%u,\"b\":%d,\"c\":%d,"
+                                "\"usage\":%u,\"keys\":[%u,%u,%u,%u,%u,%u]}",
+                                first ? "" : ",", (int)e->type, e->transport, e->flags, e->delay_ms,
+                                e->type == EV_KBD ? e->u.kbd.modifiers
+                                    : (e->type == EV_MOUSE_ABS ? e->u.abs.buttons : e->u.rel.buttons),
+                                e->type == EV_MOUSE_ABS ? e->u.abs.x : e->u.rel.dx,
+                                e->type == EV_MOUSE_ABS ? e->u.abs.y : e->u.rel.dy,
+                                e->u.consumer.usage, e->u.kbd.keys[0], e->u.kbd.keys[1], e->u.kbd.keys[2],
+                                e->u.kbd.keys[3], e->u.kbd.keys[4], e->u.kbd.keys[5]);
+        first = false;
+        i = (uint16_t)((i + 1) % HID_QUEUE_CAP);
+    }
+    snprintf(dump + pos, sizeof(dump) - pos, "]");
+    return dump;
+}
+
+const char *t_reports(void) { return reports; }
+void t_clear_reports(void) {
+    reports_len = 0;
+    reports[0] = '\0';
+}

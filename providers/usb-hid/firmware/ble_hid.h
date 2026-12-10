@@ -16,6 +16,10 @@
  * BLE HID-over-GATT peripheral (keyboard + relative mouse + consumer control)
  * with six named host slots persisted in flash.
  *
+ * Reconnect advertising for a paired slot starts with a short high-duty-cycle
+ * directed burst (ADV_DIRECT_IND) to the bonded host, then falls back to
+ * undirected ADV_IND.
+ *
  * Each slot advertises from its own deterministic Random Static address
  * (derived from the RP2350 unique board ID and the slot index), so only the
  * host bonded to the selected slot can reconnect; other bonded hosts do not
@@ -69,6 +73,18 @@ const char *ble_hid_state_name(void);
 /* Last persistence/flash problem (static text), "" when none. */
 const char *ble_hid_last_error(void);
 
+/* Health telemetry.
+ * Advertising mode: "off" (not advertising, including while connected),
+ * "pairing", "directed" (high-duty ADV_DIRECT_IND reconnect burst to the
+ * active slot's bonded host, at most ~1.28 s) or "undirected" (ADV_IND). */
+const char *ble_hid_adv_mode_name(void);
+/* uptime_ms of the last verified connection (0 if none since boot). */
+uint32_t ble_hid_last_connected_ms(void);
+/* HCI reason code of the last disconnection of our link (0 if none). */
+uint8_t ble_hid_last_disconnect_reason(void);
+/* Verified connections (bonded reconnect or completed pairing) since boot. */
+uint32_t ble_hid_connect_count(void);
+
 bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out);
 /* Slot index whose name equals `name` (case-sensitive), or -1. */
 int ble_hid_find_slot(const char *name);
@@ -87,6 +103,12 @@ ble_hid_result_t ble_hid_forget_slot(int slot);
 bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]);
 bool ble_hid_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan);
 bool ble_hid_send_consumer(uint16_t usage);
+
+/* Mouse buttons the BLE host holds: the last mouse report BTstack actually
+ * accepted for transmission, OR'ed with a submitted mouse report that is
+ * still pending (so a caller never assumes "released" too early). 0 when
+ * not connected; a new connection starts with nothing held. */
+uint8_t ble_hid_mouse_buttons_held(void);
 
 /* Keyboard LED state last written by the BLE host (0 when none). */
 uint8_t ble_hid_kbd_leds(void);

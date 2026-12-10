@@ -17,6 +17,7 @@
  */
 
 #include "ble_hid.h"
+#include "ble_directed.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -51,9 +52,9 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.4.0"
+#define HID_FW_VERSION_STRING "0.5.0"
 #endif
-#define HID_FW_VERSION_BCD 0x0040
+#define HID_FW_VERSION_BCD 0x0500
 
 //--------------------------------------------------------------------+
 // HID report map (Report IDs 1..3)
@@ -218,6 +219,56 @@ static bool pairing = false;
 static absolute_time_t pairing_deadline;
 static btstack_timer_source_t pairing_timer;
 static btstack_timer_source_t verify_timer;
+static btstack_timer_source_t directed_timer;
+
+// Directed reconnect burst: armed when reconnect advertising starts for a
+// paired slot (boot, select, disconnect) and consumed by apply_advertising().
+static bool directed_wanted = false;
+// Current ADV_DIRECT_IND burst (see ble_directed.h): pending until the
+// controller acknowledges its enable, so a late completion from an earlier
+// advertising command cannot be mistaken for this burst's.
+static ble_directed_state_t directed_state = BLE_DIRECTED_IDLE;
+
+// Why the last directed burst ended (diagnostics; DIR_END_NONE while a burst
+// runs). Also marks a fallback deferred to directed_timer: while it is
+// pending, further advertising events must not re-arm the burst.
+typedef enum {
+    DIR_END_NONE = 0,
+    DIR_END_CONNECTED,   // the bonded host connected during the burst
+    DIR_END_BURST,       // burst length elapsed without a connection
+    DIR_END_ACK_TIMEOUT, // parameter/enable never acknowledged
+    DIR_END_PARAMS_ERR,  // LE Set Advertising Parameters failed
+    DIR_END_ENABLE_ERR,  // LE Set Advertise Enable failed
+    DIR_END_TIMEOUT_3C,  // controller directed-advertising timeout (unexpected)
+    DIR_END_CANCELLED,   // superseded by another advertising change
+} dir_end_t;
+static dir_end_t directed_end = DIR_END_NONE;
+static bool directed_fallback_pending = false;
+// Set for the rest of the boot once BTstack may hold a phantom connection
+// (failed LE Connection Complete not reported as peripheral): directed
+// bursts stop, since each further 0x3C would be another failed completion.
+static bool directed_disabled = false;
+
+// Directed and HCI diagnostics (GET /ble/slots "diag").
+static uint32_t directed_bursts = 0;
+static uint32_t directed_connects = 0;
+static uint32_t directed_fallbacks = 0;
+static uint32_t directed_start_ms = 0;
+static uint32_t directed_end_ms = 0;
+static uint32_t adv_err_count = 0;
+static uint16_t adv_err_opcode = 0;
+static uint8_t adv_err_status = 0;
+static uint32_t conn_fail_count = 0;
+static uint8_t conn_fail_status = 0;
+static uint8_t conn_fail_role = 0;
+// BTstack's own count of hci_connection_t entries
+// (BTSTACK_EVENT_NR_CONNECTIONS_CHANGED).
+static uint8_t hci_nr_connections = 0;
+
+// Health telemetry (verified connections only).
+static uint32_t last_connected_ms = 0;
+static uint8_t last_disconnect_reason = 0;
+static uint32_t connect_count = 0;
 
 static hci_con_handle_t con_handle = HCI_CON_HANDLE_INVALID;
 static bool con_verified = false;
@@ -228,6 +279,9 @@ static uint8_t pending_report_id = 0;
 static uint8_t pending_report[8];
 static uint8_t pending_report_len = 0;
 static absolute_time_t pending_since;
+// Buttons of the last mouse report hids_device_send_input_report_for_id()
+// accepted on the current connection (keep-awake must not nudge over them).
+static uint8_t mouse_buttons_delivered = 0;
 
 static char device_name[24];
 static uint8_t adv_data[31];
@@ -238,6 +292,12 @@ static btstack_packet_callback_registration_t sm_event_cb;
 
 #define VERIFY_TIMEOUT_MS 10000
 #define REPORT_STALE_MS   500
+// Low-duty-cycle ADV_DIRECT_IND has no controller timeout (ble_directed.h):
+// once the enable is acknowledged, DIRECTED_BURST_MS bounds the burst before
+// the fallback to ADV_IND. Before that, DIRECTED_ENABLE_TIMEOUT_MS bounds the
+// wait for the parameter/enable acknowledgments.
+#define DIRECTED_BURST_MS 1280
+#define DIRECTED_ENABLE_TIMEOUT_MS 1000
 
 static inline void ctx_lock(void) {
     async_context_acquire_lock_blocking(cyw43_arch_async_context());
@@ -443,35 +503,138 @@ static void build_adv_data(int slot) {
     adv_data_len = pos;
 }
 
+static void stop_directed_timer(void) {
+    btstack_run_loop_remove_timer(&directed_timer);
+}
+
+static void start_directed_timer(uint32_t ms) {
+    btstack_run_loop_remove_timer(&directed_timer);
+    btstack_run_loop_set_timer(&directed_timer, ms);
+    btstack_run_loop_add_timer(&directed_timer);
+}
+
+static uint32_t now_ms(void) {
+    return to_ms_since_boot(get_absolute_time());
+}
+
+// Ends the current directed burst, if any, recording why, and cancels its
+// timer (including a deferred fallback).
+static void directed_finish(dir_end_t why) {
+    if (directed_state != BLE_DIRECTED_IDLE) {
+        directed_end = why;
+        directed_end_ms = now_ms();
+        if (why == DIR_END_CONNECTED) {
+            directed_connects++;
+        } else if (why != DIR_END_CANCELLED) {
+            directed_fallbacks++;
+        }
+    }
+    directed_state = BLE_DIRECTED_IDLE;
+    directed_fallback_pending = false;
+    stop_directed_timer();
+}
+
 // Apply adv_mode for the active slot. Only called while not connected.
+// A pending directed request (directed_wanted) for a paired slot starts a
+// low-duty-cycle ADV_DIRECT_IND burst to that host first (never high duty:
+// see ble_directed.h); directed_fallback() then switches to undirected ADV_IND.
 static void apply_advertising(void) {
     gap_advertisements_enable(0);
+    directed_finish(DIR_END_CANCELLED);
+    bool want_directed = directed_wanted;
+    directed_wanted = false;
     if (adv_mode == ADV_OFF) return;
 
     int slot = store.active_slot;
+    const slot_rec_t *s = &store.slots[slot];
     build_adv_data(slot);
     // Sets GAP random address mode to static: advertising then uses own
     // address type "random" with this slot's address.
     gap_random_address_set(slot_addr[slot]);
 
+    uint8_t peer_type = 0;
+    if (want_directed && !directed_disabled && adv_mode == ADV_RECONNECT && s->paired &&
+        ble_directed_peer_type(s->peer_addr_type, &peer_type)) {
+        bd_addr_t peer;
+        memcpy(peer, s->peer_addr, 6);
+        // ADV_DIRECT_IND carries no AdvData; the data is still set so the
+        // undirected fallback has it.
+        gap_advertisements_set_params(0x0020, 0x0030, BLE_DIRECTED_ADV_TYPE, peer_type, peer, 0x07, 0x00);
+        gap_advertisements_set_data(adv_data_len, adv_data);
+        gap_advertisements_enable(1);
+        // Not live until the controller acknowledges this burst's parameters
+        // and enable (ble_directed_step); the timer covers a lost ack.
+        directed_state = BLE_DIRECTED_PENDING;
+        directed_end = DIR_END_NONE;
+        directed_bursts++;
+        directed_start_ms = now_ms();
+        start_directed_timer(DIRECTED_ENABLE_TIMEOUT_MS);
+        return;
+    }
+
     bd_addr_t null_addr;
     memset(null_addr, 0, sizeof(null_addr));
     // 20-30 ms connectable undirected advertising for fast (re)connection;
     // the dongle is USB powered, so power is not a concern.
-    gap_advertisements_set_params(0x0020, 0x0030, 0 /* ADV_IND */, 0, null_addr, 0x07, 0x00);
+    gap_advertisements_set_params(0x0020, 0x0030, 0x00 /* ADV_IND */, 0, null_addr, 0x07, 0x00);
     gap_advertisements_set_data(adv_data_len, adv_data);
     gap_advertisements_enable(1);
+}
+
+// The directed burst ended without a connection (burst length elapsed, a
+// failed parameter/enable command, a missing acknowledgment, or an
+// unexpected 0x3C): continue with undirected advertising. Runs only from
+// directed_timer, never from inside BTstack's HCI event dispatch.
+static void directed_fallback(dir_end_t why) {
+    if (directed_state == BLE_DIRECTED_IDLE) return;
+    directed_finish(why);
+    if (con_handle == HCI_CON_HANDLE_INVALID && hci_working) apply_advertising();
+}
+
+// Feeds an advertising-related HCI event to the directed burst tracker.
+// Called from packet_handler, i.e. inside BTstack's dispatch of an HCI event:
+// a fallback is deferred to directed_timer (0 ms) so that advertising is not
+// re-applied re-entrantly from the event that ended the burst.
+static dir_end_t directed_pending_end = DIR_END_NONE;
+static void directed_event(ble_directed_event_t ev, uint8_t status) {
+    // A fallback is already scheduled: nothing may re-arm this burst.
+    if (directed_fallback_pending) return;
+    switch (ble_directed_step(&directed_state, ev, status)) {
+        case BLE_DIRECTED_ACT_ARM_BURST_TIMER:
+            start_directed_timer(DIRECTED_BURST_MS);
+            break;
+        case BLE_DIRECTED_ACT_FALLBACK:
+            directed_pending_end = (ev == BLE_DIRECTED_EV_PARAMS_COMPLETE)   ? DIR_END_PARAMS_ERR
+                                   : (ev == BLE_DIRECTED_EV_ENABLE_COMPLETE) ? DIR_END_ENABLE_ERR
+                                                                             : DIR_END_TIMEOUT_3C;
+            directed_fallback_pending = true;
+            start_directed_timer(0);
+            break;
+        case BLE_DIRECTED_ACT_NONE:
+            break;
+    }
+}
+
+// Arm a directed burst for the next apply_advertising() in reconnect mode.
+static void want_directed_reconnect(void) {
+    directed_wanted = (adv_mode == ADV_RECONNECT);
 }
 
 static void reset_connection_state(void) {
     con_handle = HCI_CON_HANDLE_INVALID;
     con_verified = false;
     report_pending = false;
+    mouse_buttons_delivered = 0;
     btstack_run_loop_remove_timer(&verify_timer);
 }
 
 static void stop_pairing_timer(void) {
     btstack_run_loop_remove_timer(&pairing_timer);
+}
+
+static void note_verified_connection(void) {
+    last_connected_ms = now_ms();
+    connect_count++;
 }
 
 // Disconnect if connected (advertising is re-applied on the disconnection
@@ -508,6 +671,14 @@ static void pairing_timeout_handler(btstack_timer_source_t *ts) {
     }
 }
 
+static void directed_timeout_handler(btstack_timer_source_t *ts) {
+    (void)ts;
+    dir_end_t why = directed_fallback_pending                 ? directed_pending_end
+                    : (directed_state == BLE_DIRECTED_ACTIVE) ? DIR_END_BURST
+                                                              : DIR_END_ACK_TIMEOUT;
+    directed_fallback(why);
+}
+
 static void verify_timeout_handler(btstack_timer_source_t *ts) {
     (void)ts;
     if (con_handle != HCI_CON_HANDLE_INVALID && !con_verified && !pairing) {
@@ -536,6 +707,7 @@ static void verify_peer(hci_con_handle_t handle) {
         type == s->peer_addr_type && memcmp(addr, s->peer_addr, 6) == 0) {
         con_verified = true;
         btstack_run_loop_remove_timer(&verify_timer);
+        note_verified_connection();
         return;
     }
     // Encrypted with a bond that does not belong to the selected slot.
@@ -576,6 +748,7 @@ static void pairing_complete(hci_con_handle_t handle) {
     adv_mode = ADV_RECONNECT;
     con_verified = true;
     btstack_run_loop_remove_timer(&verify_timer);
+    note_verified_connection();
 }
 
 //--------------------------------------------------------------------+
@@ -593,7 +766,13 @@ static uint16_t att_read_callback(hci_con_handle_t handle, uint16_t att_handle, 
 
 static void send_pending_report(hci_con_handle_t handle) {
     if (!report_pending || handle != con_handle) return;
-    hids_device_send_input_report_for_id(con_handle, pending_report_id, pending_report, pending_report_len);
+    uint8_t status = hids_device_send_input_report_for_id(con_handle, pending_report_id, pending_report,
+                                                          pending_report_len);
+    // Only a report BTstack accepted changes what the host holds; a failed
+    // send is dropped and the cached button state stays as it was.
+    if (status == ERROR_CODE_SUCCESS && pending_report_id == REPORT_ID_MOUSE) {
+        mouse_buttons_delivered = pending_report[0];
+    }
     report_pending = false;
 }
 
@@ -612,11 +791,29 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             }
             break;
 
+        case HCI_EVENT_COMMAND_COMPLETE: {
+            uint16_t opcode = hci_event_command_complete_get_command_opcode(packet);
+            uint8_t status = hci_event_command_complete_get_return_parameters(packet)[0];
+            if (opcode == HCI_OPCODE_HCI_LE_SET_ADVERTISING_PARAMETERS) {
+                directed_event(BLE_DIRECTED_EV_PARAMS_COMPLETE, status);
+            } else if (opcode == HCI_OPCODE_HCI_LE_SET_ADVERTISE_ENABLE) {
+                directed_event(BLE_DIRECTED_EV_ENABLE_COMPLETE, status);
+            }
+            break;
+        }
+
         case HCI_EVENT_META_GAP:
             if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE) break;
+            if (gap_subevent_le_connection_complete_get_status(packet) == ERROR_CODE_DIRECTED_ADVERTISING_TIMEOUT) {
+                // The bonded host did not answer the directed burst -- unless
+                // this 0x3C belongs to an earlier burst (ble_directed.h).
+                directed_event(BLE_DIRECTED_EV_TIMEOUT_3C, ERROR_CODE_DIRECTED_ADVERTISING_TIMEOUT);
+                break;
+            }
             if (gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
             if (gap_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_SLAVE) break;
             reset_connection_state();
+            directed_finish(DIR_END_CONNECTED);
             con_handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
             if (adv_mode == ADV_OFF) {
                 // Raced with disconnect/forget: nobody should be connected.
@@ -634,7 +831,10 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
 
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             if (hci_event_disconnection_complete_get_connection_handle(packet) != con_handle) break;
+            last_disconnect_reason = hci_event_disconnection_complete_get_reason(packet);
             reset_connection_state();
+            directed_finish(DIR_END_CANCELLED);
+            want_directed_reconnect();
             if (hci_working) apply_advertising();
             break;
 
@@ -765,9 +965,11 @@ bool ble_hid_init(void) {
 
     btstack_run_loop_set_timer_handler(&pairing_timer, pairing_timeout_handler);
     btstack_run_loop_set_timer_handler(&verify_timer, verify_timeout_handler);
+    btstack_run_loop_set_timer_handler(&directed_timer, directed_timeout_handler);
 
     build_adv_data(store.active_slot);
     adv_mode = store.slots[store.active_slot].paired ? ADV_RECONNECT : ADV_OFF;
+    want_directed_reconnect();
     ble_up = true;
     hci_power_control(HCI_POWER_ON);
     ctx_unlock();
@@ -815,6 +1017,33 @@ const char *ble_hid_last_error(void) {
     return last_error;
 }
 
+const char *ble_hid_adv_mode_name(void) {
+    if (!ble_up) return "off";
+    const char *s;
+    ctx_lock();
+    if (!hci_working || con_handle != HCI_CON_HANDLE_INVALID || adv_mode == ADV_OFF) {
+        s = "off";
+    } else if (adv_mode == ADV_PAIRING) {
+        s = "pairing";
+    } else {
+        s = (directed_state != BLE_DIRECTED_IDLE) ? "directed" : "undirected";
+    }
+    ctx_unlock();
+    return s;
+}
+
+uint32_t ble_hid_last_connected_ms(void) {
+    return ble_up ? last_connected_ms : 0;
+}
+
+uint8_t ble_hid_last_disconnect_reason(void) {
+    return ble_up ? last_disconnect_reason : 0;
+}
+
+uint32_t ble_hid_connect_count(void) {
+    return ble_up ? connect_count : 0;
+}
+
 bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) {
     if (slot < 0 || slot >= BLE_SLOT_COUNT || !out) return false;
     ctx_lock();
@@ -851,11 +1080,13 @@ ble_hid_result_t ble_hid_select_slot(int slot) {
     } else {
         pairing = false;
         stop_pairing_timer();
+        stop_directed_timer();
         if (store.active_slot != slot) {
             store.active_slot = (uint8_t)slot;
             store_mark_dirty();
         }
         adv_mode = ADV_RECONNECT;
+        want_directed_reconnect();
         restart_link();
     }
     ctx_unlock();
@@ -894,6 +1125,8 @@ ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t time
         pairing = true;
         pairing_deadline = make_timeout_time_ms(timeout_s * 1000u);
         stop_pairing_timer();
+        directed_finish(DIR_END_CANCELLED);
+        directed_wanted = false;
         btstack_run_loop_set_timer(&pairing_timer, timeout_s * 1000u);
         btstack_run_loop_add_timer(&pairing_timer);
         adv_mode = ADV_PAIRING;
@@ -909,6 +1142,8 @@ ble_hid_result_t ble_hid_disconnect(void) {
     pairing = false;
     stop_pairing_timer();
     adv_mode = ADV_OFF;
+    directed_finish(DIR_END_CANCELLED);
+    directed_wanted = false;
     gap_advertisements_enable(0);
     if (con_handle != HCI_CON_HANDLE_INVALID) gap_disconnect(con_handle);
     ctx_unlock();
@@ -924,6 +1159,8 @@ ble_hid_result_t ble_hid_forget_slot(int slot) {
         pairing = false;
         stop_pairing_timer();
         adv_mode = ADV_OFF;
+        directed_finish(DIR_END_CANCELLED);
+        directed_wanted = false;
         gap_advertisements_enable(0);
         if (con_handle != HCI_CON_HANDLE_INVALID) gap_disconnect(con_handle);
     }
@@ -978,6 +1215,18 @@ bool ble_hid_send_consumer(uint16_t usage) {
     return submit_report(REPORT_ID_CONSUMER, r, sizeof(r));
 }
 
+uint8_t ble_hid_mouse_buttons_held(void) {
+    if (!ble_up) return 0;
+    ctx_lock();
+    uint8_t held = 0;
+    if (con_handle != HCI_CON_HANDLE_INVALID) {
+        held = mouse_buttons_delivered;
+        if (report_pending && pending_report_id == REPORT_ID_MOUSE) held |= pending_report[0];
+    }
+    ctx_unlock();
+    return held;
+}
+
 uint8_t ble_hid_kbd_leds(void) {
     return kbd_leds;
 }
@@ -987,12 +1236,15 @@ int ble_hid_slots_json(char *buf, size_t cap) {
     if (!ble_up) {
         int n = snprintf(buf, cap,
                          "{\"ok\":true,\"enabled\":false,\"active_slot\":-1,\"connected\":false,"
-                         "\"pairing\":false,\"state\":\"off\",\"slots\":[]}");
+                         "\"pairing\":false,\"state\":\"off\",\"adv_mode\":\"off\","
+                         "\"last_connected_ms\":0,\"last_disconnect_reason\":0,\"connect_count\":0,"
+                         "\"slots\":[]}");
         return (n < 0 || (size_t)n >= cap) ? -1 : n;
     }
     ctx_lock();
     // The lock is recursive, so the state name is taken from the same snapshot.
     const char *state = ble_hid_state_name();
+    const char *adv = ble_hid_adv_mode_name();
     bool connected = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
     uint32_t remaining_s = 0;
     if (pairing) {
@@ -1002,9 +1254,13 @@ int ble_hid_slots_json(char *buf, size_t cap) {
     size_t pos = 0;
     int n = snprintf(buf, cap,
                      "{\"ok\":true,\"enabled\":true,\"active_slot\":%u,\"connected\":%s,"
-                     "\"pairing\":%s,\"pairing_remaining_s\":%lu,\"state\":\"%s\",\"error\":\"%s\",\"slots\":[",
+                     "\"pairing\":%s,\"pairing_remaining_s\":%lu,\"state\":\"%s\",\"error\":\"%s\","
+                     "\"adv_mode\":\"%s\",\"last_connected_ms\":%lu,\"last_disconnect_reason\":%u,"
+                     "\"connect_count\":%lu,\"slots\":[",
                      (unsigned)store.active_slot, connected ? "true" : "false",
-                     pairing ? "true" : "false", (unsigned long)remaining_s, state, last_error);
+                     pairing ? "true" : "false", (unsigned long)remaining_s, state, last_error,
+                     adv, (unsigned long)last_connected_ms, (unsigned)last_disconnect_reason,
+                     (unsigned long)connect_count);
     if (n < 0 || (size_t)n >= cap) {
         ctx_unlock();
         return -1;
