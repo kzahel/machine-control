@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +43,176 @@ def _load_build_script():
 
 
 build_and_flash = _load_build_script()
+
+
+def uf2_block(index, count, data, *, family=0xE48BFF59, address=None, flags=0x2000) -> bytes:
+    if address is None:
+        address = 0x10000000 + 256 * index
+    header = struct.pack("<8I", 0x0A324655, 0x9E5D5157, flags, address, len(data), index, count, family)
+    return header + data.ljust(476, b"\0") + struct.pack("<I", 0x0AB16F30)
+
+
+class OtaCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.path = Path(work.name) / "image.bin"
+        self.image = bytes(range(256)) * 25 + b"last"
+        self.path.write_bytes(self.image)
+        self.status = {"ok": True, "partition_table": True, "active_partition": 0, "target_partition": 1,
+                       "target_size": 0x1FC000, "pending_buy": False, "state": "idle"}
+        self.commit = {"ok": True, "rebooting": "ota", "target_partition": 1}
+        self.parser = hidctl.build_parser()
+
+    def flash(self, call, *flags):
+        return hidctl.dispatch(self.parser.parse_args(["ota", "flash", str(self.path), *flags]), call)
+
+    def test_extracts_contiguous_rp2350_uf2_with_sdk_e10_marker(self) -> None:
+        early = uf2_block(0, 2, b"A" * 256)
+        late = uf2_block(1, 2, b"B" * 256)
+        sdk_e10 = bytearray(uf2_block(0, 2, b"\xef" * 256, family=0xE48BFF57, flags=0xA000, address=0x10FFFF00))
+        struct.pack_into("<I", sdk_e10, 288, 0x9957E304)
+        self.assertEqual(hidctl.uf2_to_bin(sdk_e10 + late + early), b"A" * 256 + b"B" * 256)
+        self.path = self.path.with_suffix(".uf2")
+        self.path.write_bytes(sdk_e10 + early + late)
+        self.assertEqual(hidctl.read_ota_image(self.path), b"A" * 256 + b"B" * 256)
+
+    def test_rejects_wrong_family_gaps_duplicates_and_oversized_images(self) -> None:
+        page = b"A" * 256
+        first = uf2_block(0, 2, page)
+        bad_images = [
+            b"", first[:-1], b"x" + first[1:], first,
+            first + first, first + uf2_block(1, 2, page, address=0x10000200),
+            first + uf2_block(1, 2, page, family=0xE48BFF58),
+            first + uf2_block(1, 2, page, family=0xE48BFF57, address=0x10FFFF00),
+            uf2_block(0, 8129, page),
+        ]
+        for raw in bad_images:
+            with self.subTest(bytes=len(raw)), self.assertRaises(ValueError):
+                hidctl.uf2_to_bin(raw)
+        for size in (255, hidctl.OTA_SLOT_BYTES + 1):
+            with self.path.open("wb") as f:
+                f.truncate(size)
+            with self.assertRaises(ValueError):
+                hidctl.read_ota_image(self.path)
+
+    def test_status_and_abort_use_shared_api_routes(self) -> None:
+        call = mock.Mock(return_value={"ok": True})
+        for name, method, payload in (("status", "GET", None), ("abort", "POST", {})):
+            self.assertEqual(hidctl.dispatch(self.parser.parse_args(["ota", name]), call), {"ok": True})
+            call.assert_called_with(method, f"/ota/{name}", payload)
+
+    def test_dry_run_checks_target_and_never_posts(self) -> None:
+        call = mock.Mock(return_value=self.status)
+        result = self.flash(call, "--dry-run")
+        self.assertEqual(result, {"ok": True, "dry_run": True, "size": len(self.image),
+                                  "sha256": hashlib.sha256(self.image).hexdigest(),
+                                  "target_partition": 1, "chunk_bytes": 4096})
+        call.assert_called_once_with("GET", "/ota/status", None)
+
+    def test_preflight_rejects_unprovisioned_or_too_small_slot(self) -> None:
+        for override in ({"partition_table": False}, {"target_size": 256}, {"pending_buy": True},
+                         {"target_partition": -1}, {"state": "rebooting"}):
+            with self.subTest(override=override):
+                call = mock.Mock(return_value=self.status | override)
+                with self.assertRaises(hidctl.HidctlError):
+                    self.flash(call)
+                call.assert_called_once_with("GET", "/ota/status", None)
+
+    def test_retries_only_busy_chunk_and_commit_and_prints_progress_to_stderr(self) -> None:
+        busy = hidctl.HttpStatusError(409, "HTTP 409 ...", "ota write busy")
+        call = mock.Mock(side_effect=[self.status, {"ok": True}, {"ok": True}, busy,
+                                     {"ok": True}, busy, self.commit.copy()])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (mock.patch.object(hidctl.time, "sleep") as sleep, contextlib.redirect_stdout(stdout),
+              contextlib.redirect_stderr(stderr)):
+            result = self.flash(call)
+        self.assertEqual(result, self.commit)
+        chunks = call.call_args_list[2:5]
+        self.assertEqual(chunks[1], chunks[2])
+        self.assertEqual(chunks[0].args[2]["offset"], 0)
+        self.assertEqual(chunks[1].args[2]["offset"], 4096)
+        self.assertEqual(b"".join(base64.b64decode(item.args[2]["data"]) for item in chunks[:2]), self.image)
+        self.assertEqual(call.call_args_list[-2:], [mock.call("POST", "/ota/commit", {})] * 2)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn(f"{len(self.image)}/{len(self.image)} bytes", stderr.getvalue())
+
+    def test_conflicts_other_than_busy_are_not_retried(self) -> None:
+        conflict = hidctl.HttpStatusError(409, "HTTP 409 ...", "OTA is not receiving")
+        call = mock.Mock(side_effect=[self.status, {"ok": True}, conflict])
+        with self.assertRaises(hidctl.HttpStatusError):
+            self.flash(call)
+        self.assertEqual(call.call_count, 3)
+
+    def test_wait_polls_both_statuses_until_target_is_confirmed(self) -> None:
+        old = {"ok": True, "ota_active_partition": 0, "ota_pending_buy": False, "version": "0.7.0"}
+        trial = old | {"ota_active_partition": 1, "ota_pending_buy": True}
+        new = trial | {"ota_pending_buy": False}
+        trial_ota = self.status | {"active_partition": 1, "pending_buy": True}
+        new_ota = trial_ota | {"pending_buy": False}
+        call = mock.Mock(side_effect=[
+            self.status, {"ok": True}, {"ok": True}, {"ok": True}, self.commit.copy(),
+            hidctl.HttpStatusError(503, "offline"), old, self.status, trial, trial_ota, new, new_ota,
+        ])
+        with mock.patch.object(hidctl.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            result = self.flash(call, "--wait")
+        self.assertEqual(result, self.commit | {"confirmed": True, "active_partition": 1, "version": "0.7.0"})
+        self.assertEqual(call.call_args_list[5:], [
+            mock.call("GET", path, None)
+            for path in ("/status", "/status", "/ota/status", "/status", "/ota/status", "/status", "/ota/status")
+        ])
+
+    def test_wait_times_out_if_old_slot_returns(self) -> None:
+        call = mock.Mock(side_effect=lambda _method, path, _payload: self.status if path == "/ota/status"
+                         else {"ok": True, "ota_active_partition": 0, "ota_pending_buy": False})
+        with (mock.patch.object(hidctl.time, "monotonic", side_effect=[0, 0, 0, 0, 2, 2]),
+              self.assertRaisesRegex(hidctl.HidctlError, "did not confirm")):
+            hidctl.wait_for_ota(call, 1, 1)
+
+    def test_main_prints_only_json_with_authenticated_relay(self) -> None:
+        server = FakeServer({
+            ("GET", "/d/test-device/ota/status"): (200, self.status),
+            ("POST", "/d/test-device/ota/chunk"): (409, {"ok": False, "error": "ota write busy"}),
+        })
+        self.addCleanup(server.close)
+        secrets = self.path.with_suffix(".json")
+        secrets.write_text(json.dumps({"relay_url": server.url, "device_id": "test-device",
+                                       "relay_client_token": FAKE_RELAY_CLIENT_TOKEN}), encoding="utf-8")
+        registry = secrets.with_name("registry.json")
+        registry.write_text('{"testbeds":[]}', encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = hidctl.main(["--registry", str(registry), "--secrets", str(secrets),
+                              "--via", "relay", "ota", "flash", str(self.path), "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(server.requests[0]["auth"], f"Bearer {FAKE_RELAY_CLIENT_TOKEN}")
+        with self.assertRaises(hidctl.HttpStatusError) as caught:
+            hidctl.http_json(server.url + "/d/test-device/ota/chunk", "POST", {})
+        self.assertEqual((caught.exception.status, caught.exception.error), (409, "ota write busy"))
+
+
+@unittest.skipUnless(shutil.which("picotool"), "picotool not on PATH")
+class OtaProvisioningTests(unittest.TestCase):
+    def test_real_picotool_partition_table_and_provision_command_ranges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "partition_table.uf2"
+            binary = Path(tmp) / "firmware.bin"
+            binary.write_bytes(b"\xff" * 256)
+            info = io.StringIO()
+            with (mock.patch.object(build_and_flash, "PARTITION_UF2", artifact),
+                  mock.patch.object(build_and_flash, "BIN_PATH", binary), contextlib.redirect_stdout(info)):
+                commands = build_and_flash.provision_ota_commands()
+            self.assertTrue(artifact.exists())
+            self.assertIn("partition 0 (A):       00002000->001fe000", info.getvalue())
+            self.assertIn("partition 1 (B w/ 0):  001fe000->003fa000", info.getvalue())
+            self.assertIn("hash:                  verified", info.getvalue())
+            self.assertIn("'rp2350-arm-s'", info.getvalue())
+            self.assertEqual(commands[0][:5], ["picotool", "load", "--ignore-partitions", "-v", str(artifact)])
+            self.assertEqual(commands[1][4:7], [str(binary), "-o", "0x10002000"])
+            self.assertEqual(commands[2][:3], ["picotool", "reboot", "-a"])
 
 
 class FakeServer:
@@ -1437,7 +1611,8 @@ class FirmwareBleConfigTests(unittest.TestCase):
 
     def test_slot_sector_below_btstack_bank(self) -> None:
         src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
-        self.assertIn("#define SLOT_STORE_OFFSET (PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE)", src)
+        layout = (self.FIRMWARE / "flash_layout.h").read_text(encoding="utf-8")
+        self.assertIn("#define SLOT_STORE_OFFSET (PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE)", layout)
         self.assertIn("SLOT_STORE_OFFSET + FLASH_SECTOR_SIZE <= PICO_FLASH_BANK_STORAGE_OFFSET", src)
         self.assertIn("flash_safe_execute(flash_write_slot_sector", src)
         # Defaults for pico2_w (4 MiB, RP2350 A2 support): TLV bank at
@@ -1455,7 +1630,7 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.6.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.7.0"', main_c)
         self.assertIn('{\\"ok\\":false,\\"error\\":\\"absolute mouse requires usb transport\\"}', main_c)
 
 

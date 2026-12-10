@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,6 +38,9 @@ FIRMWARE_DIR = PROJECT_DIR / "firmware"
 BUILD_DIR = FIRMWARE_DIR / "build"
 GEN_HEADER = BUILD_DIR / "generated" / "generated_config.h"
 UF2_PATH = BUILD_DIR / "pico_wireless_hid.uf2"
+BIN_PATH = BUILD_DIR / "pico_wireless_hid.bin"
+PARTITION_JSON = FIRMWARE_DIR / "partition_table.json"
+PARTITION_UF2 = BUILD_DIR / "partition_table.uf2"
 
 DEFAULT_SECRETS = Path(
     os.path.expanduser(os.environ.get("USB_HID_SECRETS_FILE") or "~/.secrets/wireless-hid-dongle.json")
@@ -270,10 +275,39 @@ def report_size() -> None:
         subprocess.run([tool, str(elf)], check=False)
 
 
+def provision_ota_commands() -> list[list[str]]:
+    """Build the partition artifact and return the physical BOOTSEL commands."""
+    created = subprocess.run(["picotool", "partition", "create", str(PARTITION_JSON), str(PARTITION_UF2)],
+                             check=True, capture_output=True, text=True)
+    if "warning" in (created.stdout + created.stderr).lower():
+        raise ConfigError(f"picotool partition validation reported a warning:\n{created.stdout}{created.stderr}")
+    info = subprocess.check_output(["picotool", "info", "-a", str(PARTITION_UF2)], text=True)
+    print(info, end="")
+    if not re.search(r"hash:\s+verified", info):
+        raise ConfigError("partition table hash did not verify")
+
+    slot_a = json.loads(PARTITION_JSON.read_text(encoding="utf-8"))["partitions"][0]
+    size = BIN_PATH.stat().st_size
+    if not 256 <= size <= slot_a["size"] * 4096:
+        raise ConfigError("firmware image does not fit Slot A")
+    address = hidctl.UF2_FLASH_BASE + slot_a["start"] * 4096
+    # The table can be new to the current ROM bootloader session. Use the
+    # verified layout's physical address and a raw binary (no E10 UF2 block).
+    bootsel = ["--pid", "0x000f"]
+    return [
+        ["picotool", "load", "--ignore-partitions", "-v", str(PARTITION_UF2), *bootsel],
+        ["picotool", "load", "--ignore-partitions", "-v", str(BIN_PATH), "-o", hex(address), *bootsel],
+        ["picotool", "reboot", "-a", *bootsel],
+    ]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build and flash Pico Hands (Pico 2 W wireless USB + BLE HID) firmware")
     ap.add_argument("--secrets", type=Path, default=DEFAULT_SECRETS)
     ap.add_argument("--build-only", action="store_true", help="Build UF2 without flashing")
+    ap.add_argument("--provision-ota", action="store_true",
+                    help="Create the RP2350 A/B table and provision Slot A with physical USB BOOTSEL")
+    ap.add_argument("--dry-run", action="store_true", help="Build and print USB flash commands without running them")
     ap.add_argument("--dummy-build", action="store_true", help="Build with dummy placeholder config (compile check)")
     ap.add_argument("--clean", action="store_true", help="Remove firmware/build before configuring")
     ap.add_argument("--host", default=None, help="Host/IP if triggering reboot-to-BOOTSEL over Wi-Fi")
@@ -328,11 +362,30 @@ def main() -> int:
     print(f"Built: {UF2_PATH} ({UF2_PATH.stat().st_size // 1024} KB)")
     report_size()
 
+    load_cmd = ["picotool", "load", "-f", "-v", "-x", str(UF2_PATH)]
+    if args.provision_ota:
+        try:
+            commands = provision_ota_commands()
+            if args.dry_run:
+                for cmd in commands:
+                    print(shlex.join(cmd))
+            elif not args.build_only:
+                print("Provisioning Slot A on the RP2350 already in USB BOOTSEL.", flush=True)
+                for cmd in commands:
+                    subprocess.run(cmd, check=True)
+        except (OSError, subprocess.CalledProcessError, ConfigError) as exc:
+            print(f"ERROR: OTA provisioning failed: {exc}", file=sys.stderr)
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                print(exc.stderr, file=sys.stderr, end="")
+            return 1
+        return 0
+    if args.dry_run:
+        print(shlex.join(load_cmd))
+        return 0
     if args.build_only:
         return 0
 
     # Try picotool directly first (works in BOOTSEL or while USB-serial smoke test is running)
-    load_cmd = ["picotool", "load", "-f", "-v", "-x", str(UF2_PATH)]
     res = subprocess.run(load_cmd)
     if res.returncode == 0:
         return 0

@@ -538,7 +538,11 @@ static void relay_handle_message(char *msg, size_t len, bool truncated) {
         char *bv = (char *)req.body.v;
         char *bend = (char *)req.body.v_end;
         if (js_is_string(&req.body)) {
-            js_unescape(bv + 1, bend - 1, bv, (size_t)(bend - bv));
+            size_t len = js_unescape(bv + 1, bend - 1, bv, (size_t)(bend - bv));
+            if (memchr(bv, '\0', len)) {
+                relay_send_reply(id, 400, "{\"ok\":false,\"error\":\"NUL byte in body\"}");
+                return;
+            }
         } else {
             *bend = '\0';
         }

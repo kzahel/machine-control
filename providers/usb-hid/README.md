@@ -16,15 +16,15 @@ Status:
   (v0.5.0, milestone M6) directed BLE reconnect advertising, BLE health
   telemetry, software USB detach, atomic batch sequences, expanded Consumer
   Control names, keep-awake, and a richer `hid doctor`.
-- **Proposal** — v0.6.0 (milestone M7, see [`ROADMAP.md`](ROADMAP.md)) adds a
+- **Current** — v0.6.0 (milestone M7) adds a hardware-verified
   single-touch HID touchscreen digitizer and a standard HID gamepad on both
   USB (interfaces 4 and 5) and BLE (Report IDs 4 and 5), with
   `POST /touch/*`, `POST /gamepad/*`, matching batch ops, and
   `hid touch` / `hid gamepad` (see
-  [Touchscreen and gamepad](#touchscreen-and-gamepad)). It builds for
-  `pico2_w` without warnings; `main.c` is exercised on the host through
-  `tests/test_firmware_main_host.py`. It has not been flashed or verified on
-  hardware yet.
+  [Touchscreen and gamepad](#touchscreen-and-gamepad)).
+- **Current** — v0.7.0 (milestone M8) implements [A/B firmware updates](#firmware-updates-over-wi-fi-or-relay)
+  over Wi-Fi and the relay. One-time USB BOOTSEL provisioning and live
+  update and rollback verification are pending. [Roadmap](ROADMAP.md)
 
 This is an **outer route**. A Raspberry Pi Pico 2 W plugs into the target's USB
 port as an ordinary keyboard, mouse, consumer-control device, touchscreen,
@@ -124,6 +124,7 @@ Files:
 | `firmware/usb_descriptors.c` | Device, configuration, report, and string descriptors |
 | `firmware/hid_report_desc.h` | Touchscreen and gamepad report descriptors and report packers shared by USB and BLE |
 | `firmware/ble_hid.c`, `ble_hid.h` | BLE HOGP peripheral, six flash-persisted host slots, pairing/selection policy |
+| `firmware/ota.c`, `ota.h`, `partition_table.json` | A/B partition discovery, staged writes, and boot confirmation |
 | `firmware/ble_hid.gatt` | GATT profile (GAP, GATT, Battery, Device Information, HID); compiled to `ble_hid_db.h` |
 | `firmware/btstack_config.h` | BTstack configuration (LE peripheral, Secure Connections, CYW43 flow control) |
 | `firmware/tusb_config.h`, `lwipopts.h`, `CMakeLists.txt` | Build configuration |
@@ -233,7 +234,7 @@ scripts/build-and-flash.py
 The build writes the values into
 `firmware/build/generated/generated_config.h` (mode `0600`). The whole
 `firmware/build/` directory is gitignored. The token and Wi-Fi credentials are
-compiled into the UF2, so treat a built UF2 as secret.
+compiled into the firmware, so treat built firmware files as secret.
 
 Flashing first tries `picotool load -f`. That works when the board is already
 in BOOTSEL mode; the HID firmware has no picotool reset interface. If it
@@ -259,6 +260,74 @@ of `text`. A TLS connection also
 allocates from the heap: 16 KB receive and 4 KB send record buffers plus the
 handshake working set (an estimate of 25-40 KB in total; not yet measured on
 hardware).
+
+## Firmware updates over Wi-Fi or relay
+
+### One-time USB BOOTSEL provisioning
+
+An existing unpartitioned dongle needs physical access to the BOOTSEL
+button. Build with the dongle's normal local secrets so the provisioned
+firmware can join Wi-Fi. Hold BOOTSEL while connecting the dongle by USB
+and leave only the intended RP2350 in BOOTSEL mode.
+
+```sh
+scripts/build-and-flash.py --provision-ota --build-only  # build and verify both files offline
+scripts/build-and-flash.py --provision-ota --dry-run     # also print the USB commands
+scripts/build-and-flash.py --provision-ota              # install table and Slot A over USB
+bin/hidctl ota status                                  # expect active 0, target 1
+```
+
+Picotool generates `firmware/build/partition_table.uf2` with its BTstack
+compatibility check enabled and verifies the table hash. Provisioning
+writes the table and the Slot A image at their physical offsets, verifies
+both writes, then reboots. The layout uses these half-open flash offsets.
+
+| Region | Offsets | Size |
+| --- | --- | --- |
+| RP2350 partition table area | `0x000000..0x002000` | 8 KiB |
+| Partition 0, Slot A | `0x002000..0x1FE000` | 2032 KiB |
+| Partition 1, Slot B (linked to A) | `0x1FE000..0x3FA000` | 2032 KiB |
+| Reserved and persistent data | `0x3FA000..0x400000` | 24 KiB |
+
+The reserved region includes the BLE slot sector at `0x3FC000`, BTstack's
+bond storage at `0x3FD000..0x3FF000`, and the RP2350-E10 reserved sector.
+
+### Subsequent updates
+
+```sh
+scripts/build-and-flash.py --build-only
+bin/hidctl ota flash firmware/build/pico_wireless_hid.uf2 --dry-run
+bin/hidctl --via relay ota flash firmware/build/pico_wireless_hid.uf2 --wait
+bin/hidctl ota abort   # discard an incomplete upload
+```
+
+The CLI accepts a `.uf2` or `.bin` built for this dongle. Dry-run reads
+`/ota/status` and checks capacity. Actual uploads send sequential chunks of
+up to 4096 raw bytes and retry a busy sector write. Flash work runs in the
+main loop while the LAN and relay handlers stage chunks. The firmware holds
+the boot sector until the exact uploaded byte count, SHA-256, and PICOBIN
+metadata have been verified. It marks the inactive image for trial before
+publishing the boot sector.
+
+Commit requests a flash-update boot. The new firmware confirms from the
+main loop once USB initialization and Wi-Fi association with an IP address
+succeed. The ROM watchdog returns to the prior image if the trial cannot
+confirm within about 16.7 seconds. The ROM may remove the old app header
+**after** confirmation when the new image loses the ROM's version comparison.
+`--wait` checks both status routes for the new partition with no confirmation
+pending. Its default timeout is 30 seconds.
+
+The existing Bearer token authorizes firmware updates as well as HID input.
+SHA-256 verifies the transfer. Use firmware built from the intended source
+and with the dongle's Wi-Fi and relay settings.
+
+Compiled `.uf2` images embed the build-time Wi-Fi credentials and the relay
+device token. LAN OTA therefore sends them over plain HTTP on the local
+network, and relay OTA sends them through the configured relay (encrypted on
+the wire only when the relay uses `https://` / `wss://`, and cleartext if
+configured with `http://` / `ws://`). This is the same trust boundary as
+Bearer-authenticated LAN and relay control, so use TLS relays and update only
+over networks and relays you trust.
 
 ## Relay client
 
@@ -487,6 +556,7 @@ bin/hidctl touch down 1000 2000                   # then: touch move 1500 2000; 
 bin/hidctl gamepad press a                        # press, hold 100 ms, release; also dpad_up, start select
 bin/hidctl gamepad state --buttons lb --lx -127   # hold a whole state until changed or released
 bin/hidctl gamepad release                        # back to neutral
+bin/hidctl ota status                             # partition, staging progress, and trial state
 bin/hidctl bootsel                                # reboot into the USB bootloader for reflashing
 bin/hidctl reboot
 
@@ -707,8 +777,9 @@ bin/machine-control --target dongle-1 hid gamepad press a
   `ble_connect_count`, `ble_last_connected_ms`, `ble_last_disconnect_reason`,
   `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, and
   `keepawake_nudges`; with 0.6.0, `touch_down` and `gamepad_active`.
-  `checks.health.route` says whether `lan` or `relay`
-  answered.
+  Firmware 0.7.0 adds `ota_partition_table`, `ota_active_partition`,
+  `ota_pending_buy`, and `ota_ready`. Doctor summarizes these in `ota`.
+  `checks.health.route` says whether `lan` or `relay` answered.
 - `checks.relay`: `{"ok": true, "relay_configured": false}` without a
   relay. Otherwise `relay_configured`, `relay_url`, `device_id`,
   `client_token_configured`, `relay_health` (unauthenticated `GET /health`
@@ -798,6 +869,11 @@ it. Check the effect with a separate observation route.
 | `POST /ble/forget` | `{"slot": 0..5}` or `{"name": str}` | Deletes the slot's bond and name |
 | `POST /reboot/bootsel` | `{}` | Reboots into the RP2350 USB bootloader after 200 ms |
 | `POST /reboot` | `{}` | Watchdog reboot after 200 ms |
+| `GET /ota/status` | — | A/B partition discovery, trial status, expected image size and SHA-256, received and written bytes, and transfer state |
+| `POST /ota/begin` | `{"size": N, "sha256": "<64 hex characters>"}` | Start staging an image of 256 bytes or more in the inactive slot |
+| `POST /ota/chunk` | `{"offset": N, "data": "<base64>"}` | Stage 1–4096 bytes at the current received offset. Retry 409 `ota write busy` |
+| `POST /ota/commit` | `{}` | Acknowledge a verified upload and schedule the flash-update boot. Retry 409 `ota write busy` while the final write is pending |
+| `POST /ota/abort` | `{}` | Clear the upload before commit |
 
 Button mask: `1` left, `2` right, `4` middle, `8` back, `16` forward. The
 modifier byte uses the standard boot-keyboard bits (`0x01` LCtrl, `0x02`
@@ -894,14 +970,14 @@ providers/usb-hid/scripts/build-and-flash.py --dummy-build --clean
 references and encryption flags, and the slot-sector placement. `test_cli_wiring.py` runs `bin/machine-control hid`
 against a temporary registry and a loopback server to check `--help`,
 `list`, `--target` to `--dongle` forwarding, and the `usb`, `batch`,
-`keepawake`, `touch`, and `gamepad` requests. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
+`keepawake`, `touch`, `gamepad`, and `ota` commands. `bin/check` runs the unit tests. `test_relay_client_host.py` compiles
 `firmware/relay_client.c` with the host C compiler, stub lwIP/Pico headers,
 and the SDK's Mbed TLS SHA-1/base64 sources; it is skipped when no compiler
 or Pico SDK is found. `test_firmware_main_host.py` compiles the real
-`firmware/main.c` against `tests/firmware_host/main_stubs/` (only a host C
+`firmware/main.c` and `ota.c` against `tests/firmware_host/main_stubs/` (only a host C
 compiler is needed) and drives `dispatch_api_request()` and the main-loop
 tasks with a fake clock and fake USB/BLE hosts: batch validation and
-atomicity, queue capacity, wait timing, per-step transports, USB detach and
+atomicity, OTA staging and trial confirmation, queue capacity, wait timing, per-step transports, USB detach and
 re-attach, keep-awake timing, consumer names, the `/status` fields, touch
 taps and swipe interpolation, gamepad state and presses, transport pinning
 and release of held touch/gamepad state, and the touchscreen and gamepad

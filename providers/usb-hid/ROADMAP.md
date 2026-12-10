@@ -17,7 +17,7 @@ build exist; live hardware verification is tracked separately.
 | 2 | **Software USB detach (`hid usb off\|on`)** | M6 (v0.5.0) | Verified (v0.5.0) | Toggle TinyUSB `tud_disconnect()` / `tud_connect()` so Pico Hands can draw USB power without exposing a USB HID device while targeting BLE hosts (or simulate hot-unplug). |
 | 3 | **True HID touchscreen / digitizer (USB + BLE)** | M7 (v0.6.0) | Verified (v0.6.0) | Single-touch HID Digitizer (`0..32767` tip-switch + X/Y) for real taps, drags, and swipes on Android, Windows, ChromeOS, and iOS/iPadOS without cursor acceleration or AssistiveTouch. |
 | 4 | **Atomic batch / macro sequences (`POST /batch`, `hid batch`)** | M6 (v0.5.0) | Verified (v0.5.0) | Execute multi-step key/mouse/consumer/wait sequences in one HTTP/relay call with deterministic firmware timing. |
-| 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Planned | RP2350 A/B flash partitions with `try_before_you_confirm` (`rom_explicit_buy`) automatic rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
+| 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Standard image verified (v0.7.0); live A/B PT provisioning pending physical BOOTSEL | RP2350 A/B flash partitions with trial boot and automatic rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
 | 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Verified (v0.5.0 keys; v0.6.0 gamepad) | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
 | 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset, LAN WoL)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
 | 8 | **BLE/USB resilience, keep-awake, health telemetry, & Pico Hands branding** | M6 (v0.5.0) | Verified (v0.5.0) | Optional subtle keep-awake jiggler (`hid keepawake`), richer BLE diagnostics in `/status` + `hid doctor` (`ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`), and consistent **Pico Hands** naming across docs and CLI help. |
@@ -107,11 +107,27 @@ reconnecting across `macbookfit` and `iphone`). Implementation notes:
 - Verification: unit/host tests, clean `pico2_w` build, bounded review, live flash + USB HID descriptor verification (`ioreg`) + BLE verification.
 
 ### M8 (v0.7.0) — Wi-Fi / Relay OTA Firmware Updates (RP2350 A/B Partitions)
-- Flash layout (`firmware/partition_table.json`):
-  - Partition 0 (Slot A) and Partition 1 (Slot B) sized to ~1.9 MB each with A/B `link` metadata, leaving `0x3FC000..0x400000` (BLE slots + BTstack TLV) completely untouched outside both app partitions.
-- Firmware OTA engine:
-  - `GET /ota/status`, `POST /ota/begin`, `POST /ota/chunk` (4 KB flash-sector writes via `flash_safe_execute` + streaming SHA-256), `POST /ota/commit` (verifies SHA-256 and IMAGE_DEF, triggers `rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE, ...)` into `try_before_you_confirm`).
-  - Automatic `rom_explicit_buy()` confirmation once the new boot passes Wi-Fi / runtime health; automatic RP2350 ROM rollback to the prior slot if it fails.
-- CLI & provisioning:
-  - `hid ota status` and `hid ota flash <file.uf2|file.bin>` working over both LAN and relay (4 KB chunks fit comfortably within relay HTTP limits).
-  - `build-and-flash.py --provision-ota` for initial one-time USB partition-table setup (verified offline with `picotool partition create` + `picotool info -a`; first live partition-table flash on a deployed dongle should be done with physical access to the BOOTSEL button).
+
+Status: **Implemented & standard image live-verified (v0.7.0)** — 351 provider
+tests, 366 client tests, 20 relay tests, warning-free `pico2_w` build
+(`-Wall -Wextra` clean), cross-provider Opus 5.5 High + Codex Sol 6.2 reviews
+(bootrom storage-address & flash-update semantics verified against
+`raspberrypi/pico-bootrom-rp2350` and `raspberrypi/pico-examples`), real
+`picotool 2.3.1` partition-table verification (`hash: verified`, zero BTstack
+overlap), and live standard-UF2 hardware verification on `pico-hid-1`
+(`version: "0.7.0"`, `/ota/status` fail-closed without PT, `hid ota flash --dry-run`,
+`build-and-flash.py --provision-ota --dry-run`, `hid doctor`, zero macOS
+Keyboard Setup Assistant popups, and BLE switching across `macbookfit` and
+`iphone`). One-time USB partition-table provisioning (`--provision-ota`) with
+physical access to BOOTSEL, live A/B OTA, and rollback verification are pending.
+
+- Slot A at `0x002000..0x1FE000` and Slot B at `0x1FE000..0x3FA000`
+  each hold 2032 KiB. Picotool verifies the paired table with its BTstack
+  compatibility check enabled. BLE slots and bonds sit outside both apps.
+- Firmware stages authenticated uploads in the main loop, verifies SHA-256
+  and RP2350 ARM PICOBIN metadata, and flash-update boots the inactive
+  partition as a trial. The new boot calls `rom_explicit_buy()` after USB
+  initialization and Wi-Fi are ready. The ROM watchdog handles rollback.
+- `hid ota status|flash|abort` works over the LAN and relay APIs.
+  `build-and-flash.py --provision-ota` builds the table and installs the
+  initial Slot A image from USB BOOTSEL. [Provisioning and update guide](README.md#firmware-updates-over-wi-fi-or-relay)

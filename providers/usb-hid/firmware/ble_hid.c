@@ -30,8 +30,6 @@
 #include "pico/cyw43_arch.h"
 #include "pico/flash.h"
 #include "pico/unique_id.h"
-#include "pico/btstack_flash_bank.h"
-#include "hardware/flash.h"
 #include "hardware/regs/addressmap.h"
 
 #include "btstack.h"
@@ -40,6 +38,7 @@
 #include "ble/gatt-service/hids_device.h"
 
 #include "generated_config.h"
+#include "flash_layout.h"
 #include "hid_report_desc.h"
 #include "ble_hid_db.h" /* generated from ble_hid.gatt */
 
@@ -56,9 +55,9 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.6.0"
+#define HID_FW_VERSION_STRING "0.7.0"
 #endif
-#define HID_FW_VERSION_BCD 0x0600
+#define HID_FW_VERSION_BCD 0x0700
 
 //--------------------------------------------------------------------+
 // HID report map (Report IDs 1..5)
@@ -176,10 +175,6 @@ static hids_device_report_t hid_report_storage[HID_REPORT_COUNT];
 //--------------------------------------------------------------------+
 #define SLOT_STORE_MAGIC   0x534C4248u /* "HBLS" little-endian */
 #define SLOT_STORE_VERSION 1u
-
-// Directly below BTstack's TLV flash bank (which on RP2350 A2-capable boards
-// already sits one sector below the end of flash for erratum RP2350-E10).
-#define SLOT_STORE_OFFSET (PICO_FLASH_BANK_STORAGE_OFFSET - FLASH_SECTOR_SIZE)
 
 #if PICO_RP2040
 #define SLOT_STORE_READ_BASE XIP_NOCACHE_NOALLOC_BASE

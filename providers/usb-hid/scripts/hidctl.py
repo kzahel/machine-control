@@ -47,13 +47,17 @@ the dongle such as 400/401/429 never trigger a fallback.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import socket
 import ssl
 import stat
+import struct
 import sys
 import threading
 import time
@@ -1037,9 +1041,10 @@ def resolve_dongle(dongle_id: str | None = None, registry: str | None = None, se
 class HttpStatusError(HidctlError):
     """The endpoint answered with a non-2xx HTTP status."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, error: str | None = None):
         super().__init__(message)
         self.status = status
+        self.error = error
 
 
 class UnreachableError(HidctlError):
@@ -1134,7 +1139,14 @@ def http_json(url: str, method: str, payload: dict | None, headers: dict | None 
         conn.close()
     text = raw.decode("utf-8", errors="replace").strip()
     if not 200 <= status < 300:
-        raise HttpStatusError(status, f"HTTP {status} from {url}: {text}")
+        error = None
+        try:
+            body = json.loads(text)
+            if isinstance(body, dict) and isinstance(body.get("error"), str):
+                error = body["error"]
+        except json.JSONDecodeError:
+            pass
+        raise HttpStatusError(status, f"HTTP {status} from {url}: {text}", error)
     if not text:
         return {}
     try:
@@ -1187,16 +1199,17 @@ class Router:
         self.route_used: str | None = None
         self.lan_error: str | None = None
 
-    def __call__(self, method: str, path: str, payload: dict | None) -> dict:
+    def __call__(self, method: str, path: str, payload: dict | None, *, timeout: float | None = None) -> dict:
+        timeout = self.timeout if timeout is None else min(timeout, self.timeout)
         if self.via == "relay":
-            return self._relay(method, path, payload)
+            return self._relay(method, path, payload, timeout)
         if self.via == "lan" or not self.dongle.relay_configured:
             self.route_used = "lan"
-            return api_call(self.dongle, method, path, payload, timeout=self.timeout)
+            return api_call(self.dongle, method, path, payload, timeout=timeout)
         if self.lan_error is None:
             try:
-                res = api_call(self.dongle, method, path, payload, timeout=self.timeout,
-                               connect_timeout=self.connect_timeout)
+                res = api_call(self.dongle, method, path, payload, timeout=timeout,
+                               connect_timeout=min(self.connect_timeout, timeout))
                 self.route_used = "lan"
                 return res
             except UnreachableError as exc:
@@ -1204,14 +1217,166 @@ class Router:
                 self.lan_error = str(exc)
                 print(f"note: LAN unreachable ({exc}); using relay {self.dongle.relay_base}",
                       file=sys.stderr)
-        return self._relay(method, path, payload)
+        return self._relay(method, path, payload, timeout)
 
-    def _relay(self, method: str, path: str, payload: dict | None) -> dict:
+    def _relay(self, method: str, path: str, payload: dict | None, timeout: float) -> dict:
         self.route_used = "relay"
-        return relay_call(self.dongle, method, path, payload, timeout=self.timeout)
+        return relay_call(self.dongle, method, path, payload, timeout=timeout)
 
 
 Caller = Callable[[str, str, "dict | None"], dict]
+
+OTA_CHUNK_BYTES = 4096
+OTA_SLOT_BYTES = 0x1FC000
+UF2_FLASH_BASE = 0x10000000
+UF2_RP2350_ARM_S = 0xE48BFF59
+
+
+def uf2_to_bin(uf2: bytes) -> bytes:
+    """Extract a contiguous, XIP-linked RP2350 ARM Secure image from UF2."""
+    if not uf2 or len(uf2) % 512:
+        raise ValueError("UF2 file must contain complete 512-byte blocks")
+    pages: dict[int, bytes] = {}
+    expected_blocks = None
+    for pos in range(0, len(uf2), 512):
+        block = uf2[pos:pos + 512]
+        magic, magic2, flags, address, size, index, count, family = struct.unpack_from("<8I", block)
+        if (magic, magic2, struct.unpack_from("<I", block, 508)[0]) != (0x0A324655, 0x9E5D5157, 0x0AB16F30):
+            raise ValueError("invalid UF2 magic")
+        # Pico SDK can prefix an absolute erratum E10 block. It is outside
+        # the application image and must never be sent to the OTA target.
+        if (pos == 0 and family == 0xE48BFF57 and index == 0 and count == 2 and size == 256
+                and address in (0x103FFF00, 0x10FFFF00) and block[32:288] == b"\xef" * 256
+                and (flags == 0x2000 or (flags == 0xA000 and block[288:292] == b"\x04\xe3\x57\x99"))):
+            continue
+        if family != UF2_RP2350_ARM_S or flags != 0x2000:
+            raise ValueError("UF2 requires the rp2350-arm-s family")
+        if count > OTA_SLOT_BYTES // 256:
+            raise ValueError("UF2 image exceeds a Pico Hands OTA slot")
+        if expected_blocks is None:
+            expected_blocks = count
+        if size != 256 or count != expected_blocks or index >= count or index in pages:
+            raise ValueError("invalid or duplicate RP2350 UF2 block")
+        if address != UF2_FLASH_BASE + index * 256:
+            raise ValueError("UF2 image has gaps or is not linked at the XIP base")
+        pages[index] = block[32:288]
+    if not pages or len(pages) != expected_blocks:
+        raise ValueError("UF2 image has missing blocks")
+    return b"".join(pages[index] for index in range(len(pages)))
+
+
+def read_ota_image(path: Path) -> bytes:
+    suffix = path.suffix.lower()
+    if suffix not in (".bin", ".uf2"):
+        raise ValueError("OTA image must be a .bin or .uf2 file")
+    limit = OTA_SLOT_BYTES if suffix == ".bin" else 2 * OTA_SLOT_BYTES + 512
+    try:
+        with path.open("rb") as image_file:
+            image = image_file.read(limit + 1)
+    except OSError as exc:
+        raise HidctlError(f"cannot read OTA image {path}: {exc.strerror}") from None
+    if len(image) > limit:
+        raise ValueError("image exceeds a Pico Hands OTA slot")
+    if suffix == ".uf2":
+        image = uf2_to_bin(image)
+    if len(image) < 256:
+        raise ValueError("OTA image must be at least 256 bytes")
+    return image
+
+
+def ota_post(call: Caller, path: str, payload: dict, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            reply = call("POST", path, payload)
+        except HttpStatusError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.status != 409 or exc.error != "ota write busy" or remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
+            continue
+        if reply.get("ok") is not True:
+            raise HidctlError(f"unexpected reply to {path}")
+        return reply
+
+
+def wait_for_ota(call: Caller, target: int, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    started_on_lan = isinstance(call, Router) and call.route_used == "lan"
+
+    def poll(path: str) -> dict:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {}
+        if isinstance(call, Router):
+            return call("GET", path, None, timeout=remaining)
+        return call("GET", path, None)
+
+    while time.monotonic() < deadline:
+        if started_on_lan:
+            # LAN can temporarily fail during the reboot. Recheck it even
+            # if one poll fell back to the relay.
+            call.lan_error = None
+        try:
+            device = poll("/status")
+            ota = poll("/ota/status")
+            if (device.get("ok") is True and ota.get("ok") is True
+                    and device.get("ota_active_partition") == target
+                    and ota.get("active_partition") == target
+                    and device.get("ota_pending_buy") is False and ota.get("pending_buy") is False):
+                return {"confirmed": True, "active_partition": target, "version": device.get("version")}
+        except UnreachableError:
+            pass
+        except HttpStatusError as exc:
+            if exc.status not in (502, 503, 504):
+                raise
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
+    raise HidctlError(f"OTA partition {target} did not confirm within {timeout:g} s")
+
+
+def dispatch_ota(args: argparse.Namespace, call: Caller) -> dict:
+    if args.ota_cmd == "status":
+        return call("GET", "/ota/status", None)
+    if args.ota_cmd == "abort":
+        return call("POST", "/ota/abort", {})
+    if not 1 <= args.chunk_bytes <= OTA_CHUNK_BYTES:
+        raise ValueError(f"--chunk-bytes must be 1-{OTA_CHUNK_BYTES}")
+    if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
+        raise ValueError("--timeout-s must be finite and positive")
+
+    image = read_ota_image(args.path)
+    digest = hashlib.sha256(image).hexdigest()
+    status = call("GET", "/ota/status", None)
+    if status.get("partition_table") is not True:
+        raise HidctlError("no OTA partition table; provision the dongle in USB BOOTSEL first")
+    target, capacity = status.get("target_partition"), status.get("target_size")
+    if not _is_int(target) or target not in (0, 1) or not _is_int(capacity) or capacity <= 0:
+        raise HidctlError("dongle has no safe inactive OTA partition")
+    if status.get("pending_buy") or status.get("state") == "rebooting":
+        raise HidctlError("another OTA boot is in progress")
+    if len(image) > capacity:
+        raise HidctlError(f"image has {len(image)} bytes; OTA target holds {capacity}")
+    if args.dry_run:
+        return {"ok": True, "dry_run": True, "size": len(image), "sha256": digest,
+                "target_partition": target, "chunk_bytes": args.chunk_bytes}
+
+    ota_post(call, "/ota/begin", {"size": len(image), "sha256": digest}, args.timeout_s)
+    for offset in range(0, len(image), args.chunk_bytes):
+        chunk = image[offset:offset + args.chunk_bytes]
+        data = base64.b64encode(chunk).decode("ascii")
+        ota_post(call, "/ota/chunk", {"offset": offset, "data": data}, args.timeout_s)
+        received = offset + len(chunk)
+        if received == len(image) or received // 65536 != offset // 65536:
+            print(f"OTA upload: {received}/{len(image)} bytes", file=sys.stderr)
+
+    reply = ota_post(call, "/ota/commit", {}, args.timeout_s)
+    if reply.get("rebooting") != "ota" or reply.get("target_partition") != target:
+        raise HidctlError("unexpected OTA commit reply")
+    if args.wait:
+        reply.update(wait_for_ota(call, target, args.timeout_s))
+    return reply
 
 
 def run_drag(call: Caller, seq: list[dict]) -> dict:
@@ -1245,7 +1410,8 @@ STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "usb_enabled", "rssi
                  "ble_adv_mode", "ble_connect_count", "ble_last_connected_ms",
                  "ble_last_disconnect_reason",
                  "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges",
-                 "touch_down", "gamepad_active")
+                 "touch_down", "gamepad_active", "ota_partition_table", "ota_active_partition",
+                 "ota_pending_buy", "ota_ready")
 
 # Common HCI disconnect reasons (Bluetooth Core Vol 1 Part F).
 HCI_REASONS = {
@@ -1280,6 +1446,12 @@ def doctor_diagnostics(status: dict) -> list[str]:
                      "named consumer keys, and BLE health telemetry need a reflash")
     if version is not None and version < M7_VERSION:
         notes.append(f"firmware {status.get('version')} predates 0.6.0: touch and gamepad need a reflash")
+    if status.get("ota_pending_buy"):
+        notes.append("OTA trial boot is awaiting Wi-Fi confirmation")
+    elif status.get("ota_partition_table") is False:
+        notes.append("OTA requires one-time A/B partition provisioning in USB BOOTSEL")
+    elif status.get("ota_ready") is False:
+        notes.append("OTA is unavailable; run 'hid ota status' for details")
     usb_enabled = status.get("usb_enabled")
     if usb_enabled is False:
         notes.append("USB HID is software-detached (hid usb off); 'auto' routes to BLE. "
@@ -1447,6 +1619,8 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         "ble": ({k: st.get(k) for k in ("ble_state", "ble_adv_mode", "ble_connect_count",
                                          "ble_last_connected_ms", "ble_last_disconnect_reason")}
                 if "ble_adv_mode" in st else None),
+        "ota": {"ready": st.get("ota_ready", False), "partition_table": st.get("ota_partition_table"),
+                "active_partition": st.get("ota_active_partition"), "pending_buy": st.get("ota_pending_buy")},
         "diagnostics": doctor_diagnostics(st) if st.get("ok") else [],
         "dongle": dongle.public_view(),
         "checks": checks,
@@ -1628,6 +1802,18 @@ def build_parser() -> argparse.ArgumentParser:
         p_state.add_argument(f"--{axis}", type=int, default=None, help=f"{what}, -127..127")
     gp_sub.add_parser("release", parents=[hid_parent], help="Return the gamepad to neutral")
 
+    p_ota = sub.add_parser("ota", help="A/B firmware updates over Wi-Fi or relay")
+    ota_sub = p_ota.add_subparsers(dest="ota_cmd", required=True)
+    ota_sub.add_parser("status", help="Show OTA partitions and progress")
+    ota_sub.add_parser("abort", help="Discard the staged update")
+    p_ota_flash = ota_sub.add_parser("flash", help="Upload a .uf2 or .bin and boot it as a trial")
+    p_ota_flash.add_argument("path", type=Path)
+    p_ota_flash.add_argument("--chunk-bytes", type=int, default=OTA_CHUNK_BYTES)
+    p_ota_flash.add_argument("--wait", action="store_true", help="Wait for the new partition to confirm")
+    p_ota_flash.add_argument("--timeout-s", type=float, default=30,
+                             help="Seconds to wait for confirmation or a busy flash write")
+    p_ota_flash.add_argument("--dry-run", action="store_true", help="Check the image and target with a read-only request")
+
     sub.add_parser("bootsel", help="Reboot the dongle into the BOOTSEL USB bootloader")
     sub.add_parser("reboot", help="Reboot the dongle normally")
     return ap
@@ -1727,6 +1913,8 @@ def dispatch(args: argparse.Namespace, call: Caller) -> dict:
     cmd = args.cmd
     if cmd == "ble":
         return dispatch_ble(args, call)
+    if cmd == "ota":
+        return dispatch_ota(args, call)
     if cmd == "touch":
         return dispatch_touch(args, call)
     if cmd == "gamepad":

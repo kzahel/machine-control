@@ -17,7 +17,11 @@ add_executable(pico_wireless_hid
     relay_client.c
     usb_descriptors.c
     ble_hid.c
+    ota.c
 )
+
+set_source_files_properties(main.c relay_client.c usb_descriptors.c ble_hid.c ota.c
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 
 target_include_directories(pico_wireless_hid PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
@@ -26,6 +30,7 @@ target_include_directories(pico_wireless_hid PRIVATE
 
 target_link_libraries(pico_wireless_hid
     pico_stdlib
+    boot_picoboot_headers
     pico_unique_id
     pico_rand
     pico_flash

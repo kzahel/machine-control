@@ -272,6 +272,21 @@ class HidArgumentTests(unittest.TestCase):
         self.assertEqual(seen, [["--dongle", "d9", "health"]])
         self.assertEqual(out.getvalue(), "forwarded\n")
 
+    def test_ota_subcommands_and_flags_reach_hidctl(self) -> None:
+        for tail in (["ota", "status"], ["ota", "abort"],
+                     ["ota", "flash", "update.uf2", "--chunk-bytes", "1024", "--wait", "--timeout-s", "45", "--dry-run"]):
+            with self.subTest(tail=tail):
+                argv = machine_control.hid_arguments(self.known(target="dongle"), tail)
+                self.assertEqual(argv, ["--dongle", "dongle", *tail])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    machine_control.run_hid(self.known(), ["--help"])
+                module = sys.modules["machine_control_hidctl"]
+                parsed = module.build_parser().parse_args(argv)
+                self.assertEqual((parsed.dongle, parsed.cmd, parsed.ota_cmd), ("dongle", "ota", tail[1]))
+                if parsed.ota_cmd == "flash":
+                    self.assertEqual((parsed.chunk_bytes, parsed.wait, parsed.timeout_s, parsed.dry_run),
+                                     (1024, True, 45, True))
+
 
 if __name__ == "__main__":
     unittest.main()

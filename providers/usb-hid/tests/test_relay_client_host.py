@@ -275,6 +275,16 @@ class RelayClientHostTests(unittest.TestCase):
         self.h.request('{"id":"u","method":"POST","path":"/x","body":"\\u0041\\u00e9\\""}')
         self.assertEqual(self.lib.t_last_body().decode(), "Aé\"")
 
+    def test_ota_raw_body_keeps_duplicates_and_rejects_nul(self) -> None:
+        self.h.connect()
+        body = '{"offset":0,"offset":1,"data":"' + "A" * 5464 + '"}'
+        self.h.request({"id": "ota", "method": "POST", "path": "/ota/chunk", "body": body})
+        self.assertEqual(self.lib.t_last_body().decode(), body)
+        count = self.lib.t_dispatch_count()
+        replies = self.h.request({"id": "nul", "method": "POST", "path": "/ota/abort", "body": "{}\0junk"})
+        self.assertEqual(replies, [{"id": "nul", "status": 400, "body": {"ok": False, "error": "NUL byte in body"}}])
+        self.assertEqual(self.lib.t_dispatch_count(), count)
+
     def test_status_and_id_echo(self) -> None:
         self.h.connect()
         replies = self.h.request('{"id":"q\\"x","method":"GET","path":"/missing"}')

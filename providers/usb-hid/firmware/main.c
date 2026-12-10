@@ -23,8 +23,9 @@
 #include "relay_client.h"
 #include "ble_hid.h"
 #include "hid_report_desc.h"
+#include "ota.h"
 
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -2425,6 +2426,75 @@ static int handle_release(hid_transport_t scope, char *resp_buf, size_t resp_cap
     return 200;
 }
 
+static int dispatch_ota(const char *method, const char *path, const char *body,
+                        char *resp, size_t cap) {
+    const ota_status_t *st = ota_status();
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/ota/status") == 0) {
+        snprintf(resp, cap,
+                 "{\"ok\":true,\"partition_table\":%s,\"active_partition\":%d,\"target_partition\":%d,"
+                 "\"target_offset\":%lu,\"target_size\":%lu,\"pending_buy\":%s,\"bought\":%s,"
+                 "\"state\":\"%s\",\"expected_size\":%lu,\"received\":%lu,\"written\":%lu,"
+                 "\"expected_sha256\":\"%s\",\"error\":\"%s\"}\n",
+                 st->partition_table ? "true" : "false", st->active_partition, st->target_partition,
+                 (unsigned long)st->target_offset, (unsigned long)st->target_size,
+                 st->pending_buy ? "true" : "false", st->bought ? "true" : "false",
+                 ota_state_name(st->state), (unsigned long)st->expected_size,
+                 (unsigned long)st->received, (unsigned long)st->written, st->expected_sha256, st->error);
+        return 200;
+    }
+
+    bool begin = strcmp(path, "/ota/begin") == 0, chunk = strcmp(path, "/ota/chunk") == 0;
+    bool commit = strcmp(path, "/ota/commit") == 0, abort = strcmp(path, "/ota/abort") == 0;
+    if (strcmp(method, "POST") != 0 || !(begin || chunk || commit || abort)) {
+        return api_reply(resp, cap, 404, "{\"ok\":false,\"error\":\"not found\"}\n");
+    }
+    static const char *const begin_fields[] = {"size", "sha256", NULL};
+    static const char *const chunk_fields[] = {"offset", "data", NULL};
+    static const char *const no_fields[] = {NULL};
+    const char *const *fields = begin ? begin_fields : chunk ? chunk_fields : no_fields;
+    char bad[32];
+    if ((begin || chunk || *body) &&
+        (!json_root_object(body) || !json_only_members(body, fields, NULL, NULL, bad, sizeof(bad)))) {
+        return api_reply(resp, cap, 400, "{\"ok\":false,\"error\":\"invalid OTA request object\"}\n");
+    }
+
+    ota_result_t result;
+    if (begin) {
+        int32_t size;
+        char digest[65];
+        if (!json_int_at(json_member(body, "size"), &size) || size < 0 ||
+            json_string_at(json_member(body, "sha256"), digest, sizeof(digest)) != 0) {
+            return api_reply(resp, cap, 400, "{\"ok\":false,\"error\":\"expected OTA size and SHA-256\"}\n");
+        }
+        result = ota_begin((uint32_t)size, digest);
+    } else if (chunk) {
+        // Serialized in the async context. Keep the base64 buffer off its stack.
+        static char data[OTA_BASE64_CHARS + 1];
+        int32_t offset;
+        if (!json_int_at(json_member(body, "offset"), &offset) || offset < 0 ||
+            json_string_at(json_member(body, "data"), data, sizeof(data)) != 0) {
+            return api_reply(resp, cap, 400, "{\"ok\":false,\"error\":\"expected OTA offset and base64 data\"}\n");
+        }
+        result = ota_chunk((uint32_t)offset, data);
+    } else if (commit) {
+        if (pending_bootsel || pending_reboot) {
+            return api_reply(resp, cap, 409, "{\"ok\":false,\"error\":\"reboot already scheduled\"}\n");
+        }
+        result = ota_commit();
+    } else {
+        result = ota_abort();
+    }
+
+    if (result.error) {
+        snprintf(resp, cap, "{\"ok\":false,\"error\":\"%s\"}\n", result.error);
+    } else if (commit) {
+        snprintf(resp, cap, "{\"ok\":true,\"rebooting\":\"ota\",\"target_partition\":%d}\n", st->target_partition);
+    } else {
+        return api_reply(resp, cap, 200, "{\"ok\":true}\n");
+    }
+    return result.code;
+}
+
 int dispatch_api_request(const char *method, const char *path, const char *body,
                          bool authenticated, char *resp_buf, size_t resp_cap) {
     if (!body) body = "";
@@ -2442,6 +2512,10 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         return api_reply(resp_buf, resp_cap, 401, "{\"ok\":false,\"error\":\"unauthorized\"}\n");
     }
 
+    if (strncmp(path, "/ota/", 5) == 0) {
+        return dispatch_ota(method, path, body, resp_buf, resp_cap);
+    }
+
     if (strcmp(method, "GET") == 0 && strcmp(path, "/status") == 0) {
         char uid_str[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
         pico_get_unique_board_id_string(uid_str, sizeof(uid_str));
@@ -2454,6 +2528,7 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         const ip4_addr_t *ip = netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]);
         char ip_str[20];
         ip4addr_ntoa_r(ip, ip_str, sizeof(ip_str));
+        const ota_status_t *ota = ota_status();
 
         snprintf(resp_buf, resp_cap,
                  "{\"ok\":true,\"hostname\":\"%s\",\"version\":\"%s\","
@@ -2469,7 +2544,9 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  "\"ble_connect_count\":%lu,\"usb_enabled\":%s,"
                  "\"keepawake_enabled\":%s,\"keepawake_interval_s\":%u,"
                  "\"keepawake_transport\":\"%s\",\"keepawake_nudges\":%lu,"
-                 "\"touch_down\":%s,\"gamepad_active\":%s}\n",
+                 "\"touch_down\":%s,\"gamepad_active\":%s,"
+                 "\"ota_partition_table\":%s,\"ota_active_partition\":%d,"
+                 "\"ota_pending_buy\":%s,\"ota_ready\":%s}\n",
                  HID_HOSTNAME, FW_VERSION,
                  uid_str, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  wifi_connected_ssid, ip_str, (long)rssi,
@@ -2498,7 +2575,9 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  transport_name((hid_transport_t)keepawake_transport),
                  (unsigned long)keepawake_nudges,
                  touch_live() ? "true" : "false",
-                 gamepad_live() ? "true" : "false");
+                 gamepad_live() ? "true" : "false",
+                 ota->partition_table ? "true" : "false", ota->active_partition,
+                 ota->pending_buy ? "true" : "false", ota_available() ? "true" : "false");
         return 200;
     }
 
@@ -2781,6 +2860,11 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
         hid_queue_push(&ev);
         snprintf(resp_buf, resp_cap, "{\"ok\":true,\"transport\":\"%s\"}\n", transport_name(tr));
         return 200;
+    }
+
+    if (strcmp(method, "POST") == 0 && ota_status()->state == OTA_REBOOTING &&
+        (strcmp(path, "/reboot/bootsel") == 0 || strcmp(path, "/reboot") == 0)) {
+        return api_reply(resp_buf, resp_cap, 409, "{\"ok\":false,\"error\":\"OTA reboot already scheduled\"}\n");
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/reboot/bootsel") == 0) {
@@ -3095,7 +3179,12 @@ static void wifi_task(void) {
             int err = cyw43_arch_wifi_connect_async(net->ssid, net->password, auth);
             if (err == 0) {
                 wifi_state = WIFI_STATE_CONNECTING;
-                wifi_state_ts = make_timeout_time_ms(12000);
+                // A TBYB trial boot must buy before the ROM's ~16.7 s watchdog,
+                // so when multiple SSIDs are configured, leave time to fall over
+                // to the next SSID instead of spending 12 s on an absent one.
+                uint32_t timeout_ms =
+                    (ota_status()->pending_buy && HID_WIFI_NETWORK_COUNT > 1) ? 6000u : 12000u;
+                wifi_state_ts = make_timeout_time_ms(timeout_ms);
             } else {
                 wifi_net_idx = (wifi_net_idx + 1) % HID_WIFI_NETWORK_COUNT;
                 wifi_state = WIFI_STATE_BACKOFF;
@@ -3606,9 +3695,9 @@ static void led_task(void) {
 int main(void) {
     critical_section_init(&hid_q_lock);
     next_hid_send_at = get_absolute_time();
-
     // Bring up USB HID immediately for fast boot
-    tusb_init();
+    bool usb_initialized = tusb_init();
+    ota_init();
 
     if (cyw43_arch_init_with_country(HID_WIFI_COUNTRY) == 0) {
         cyw43_arch_enable_sta_mode();
@@ -3634,6 +3723,7 @@ int main(void) {
 
         // Persists BLE slot changes (flash writes stay out of the async context).
         ble_hid_task();
+        ota_task(usb_initialized && wifi_state == WIFI_STATE_CONNECTED);
 
         if (pending_bootsel && absolute_time_diff_us(get_absolute_time(), pending_action_at) <= 0) {
             reset_usb_boot(0, 0);

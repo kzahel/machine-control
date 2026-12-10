@@ -258,7 +258,10 @@ void t_init(void) {
 }
 
 int t_dispatch(const char *method, const char *path, const char *body) {
-    return dispatch_api_request(method, path, body, true, resp, sizeof(resp));
+    cyw43_arch_lwip_begin();
+    int result = dispatch_api_request(method, path, body, true, resp, sizeof(resp));
+    cyw43_arch_lwip_end();
+    return result;
 }
 const char *t_resp(void) { return resp; }
 

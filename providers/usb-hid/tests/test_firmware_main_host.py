@@ -10,11 +10,14 @@ compiler is available. No network or hardware is used.
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,13 +57,14 @@ def setUpModule() -> None:
         "-Wno-unused-parameter", "-Wno-unused-function",
         f"-I{HARNESS / 'main_stubs'}", f"-I{FIRMWARE}",
         "-o", str(_lib_path), str(HARNESS / "main_harness.c"),
+        str(HARNESS / "ota_harness.c"), str(FIRMWARE / "ota.c"),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise AssertionError(f"harness build failed:\n{res.stderr}")
-    own = [line for line in res.stderr.splitlines() if "firmware/main.c" in line and "warning" in line]
+    own = [line for line in res.stderr.splitlines() if re.search(r"firmware/(main|ota)\.c:.*warning", line)]
     if own:
-        raise AssertionError("main.c warnings:\n" + "\n".join(own))
+        raise AssertionError("firmware warnings:\n" + "\n".join(own))
 
 
 def tearDownModule() -> None:
@@ -143,6 +147,291 @@ def http_request(method: str, path: str, body: bytes = b"", headers: dict | None
     for k, v in (headers or {}).items():
         lines.append(f"{k}: {v}")
     return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+OTA_SHA256 = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+
+
+@OTA_SHA256
+def host_sha256(data, size, digest) -> None:
+    ctypes.memmove(digest, hashlib.sha256(ctypes.string_at(data, size)).digest(), 32)
+
+
+def ota_image(size: int) -> bytes:
+    image = bytearray(i % 251 for i in range(size))
+    struct.pack_into("<2I", image, 0, 0x20082000, 0x10000081)
+    struct.pack_into("<5I", image, 128, 0xFFFFDED3, 0x10210142, 0x1FF, 0, 0xAB123579)
+    return bytes(image)
+
+
+class OtaTests(unittest.TestCase):
+    SLOT_A = 0x002000
+    SLOT_B = 0x1FE000
+    SLOT_SIZE = 0x1FC000
+
+    def setup_ota(self, active=0, count=2, b_index=1, trial=False, buy_rc=0,
+                  slot_a=None, slot_b=None, mapped=None) -> None:
+        self.fw = Firmware()
+        self.lib = self.fw.lib
+        self.lib.t_ota_setup.argtypes = [ctypes.c_int] * 3 + [ctypes.c_uint32] * 3 + [ctypes.c_bool, ctypes.c_int]
+        self.lib.t_ota_task.argtypes = [ctypes.c_bool]
+        self.lib.t_ota_flash.argtypes = [ctypes.c_uint32]
+        self.lib.t_ota_flash.restype = ctypes.c_void_p
+        self.lib.t_ota_hash_callback.argtypes = [OTA_SHA256]
+        self.lib.t_ota_hash_callback(host_sha256)
+        a, b = slot_a or (2, 509), slot_b or (510, 1017)
+        loc = lambda span: span[0] | (span[1] << 13)
+        self.lib.t_ota_setup(count, active, b_index, loc(a), loc(b),
+                             mapped if mapped is not None else (a, b)[max(0, active)][0] * 4096, trial, buy_rc)
+
+    def status(self) -> dict:
+        code, body = self.fw.call("GET", "/ota/status")
+        self.assertEqual(code, 200)
+        return body
+
+    def flash(self, offset, length) -> bytes:
+        return ctypes.string_at(self.lib.t_ota_flash(offset), length)
+
+    def begin(self, image, sha256=None) -> tuple[int, dict]:
+        sha256 = sha256 or hashlib.sha256(image).hexdigest()
+        return self.fw.post("/ota/begin", {"size": len(image), "sha256": sha256})
+
+    def chunk(self, image, offset=0) -> tuple[int, dict]:
+        return self.fw.post("/ota/chunk", {"offset": offset, "data": base64.b64encode(image).decode()})
+
+    def test_no_partition_table_supports_status_and_abort(self) -> None:
+        self.setup_ota(count=0, active=-1)
+        self.assertEqual(self.status(), {
+            "ok": True, "partition_table": False, "active_partition": -1, "target_partition": -1,
+            "target_offset": 0, "target_size": 0, "pending_buy": False, "bought": False,
+            "state": "idle", "expected_size": 0, "received": 0, "written": 0, "expected_sha256": "", "error": "",
+        })
+        self.assertEqual(self.begin(ota_image(256))[0], 409)
+        self.assertEqual(self.fw.post("/ota/abort")[0], 200)
+        self.assertFalse(self.fw.status()["ota_ready"])
+
+    def test_partitions_are_reversed_when_booted_from_slot_b(self) -> None:
+        self.setup_ota(active=1)
+        st = self.status()
+        self.assertEqual((st["active_partition"], st["target_partition"]), (1, 0))
+        self.assertEqual((st["target_offset"], st["target_size"]), (self.SLOT_A, self.SLOT_SIZE))
+        self.assertTrue(self.fw.status()["ota_ready"])
+        self.assertEqual(self.fw.status()["ota_active_partition"], 1)
+
+    def test_bad_partition_layouts_never_authorize_flash(self) -> None:
+        for kwargs in [
+            {"slot_b": (510, 1020)},  # spills into the BLE slot store
+            {"slot_b": (510, 1018)},  # reaches past the application region
+            {"slot_b": (510, 8191)},  # extends beyond physical flash
+            {"slot_b": (510, 509)},  # invalid start/end ordering
+            {"slot_a": (1, 509)},  # overlaps the table
+            {"slot_a": (2, 510)},  # overlaps the inactive slot
+            {"mapped": self.SLOT_B},
+            {"count": 3},
+            {"b_index": -1},
+        ]:
+            with self.subTest(**kwargs):
+                self.setup_ota(**kwargs)
+                self.assertTrue(self.status()["partition_table"])
+                self.assertEqual(self.status()["target_size"], 0)
+                self.assertEqual(self.begin(ota_image(256))[0], 409)
+                self.lib.t_ota_task(True)
+                self.assertEqual(self.lib.t_ota_erases(), 0)
+
+    def test_all_ota_routes_require_authentication(self) -> None:
+        self.setup_ota()
+        for route in ("status", "begin", "chunk", "commit", "abort"):
+            request = http_request("GET" if route == "status" else "POST", f"/ota/{route}", b"{}")
+            with self.subTest(route=route):
+                code, body = self.fw.http(request.replace(TOKEN.encode(), b"bad-token"))
+                self.assertEqual((code, body["error"]), (401, "unauthorized"))
+
+    def test_strict_request_objects_and_begin_bounds(self) -> None:
+        self.setup_ota()
+        digest = "A" * 64
+        for body in [
+            {"size": 255, "sha256": digest}, {"size": self.SLOT_SIZE + 1, "sha256": digest},
+            {"size": -1, "sha256": digest}, {"size": 256.0, "sha256": digest},
+            {"size": 256, "sha256": digest + "a"}, {"size": 256, "sha256": "z" * 64},
+            {"size": 256, "sha256": digest, "transport": "usb"}, {"size": 256},
+            '{"size":256,"\\u0073ize":256,"sha256":"' + digest + '"}',
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.fw.post("/ota/begin", body)[0], 400)
+        self.assertEqual(self.begin(ota_image(256), digest)[0], 200)
+        self.assertEqual(self.status()["expected_sha256"], "a" * 64)
+        self.assertEqual(self.fw.post("/ota/chunk", {"offset": 0, "data": "YQ==", "x": 1})[0], 400)
+        self.assertEqual(self.fw.post("/ota/commit", {"x": 1})[0], 400)
+        self.assertEqual(self.fw.post("/ota/abort", "[]")[0], 400)
+        self.assertEqual(self.status()["received"], 0)
+
+    def test_bad_base64_size_and_offsets_leave_transfer_retryable(self) -> None:
+        self.setup_ota()
+        image = ota_image(256)
+        self.begin(image)
+        for data in ("", "QQ", "QQ=A", "Q!==", "QR==", "QUJ=", "QQ==\n", "_w==", "\0", "A" * 5464):
+            with self.subTest(data=data[:12]):
+                self.assertEqual(self.fw.post("/ota/chunk", {"offset": 0, "data": data})[0], 400)
+        self.assertEqual(self.chunk(b"x", 1)[0], 400)
+        self.assertEqual(self.chunk(image + b"x")[0], 400)
+        self.assertEqual(self.status()["received"], 0)
+        self.assertEqual(self.chunk(image[:1])[0], 200)
+        self.assertEqual(self.chunk(image[1:], 1)[0], 200)
+        self.lib.t_ota_task(False)
+        self.assertEqual(self.status()["state"], "ready")
+
+    def test_stream_crosses_sectors_with_busy_retry_and_preserves_storage(self) -> None:
+        self.setup_ota()
+        image = ota_image(9000)
+        self.assertEqual(self.begin(image)[0], 200)
+        self.assertEqual(self.chunk(image[:3201])[0], 200)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.lib.t_ota_erases(), 0)
+        self.assertEqual(self.fw.post("/ota/commit")[0], 409)
+
+        self.assertEqual(self.chunk(image[3201:7297], 3201)[0], 200)
+        self.assertEqual(self.status()["state"], "writing")
+        self.assertEqual(self.chunk(image[7297:], 7297), (409, {"ok": False, "error": "ota write busy"}))
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.lib.t_ota_erases(), 1)
+        self.assertEqual(self.lib.t_ota_writes(), 0)
+        self.assertEqual(self.flash(self.SLOT_B, 4096), b"\xff" * 4096)
+
+        self.assertEqual(self.chunk(image[7297:], 7297)[0], 200)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.status()["written"], 4096)
+        self.assertEqual(self.fw.post("/ota/commit"), (409, {"ok": False, "error": "ota write busy"}))
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.status()["state"], "ready")
+        self.assertEqual(self.status()["written"], len(image))
+        staged = bytearray(image)
+        staged[135] |= 0x80
+        self.assertEqual(self.flash(self.SLOT_B, 12288), staged + b"\xff" * (12288 - len(image)))
+        self.assertEqual(self.flash(self.SLOT_A, 4096), b"\xa5" * 4096)
+        self.assertEqual(self.flash(0x3FA000, 0x6000), b"\xa5" * 0x6000)
+
+        self.assertEqual(self.fw.post("/ota/commit"), (200, {"ok": True, "rebooting": "ota", "target_partition": 1}))
+        self.assertEqual(self.fw.post("/ota/abort")[0], 409)
+        self.assertEqual(self.fw.post("/reboot/bootsel")[0], 409)
+        self.lib.t_advance_ms(149)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.lib.t_ota_reboots(), 0)
+        self.lib.t_advance_ms(1)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.lib.t_ota_reboots(), 1)
+        self.assertEqual(self.lib.t_ota_reboot_flags(), 0x104)
+        self.assertEqual(self.lib.t_ota_reboot_delay(), 100)
+        self.assertEqual(self.lib.t_ota_reboot_address(), 0x10000000 + self.SLOT_B)
+
+    def test_abort_cancels_pending_work_and_allows_restart(self) -> None:
+        self.setup_ota()
+        image = ota_image(4096)
+        self.begin(image)
+        self.chunk(image)
+        self.assertEqual(self.fw.post("/ota/abort")[0], 200)
+        self.lib.t_ota_task(False)
+        self.assertEqual(self.lib.t_ota_erases(), 0)
+        self.assertEqual(self.status()["state"], "idle")
+        self.assertEqual(self.status()["expected_sha256"], "")
+        self.assertEqual(self.begin(image)[0], 200)
+        self.assertEqual(self.chunk(image)[0], 200)
+        self.lib.t_ota_cancel_at_flash()
+        self.lib.t_ota_task(False)
+        self.assertEqual(self.status()["state"], "idle")
+        self.assertEqual(self.status()["received"], 0)
+        self.assertEqual(self.fw.post("/ota/commit")[0], 409)
+
+    def test_digest_mismatch_never_publishes_boot_sector(self) -> None:
+        self.setup_ota()
+        image = ota_image(256)
+        self.begin(image, "0" * 64)
+        self.chunk(image)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.status()["state"], "error")
+        self.assertEqual(self.fw.post("/ota/commit"), (400, {"ok": False, "error": "OTA SHA-256 mismatch"}))
+        self.assertEqual(self.lib.t_ota_writes(), 0)
+
+    def test_invalid_header_is_rejected_before_erase(self) -> None:
+        for offset, value in [(0, 0), (4, 0x10000080), (128, 0), (132, 0x11010142), (144, 0)]:
+            with self.subTest(offset=offset):
+                self.setup_ota()
+                image = bytearray(ota_image(256))
+                struct.pack_into("<I", image, offset, value)
+                self.begin(image)
+                self.chunk(image)
+                self.lib.t_ota_task(True)
+                code, body = self.fw.post("/ota/commit")
+                self.assertEqual(code, 400)
+                self.assertIn("IMAGE_DEF", body["error"])
+                self.assertEqual(self.lib.t_ota_erases(), 0)
+
+    def test_flash_readback_failure_blocks_commit(self) -> None:
+        self.setup_ota()
+        image = ota_image(256)
+        self.begin(image)
+        self.chunk(image)
+        self.lib.t_ota_corrupt_at_flash()
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.status()["state"], "error")
+        self.assertIn("verify failed", self.fw.post("/ota/commit")[1]["error"])
+
+    def test_picobin_linked_trailer_must_close_loop_without_another_image(self) -> None:
+        for item, should_pass in ((0x1FE, True), (0x10210142, False)):
+            with self.subTest(item=item):
+                self.setup_ota()
+                image = bytearray(ota_image(5120))
+                struct.pack_into("<I", image, 140, 5000 - 128)
+                struct.pack_into("<5I", image, 5000, 0xFFFFDED3, item, 0x1FF,
+                                 (128 - 5000) & 0xFFFFFFFF, 0xAB123579)
+                self.begin(image)
+                self.chunk(image[:4096])
+                self.lib.t_ota_task(True)
+                self.chunk(image[4096:], 4096)
+                self.lib.t_ota_task(True)
+                self.assertEqual(self.fw.post("/ota/commit")[0], 200 if should_pass else 400)
+                if not should_pass:
+                    self.assertEqual(self.flash(self.SLOT_B, 4096), b"\xff" * 4096)
+
+    def test_trial_is_bought_once_and_only_after_wifi(self) -> None:
+        self.setup_ota(active=1, trial=True)
+        self.assertTrue(self.status()["pending_buy"])
+        self.assertTrue(self.fw.status()["ota_pending_buy"])
+        self.assertEqual(self.begin(ota_image(256))[0], 409)
+        self.lib.t_ota_task(False)
+        self.assertEqual(self.lib.t_ota_buys(), 0)
+        self.lib.t_ota_task(True)
+        self.lib.t_ota_task(True)
+        self.assertEqual(self.lib.t_ota_buys(), 1)
+        self.assertTrue(self.status()["bought"])
+        self.assertFalse(self.status()["pending_buy"])
+        self.assertTrue(self.fw.status()["ota_ready"])
+
+    def test_failed_buy_requests_normal_rollback_boot(self) -> None:
+        self.setup_ota(active=1, trial=True, buy_rc=-1)
+        self.lib.t_ota_task(True)
+        st = self.status()
+        self.assertTrue(st["pending_buy"])
+        self.assertFalse(st["bought"])
+        self.assertEqual(st["state"], "error")
+        self.assertEqual(self.lib.t_ota_reboot_flags(), 0x100)
+        self.assertEqual(self.lib.t_ota_reboot_address(), 0)
+
+    def test_failed_buy_is_not_retried_when_reboot_returns(self) -> None:
+        self.setup_ota(active=1, trial=True, buy_rc=-1)
+        self.lib.t_ota_task(True)
+        self.assertEqual((self.lib.t_ota_buys(), self.lib.t_ota_reboots()), (1, 1))
+        self.lib.t_ota_task(True)
+        self.lib.t_ota_task(True)
+        self.assertEqual((self.lib.t_ota_buys(), self.lib.t_ota_reboots()), (1, 1))
+        self.assertTrue(self.status()["pending_buy"])
+        self.assertEqual(self.status()["error"], "OTA explicit buy failed")
+
+    def test_init_loads_partition_table_before_querying_it(self) -> None:
+        self.setup_ota()
+        self.lib.t_ota_queried_before_load.restype = ctypes.c_bool
+        self.assertEqual(self.lib.t_ota_table_loads(), 1)
+        self.assertFalse(self.lib.t_ota_queried_before_load())
+        self.assertEqual(self.status()["target_partition"], 1)
 
 
 class BatchTests(unittest.TestCase):
@@ -533,7 +822,7 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.6.0")
+        self.assertEqual(st["version"], "0.7.0")
         self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
@@ -2145,8 +2434,8 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
         src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
-        self.assertIn("#define HID_FW_VERSION_BCD 0x0600", src)
-        self.assertIn('#define HID_FW_VERSION_STRING "0.6.0"', src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0700", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.7.0"', src)
         self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
         store = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_t;", 1)[0]
         self.assertEqual(store, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"

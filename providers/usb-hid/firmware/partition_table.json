@@ -1,0 +1,23 @@
+{
+  "unpartitioned": {
+    "permissions": {"secure": "rw", "nonsecure": "", "bootloader": "rw"},
+    "families": ["absolute"]
+  },
+  "partitions": [
+    {
+      "name": "Slot A",
+      "start": 2,
+      "size": 508,
+      "permissions": {"secure": "rw", "nonsecure": "", "bootloader": "rw"},
+      "families": ["rp2350-arm-s"]
+    },
+    {
+      "name": "Slot B",
+      "start": 510,
+      "size": 508,
+      "link": ["a", 0],
+      "permissions": {"secure": "rw", "nonsecure": "", "bootloader": "rw"},
+      "families": ["rp2350-arm-s"]
+    }
+  ]
+}

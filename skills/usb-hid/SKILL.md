@@ -157,6 +157,7 @@ hidctl touch down X Y / move X Y / up   # held contact; `up` lifts at the last p
 hidctl gamepad press a [--hold-ms 100]  # a b x y lb rb lt rt select start home l3 r3 dpad_up ...
 hidctl gamepad state --buttons lb --lx -127 --hat up   # hold a whole state; omitted fields neutral
 hidctl gamepad release                  # neutral
+hidctl ota status                       # A/B partitions, upload progress, trial state (0.7.0+)
 hidctl bootsel                          # reboot dongle to its USB bootloader (reflash only)
 hidctl reboot                           # restart the dongle
 ```
@@ -231,6 +232,27 @@ multi-monitor or scaled target, calibrate them with a screenshot first.
   13, `l3` 14, `r3` 15; `btn1`..`btn16` for any). The d-pad is the hat. It is
   a generic HID gamepad: XInput-only Windows games and Apple's
   GameController framework may ignore it.
+
+## Firmware updates (0.7.0)
+
+A dongle needs one-time USB BOOTSEL provisioning before using OTA.
+Check `hidctl doctor` for `ota.ready` and `hidctl ota status` for the
+active and inactive partitions. Follow the provisioning guide with
+physical access to the BOOTSEL button if the table is absent.
+[Provisioning and update guide](../../providers/usb-hid/README.md#firmware-updates-over-wi-fi-or-relay)
+
+```sh
+hidctl ota flash <firmware.uf2> --dry-run       # read-only image size and target check
+hidctl --via relay ota flash <firmware.uf2> --wait
+hidctl ota abort                              # discard an incomplete upload
+```
+
+Flash only for an authorized firmware update. Use the `.uf2` or `.bin` built
+with the dongle's local configuration. Firmware files contain Wi-Fi and API
+credentials. A successful upload starts a trial boot. With `--wait`, the
+CLI checks that the new partition came up and confirmed after Wi-Fi joined.
+If the trial cannot confirm, the RP2350 watchdog returns to the prior app.
+Both app partitions end below the paired BLE slots and bonds.
 
 ## BLE hosts
 

@@ -428,10 +428,16 @@ export function createRelayServer(rawConfig) {
     let body;
     if (req.method === 'POST' && raw.length > 0) {
       const text = raw.toString('utf8');
-      try {
-        body = JSON.parse(text);
-      } catch {
+      if (path.startsWith('/ota/')) {
+        // Let the firmware validate OTA JSON exactly as received, including
+        // duplicate members that JSON.parse would discard.
         body = text;
+      } else {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = text;
+        }
       }
     }
     const conn = devices.get(deviceId);

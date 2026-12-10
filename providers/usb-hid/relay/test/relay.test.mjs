@@ -405,6 +405,20 @@ describe('HTTP API', () => {
     assert.ok(Buffer.byteLength(JSON.stringify(device.frames[0])) <= 10240);
   });
 
+  test('OTA forwards exact JSON, including duplicate keys and a full sector', async () => {
+    const { base, wsBase } = await startRelay();
+    const { frames } = await connectDevice(wsBase, {
+      handler: (frame, ws) => ws.send(JSON.stringify({
+        id: frame.id, status: 409, body: { ok: false, error: 'ota write busy' },
+      })),
+    });
+    const body = '{"offset":0,"offset":1,"data":"' + Buffer.alloc(4096).toString('base64') + '"}';
+    const res = await call(base, `/d/${DEVICE_ID}/ota/chunk`, { method: 'POST', body });
+    assert.equal(frames[0].body, body);
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.json, { ok: false, error: 'ota write busy' });
+  });
+
   test('oversized HTTP bodies return 413 and are not forwarded', async () => {
     const { base, wsBase } = await startRelay();
     const device = await connectDevice(wsBase);
