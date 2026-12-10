@@ -120,6 +120,7 @@ def portable_checks() -> None:
         ("common coordinator", ROOT, ROOT / "tests" / "client"),
         ("desktop update mailbox", ROOT, ROOT / "tests" / "desktop"),
         ("shared ADB", ROOT, ROOT / "providers" / "adb" / "tests"),
+        ("USB HID dongle client", ROOT, ROOT / "providers" / "usb-hid" / "tests"),
         ("UTM diagnostics", ROOT, ROOT / "providers" / "utm" / "tests"),
         (
             "target-use claims",

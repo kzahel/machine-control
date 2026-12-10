@@ -1,0 +1,13 @@
+#!/bin/sh
+# Wrapper for scripts/hidctl.py; resolves its own location through symlinks.
+set -e
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+here=$(cd "$(dirname "$self")" && pwd)
+exec python3 "$here/../scripts/hidctl.py" "$@"

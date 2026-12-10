@@ -1,0 +1,7 @@
+# Firmware build outputs and the locally generated secrets header (never commit)
+firmware/build/
+__pycache__/
+*.pyc
+
+# The repository root ignores bin/ directories; keep this provider wrapper.
+!bin/
