@@ -3164,7 +3164,8 @@ static void start_or_announce_mdns(void) {
 // Wi-Fi Multi-SSID State Machine (non-blocking)
 //--------------------------------------------------------------------+
 static void wifi_task(void) {
-    if (HID_WIFI_NETWORK_COUNT == 0) return;
+    const size_t net_count = HID_WIFI_NETWORK_COUNT;
+    if (net_count == 0) return;
 
     absolute_time_t now = get_absolute_time();
     int link = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
@@ -3183,10 +3184,10 @@ static void wifi_task(void) {
                 // so when multiple SSIDs are configured, leave time to fall over
                 // to the next SSID instead of spending 12 s on an absent one.
                 uint32_t timeout_ms =
-                    (ota_status()->pending_buy && HID_WIFI_NETWORK_COUNT > 1) ? 6000u : 12000u;
+                    (ota_status()->pending_buy && net_count > 1) ? 6000u : 12000u;
                 wifi_state_ts = make_timeout_time_ms(timeout_ms);
             } else {
-                wifi_net_idx = (wifi_net_idx + 1) % HID_WIFI_NETWORK_COUNT;
+                wifi_net_idx = (wifi_net_idx + 1 < net_count) ? (wifi_net_idx + 1) : 0;
                 wifi_state = WIFI_STATE_BACKOFF;
                 wifi_state_ts = make_timeout_time_ms(1000);
             }
@@ -3204,7 +3205,7 @@ static void wifi_task(void) {
                 wifi_state_ts = make_timeout_time_ms(1000);
             } else if (link < 0 || absolute_time_diff_us(now, wifi_state_ts) <= 0) {
                 cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-                wifi_net_idx = (wifi_net_idx + 1) % HID_WIFI_NETWORK_COUNT;
+                wifi_net_idx = (wifi_net_idx + 1 < net_count) ? (wifi_net_idx + 1) : 0;
                 wifi_state = WIFI_STATE_BACKOFF;
                 wifi_state_ts = make_timeout_time_ms(500);
             }

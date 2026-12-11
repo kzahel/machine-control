@@ -93,7 +93,7 @@ class CliWiringTests(unittest.TestCase):
         home.mkdir()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("USB_HID_", "MACHINE_CONTROL_"))}
-        self.env.update({"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"})
+        self.env.update({"HOME": str(home), "USERPROFILE": str(home), "PYTHONDONTWRITEBYTECODE": "1"})
 
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(MACHINE_CONTROL), *args], env=self.env,
@@ -238,7 +238,8 @@ class HidArgumentTests(unittest.TestCase):
     def test_target_and_registry_are_prefixed(self) -> None:
         args = machine_control.hid_arguments(
             self.known(target="d1", registry="/tmp/reg.json"), ["key", "enter"])
-        self.assertEqual(args, ["--dongle", "d1", "--registry", "/tmp/reg.json", "key", "enter"])
+        self.assertEqual(
+            args, ["--dongle", "d1", "--registry", str(Path("/tmp/reg.json")), "key", "enter"])
 
     def test_explicit_hidctl_options_are_kept(self) -> None:
         args = machine_control.hid_arguments(

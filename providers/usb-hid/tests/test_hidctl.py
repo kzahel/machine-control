@@ -709,7 +709,7 @@ class RegistryDiscoveryTests(TempWorld):
         (home / ".secrets").mkdir(parents=True)
         (home / ".secrets" / "dongle.json").write_text(json.dumps({"token": FAKE_TOKEN}), encoding="utf-8")
         reg = self.write_registry([_registry_entry("pico-a", "~/.secrets/dongle.json")])
-        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
             d = hidctl.resolve_dongle(registry=str(reg), env=self.env)
         self.assertEqual(d.secrets_file, home / ".secrets" / "dongle.json")
         self.assertEqual(d.token, FAKE_TOKEN)
