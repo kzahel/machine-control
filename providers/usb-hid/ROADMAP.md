@@ -19,9 +19,10 @@ build exist; live hardware verification is tracked separately.
 | 4 | **Atomic batch / macro sequences (`POST /batch`, `hid batch`)** | M6 (v0.5.0) | Verified (v0.5.0) | Execute multi-step key/mouse/consumer/wait sequences in one HTTP/relay call with deterministic firmware timing. |
 | 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Verified (v0.7.0) | RP2350 A/B flash partitions with trial boot, active-SSID trial-boot hint, and automatic 16.7 s ROM watchdog rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
 | 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Verified (v0.5.0 keys; v0.6.0 gamepad) | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
-| 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset, LAN WoL)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
+| 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
 | 8 | **BLE/USB resilience, keep-awake, health telemetry, & Pico Hands branding** | M6 (v0.5.0) | Verified (v0.5.0) | Optional subtle keep-awake jiggler (`hid keepawake`), richer BLE diagnostics in `/status` + `hid doctor` (`ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`), and consistent **Pico Hands** naming across docs and CLI help. |
-| 9 | **16 BLE host slots (v1→v2 migration), LED mode API/CLI, & pairing stale-connection drop** | M9 (v0.8.0) | Implemented (v0.8.0) | Expand BLE slots from 6 to 16 (`0..15`) with automatic v1→v2 flash migration preserving slots `0..5` and bonds, flash-persisted onboard LED mode (`GET`/`POST /led`, `hid led [auto\|off\|on]`), and 8 s timeout dropping stale unpaired BLE connections during pairing mode so `ADV_PAIRING` resumes cleanly. |
+| 9 | **16 BLE host slots (v1→v2 migration), LED mode API/CLI, & pairing stale-connection drop** | M9 (v0.8.0) | Verified (v0.8.0) | Expand BLE slots from 6 to 16 (`0..15`) with automatic v1→v2 flash migration preserving slots `0..5` and bonds, flash-persisted onboard LED mode (`GET`/`POST /led`, `hid led [auto\|off\|on]`), and 8 s timeout dropping stale unpaired BLE connections during pairing mode so `ADV_PAIRING` resumes cleanly. |
+| 10 | **LAN Wake-on-LAN (`POST /wol`, `hid wol <mac>`)** | Deferred (future) | Deferred (awaiting test target) | Software-only (zero extra hardware): send a standard UDP magic packet (`0xFF×6 + MAC×16` on UDP port 9 via lwIP) directly from Pico Hands to wake a sleeping LAN host before BLE/USB control. Deferred until a good WOL-capable test device is available for end-to-end verification. |
 
 ## Milestone Plan
 
@@ -69,7 +70,7 @@ Codex Sol 6.2 review (`APPROVE`), and live hardware verification on `pico-hid-1`
 (all 6 USB HID interfaces enumerated in macOS `ioreg` including Touchscreen
 `0x0D/0x04` and Gamepad `0x01/0x05` with zero Keyboard Setup Assistant popups,
 live gamepad/touch/batch reports over LAN and relay, and existing BLE bonds
-reconnecting across `macbookfit` and `iphone`). Implementation notes:
+reconnecting across macOS and iOS). Implementation notes:
 
 - USB: touchscreen on interface 4 (EP `0x85`, 7-byte input on Report ID 1,
   1-byte Contact Count Maximum feature = 1 on Report ID 2 via `GET_REPORT`,
@@ -96,9 +97,11 @@ reconnecting across `macbookfit` and `iphone`). Implementation notes:
   completes the detach cycle first; request objects reject duplicate
   (decoded) and unknown fields; `hidctl batch` refuses batches over the 511
   usable queue slots.
-- Open: Windows touchscreen acceptance on hardware, iOS/iPadOS acceptance
-  of an external HID touchscreen, and which hosts accept a generic HID
-  gamepad need live checks.
+- Cross-OS live verification findings (tested on `v0.8.0` over BLE):
+  - **Android 17 (Pixel 9, fresh `v0.7.0`/`v0.8.0` pairing):** Full acceptance — `InputReader` registers `KEYBOARD | ALPHAKEY | TOUCH | CURSOR | DPAD | GAMEPAD | JOYSTICK | EXTERNAL`; `touch tap`/`swipe` and `gamepad press`/`state`/`release` all deliver exact kernel events (`BTN_TOUCH`, `BTN_TOOL_FINGER`, `ABS_X/Y`, `BTN_GAMEPAD`, `ABS_HAT0Y`).
+  - **macOS (`v0.4.0` cached bond upgraded to `v0.8.0`):** `IOHIDDevice` refreshes `VersionNumber: 0x0800` but retains the cached 161-byte `v0.4.0` Report Descriptor (keyboard/mouse/consumer) because GATT `0x1801` does not emit Service Changed; USB enumerates all 6 interfaces cleanly including Touchscreen (`0x0D/0x04`) and Gamepad (`0x01/0x05`).
+  - **iOS (iPhone SE, fresh `v0.8.0` re-pair — regression discovered):** On a cached `v0.4.0` 161-byte bond, BLE keyboard works cleanly on iOS; however, after forgetting and freshly pairing on `v0.8.0` (317-byte combined Report Map including Touchscreen `0x0D/0x04` + Contact Count Max feature + Gamepad `0x01/0x05`), iOS shows `Connected` and Pico Hands reaches `ble_state: "ready"` but iOS attaches no Hardware Keyboard, Game Controller, or Touch input (on-screen keyboard remains up; keystrokes and consumer keys are ignored). Follow-up: add BLE CCCD/GATT telemetry (`ble_cccd_mask`) and bisect/fix the iOS BLE HID rejection (likely Touch Screen `0x0D/0x04` or combined Report Map/feature report in a single `0x1812` service; consider a per-slot BLE profile or split HID service).
+  - **Open:** Windows touchscreen/gamepad acceptance on hardware, fresh macOS `v0.8.0` BLE re-pair, and fixing the iOS fresh-pair BLE HID regression above.
 
 - Firmware:
   - HID Touchscreen / Digitizer (`0..32767` single-touch contact, tip-switch, in-range, contact count) on USB and BLE, with `POST /touch/tap`, `/touch/down`, `/touch/move`, `/touch/up`, `/touch/swipe` (interpolated steps) and batch support.
@@ -189,3 +192,7 @@ and stale-peer disconnect during pairing).
 - **Versioning:** `FW_VERSION` = `"0.8.0"`, BLE Device Info PnP version =
   `0x0800`; USB `bcdDevice` remains `0x0100` so hosts never re-trigger setup
   prompts.
+- **Ergonomics (post-M9):** Added `hid ota build-and-flash` (and
+  `build-and-flash.py --ota`) one-liner that preflights `/ota/status`, builds
+  `pico_wireless_hid.uf2` with compiler output on stderr, uploads over LAN or
+  relay, and waits for trial confirmation while printing pure JSON on stdout.

@@ -59,6 +59,7 @@ import socket
 import ssl
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -1338,6 +1339,64 @@ def wait_for_ota(call: Caller, target: int, timeout: float) -> dict:
     raise HidctlError(f"OTA partition {target} did not confirm within {timeout:g} s")
 
 
+OTA_BUILD_SCRIPT = Path(__file__).resolve().parent / "build-and-flash.py"
+OTA_DEFAULT_UF2 = Path(__file__).resolve().parent.parent / "firmware" / "build" / "pico_wireless_hid.uf2"
+
+
+def run_ota_build(secrets_file: Path, *, clean: bool = False) -> Path:
+    """Build pico_wireless_hid.uf2 via build-and-flash.py --build-only.
+
+    Compiler output is sent to stderr so hidctl stdout remains valid JSON.
+    """
+    cmd = [sys.executable, str(OTA_BUILD_SCRIPT), "--build-only", "--secrets", str(secrets_file)]
+    if clean:
+        cmd.append("--clean")
+    res = subprocess.run(cmd, stdout=sys.stderr, check=False)
+    if res.returncode != 0:
+        raise HidctlError(f"firmware build failed (exit {res.returncode})")
+    if not OTA_DEFAULT_UF2.is_file():
+        raise HidctlError(f"expected built firmware image not found: {OTA_DEFAULT_UF2}")
+    return OTA_DEFAULT_UF2
+
+
+def _ota_preflight(call: Caller) -> tuple[int, int]:
+    status = call("GET", "/ota/status", None)
+    if status.get("partition_table") is not True:
+        raise HidctlError("no OTA partition table; provision the dongle in USB BOOTSEL first")
+    target, capacity = status.get("target_partition"), status.get("target_size")
+    if not _is_int(target) or target not in (0, 1) or not _is_int(capacity) or capacity <= 0:
+        raise HidctlError("dongle has no safe inactive OTA partition")
+    if status.get("pending_buy") or status.get("state") == "rebooting":
+        raise HidctlError("another OTA boot is in progress")
+    return target, capacity
+
+
+def _ota_upload_and_commit(call: Caller, image: bytes, target: int, capacity: int, *,
+                           chunk_bytes: int, wait: bool, timeout_s: float, dry_run: bool) -> dict:
+    if len(image) > capacity:
+        raise HidctlError(f"image has {len(image)} bytes; OTA target holds {capacity}")
+    digest = hashlib.sha256(image).hexdigest()
+    if dry_run:
+        return {"ok": True, "dry_run": True, "size": len(image), "sha256": digest,
+                "target_partition": target, "chunk_bytes": chunk_bytes}
+
+    ota_post(call, "/ota/begin", {"size": len(image), "sha256": digest}, timeout_s)
+    for offset in range(0, len(image), chunk_bytes):
+        chunk = image[offset:offset + chunk_bytes]
+        data = base64.b64encode(chunk).decode("ascii")
+        ota_post(call, "/ota/chunk", {"offset": offset, "data": data}, timeout_s)
+        received = offset + len(chunk)
+        if received == len(image) or received // 65536 != offset // 65536:
+            print(f"OTA upload: {received}/{len(image)} bytes", file=sys.stderr)
+
+    reply = ota_post(call, "/ota/commit", {}, timeout_s)
+    if reply.get("rebooting") != "ota" or reply.get("target_partition") != target:
+        raise HidctlError("unexpected OTA commit reply")
+    if wait:
+        reply.update(wait_for_ota(call, target, timeout_s))
+    return reply
+
+
 def dispatch_ota(args: argparse.Namespace, call: Caller) -> dict:
     if args.ota_cmd == "status":
         return call("GET", "/ota/status", None)
@@ -1348,37 +1407,31 @@ def dispatch_ota(args: argparse.Namespace, call: Caller) -> dict:
     if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
         raise ValueError("--timeout-s must be finite and positive")
 
+    if args.ota_cmd == "build-and-flash":
+        target, capacity = _ota_preflight(call)
+        secrets_file = (
+            call.dongle.secrets_file
+            if isinstance(call, Router)
+            else Path(os.path.expanduser(args.secrets or os.environ.get("USB_HID_SECRETS_FILE") or DEFAULT_SECRETS))
+        )
+        uf2_path = run_ota_build(secrets_file, clean=args.clean)
+        image = read_ota_image(uf2_path)
+        reply = _ota_upload_and_commit(
+            call, image, target, capacity,
+            chunk_bytes=args.chunk_bytes, wait=not args.no_wait,
+            timeout_s=args.timeout_s, dry_run=args.dry_run,
+        )
+        reply["built"] = True
+        reply["image"] = str(uf2_path)
+        return reply
+
     image = read_ota_image(args.path)
-    digest = hashlib.sha256(image).hexdigest()
-    status = call("GET", "/ota/status", None)
-    if status.get("partition_table") is not True:
-        raise HidctlError("no OTA partition table; provision the dongle in USB BOOTSEL first")
-    target, capacity = status.get("target_partition"), status.get("target_size")
-    if not _is_int(target) or target not in (0, 1) or not _is_int(capacity) or capacity <= 0:
-        raise HidctlError("dongle has no safe inactive OTA partition")
-    if status.get("pending_buy") or status.get("state") == "rebooting":
-        raise HidctlError("another OTA boot is in progress")
-    if len(image) > capacity:
-        raise HidctlError(f"image has {len(image)} bytes; OTA target holds {capacity}")
-    if args.dry_run:
-        return {"ok": True, "dry_run": True, "size": len(image), "sha256": digest,
-                "target_partition": target, "chunk_bytes": args.chunk_bytes}
-
-    ota_post(call, "/ota/begin", {"size": len(image), "sha256": digest}, args.timeout_s)
-    for offset in range(0, len(image), args.chunk_bytes):
-        chunk = image[offset:offset + args.chunk_bytes]
-        data = base64.b64encode(chunk).decode("ascii")
-        ota_post(call, "/ota/chunk", {"offset": offset, "data": data}, args.timeout_s)
-        received = offset + len(chunk)
-        if received == len(image) or received // 65536 != offset // 65536:
-            print(f"OTA upload: {received}/{len(image)} bytes", file=sys.stderr)
-
-    reply = ota_post(call, "/ota/commit", {}, args.timeout_s)
-    if reply.get("rebooting") != "ota" or reply.get("target_partition") != target:
-        raise HidctlError("unexpected OTA commit reply")
-    if args.wait:
-        reply.update(wait_for_ota(call, target, args.timeout_s))
-    return reply
+    target, capacity = _ota_preflight(call)
+    return _ota_upload_and_commit(
+        call, image, target, capacity,
+        chunk_bytes=args.chunk_bytes, wait=args.wait,
+        timeout_s=args.timeout_s, dry_run=args.dry_run,
+    )
 
 
 def run_drag(call: Caller, seq: list[dict]) -> dict:
@@ -1821,6 +1874,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ota_flash.add_argument("--timeout-s", type=float, default=30,
                              help="Seconds to wait for confirmation or a busy flash write")
     p_ota_flash.add_argument("--dry-run", action="store_true", help="Check the image and target with a read-only request")
+
+    p_ota_bf = ota_sub.add_parser("build-and-flash",
+                                  help="Build firmware from source and flash it over Wi-Fi or relay OTA")
+    p_ota_bf.add_argument("--clean", action="store_true", help="Clean firmware/build before configuring")
+    p_ota_bf.add_argument("--chunk-bytes", type=int, default=OTA_CHUNK_BYTES)
+    p_ota_bf.add_argument("--no-wait", action="store_true",
+                          help="Return after /ota/commit without waiting for confirmation")
+    p_ota_bf.add_argument("--timeout-s", type=float, default=45,
+                          help="Seconds to wait for confirmation or a busy flash write (default 45)")
+    p_ota_bf.add_argument("--dry-run", action="store_true",
+                          help="Build the image and check it against the target without uploading")
 
     sub.add_parser("bootsel", help="Reboot the dongle into the BOOTSEL USB bootloader")
     sub.add_parser("reboot", help="Reboot the dongle normally")

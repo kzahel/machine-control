@@ -159,6 +159,7 @@ hidctl gamepad press a [--hold-ms 100]  # a b x y lb rb lt rt select start home 
 hidctl gamepad state --buttons lb --lx -127 --hat up   # hold a whole state; omitted fields neutral
 hidctl gamepad release                  # neutral
 hidctl ota status                       # A/B partitions, upload progress, trial state (0.7.0+)
+hidctl ota build-and-flash              # build from source and flash wirelessly over OTA (waits)
 hidctl bootsel                          # reboot dongle to its USB bootloader (reflash only)
 hidctl reboot                           # restart the dongle
 ```

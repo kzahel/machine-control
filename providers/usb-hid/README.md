@@ -300,6 +300,12 @@ bond storage at `0x3FD000..0x3FF000`, and the RP2350-E10 reserved sector.
 ### Subsequent updates
 
 ```sh
+# One-liner: build from source and push wirelessly over LAN or relay OTA (waits for confirmation)
+bin/hidctl ota build-and-flash                 # or: bin/machine-control hid --via relay ota build-and-flash
+bin/hidctl ota build-and-flash --dry-run       # build and run a read-only target check
+scripts/build-and-flash.py --ota               # equivalent from the build script
+
+# Or build and upload in two steps:
 scripts/build-and-flash.py --build-only
 bin/hidctl ota flash firmware/build/pico_wireless_hid.uf2 --dry-run
 bin/hidctl --via relay ota flash firmware/build/pico_wireless_hid.uf2 --wait

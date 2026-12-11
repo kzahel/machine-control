@@ -307,11 +307,22 @@ def main() -> int:
     ap.add_argument("--build-only", action="store_true", help="Build UF2 without flashing")
     ap.add_argument("--provision-ota", action="store_true",
                     help="Create the RP2350 A/B table and provision Slot A with physical USB BOOTSEL")
-    ap.add_argument("--dry-run", action="store_true", help="Build and print USB flash commands without running them")
+    ap.add_argument("--ota", action="store_true",
+                    help="After building, upload over Wi-Fi/relay OTA via hidctl ota flash (waits for confirmation)")
+    ap.add_argument("--via", choices=hidctl.VIA_CHOICES, default=None,
+                    help="Route for --ota: auto, lan, or relay")
+    ap.add_argument("--dongle", default=None, help="Registry dongle id/alias for --ota")
+    ap.add_argument("--no-wait", action="store_true", help="With --ota, do not wait for trial confirmation")
+    ap.add_argument("--timeout-s", type=float, default=45, help="With --ota, confirmation timeout in seconds")
+    ap.add_argument("--dry-run", action="store_true", help="Build and print USB flash commands (or run --ota dry-run)")
     ap.add_argument("--dummy-build", action="store_true", help="Build with dummy placeholder config (compile check)")
     ap.add_argument("--clean", action="store_true", help="Remove firmware/build before configuring")
-    ap.add_argument("--host", default=None, help="Host/IP if triggering reboot-to-BOOTSEL over Wi-Fi")
+    ap.add_argument("--host", default=None, help="Host/IP for Wi-Fi BOOTSEL or --ota")
     args = ap.parse_args()
+
+    if args.ota and (args.provision_ota or args.dummy_build):
+        print("ERROR: --ota cannot be combined with --provision-ota or --dummy-build.", file=sys.stderr)
+        return 1
 
     if args.dummy_build:
         cfg = dict(DUMMY_CONFIG)
@@ -379,6 +390,22 @@ def main() -> int:
                 print(exc.stderr, file=sys.stderr, end="")
             return 1
         return 0
+    if args.ota:
+        if args.build_only:
+            return 0
+        cmd = [sys.executable, str(PROJECT_DIR / "scripts" / "hidctl.py"), "--secrets", str(args.secrets)]
+        if args.via:
+            cmd += ["--via", args.via]
+        if args.dongle:
+            cmd += ["--dongle", args.dongle]
+        if args.host:
+            cmd += ["--host", args.host]
+        cmd += ["ota", "flash", str(UF2_PATH), "--timeout-s", str(args.timeout_s)]
+        if args.dry_run:
+            cmd.append("--dry-run")
+        elif not args.no_wait:
+            cmd.append("--wait")
+        return subprocess.run(cmd, check=False).returncode
     if args.dry_run:
         print(shlex.join(load_cmd))
         return 0

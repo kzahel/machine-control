@@ -193,6 +193,115 @@ class OtaCliTests(unittest.TestCase):
             hidctl.http_json(server.url + "/d/test-device/ota/chunk", "POST", {})
         self.assertEqual((caught.exception.status, caught.exception.error), (409, "ota write busy"))
 
+    def test_ota_build_and_flash_dry_run_builds_and_prints_only_json(self) -> None:
+        uf2 = self.path.with_suffix(".uf2")
+        uf2.write_bytes(uf2_block(0, 1, b"Z" * 256))
+        call = mock.Mock(return_value=self.status)
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *, stdout=None, check=False):
+            seen_cmds.append(cmd)
+            if stdout is not None:
+                stdout.write("ninja: build ok\n")
+            return mock.Mock(returncode=0)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (mock.patch.object(hidctl, "OTA_DEFAULT_UF2", uf2),
+              mock.patch.object(hidctl.subprocess, "run", side_effect=fake_run),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            res = hidctl.dispatch(
+                self.parser.parse_args(["--secrets", "/tmp/fake-secrets.json",
+                                        "ota", "build-and-flash", "--clean", "--dry-run"]),
+                call,
+            )
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("ninja: build ok", err.getvalue())
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--build-only", seen_cmds[0])
+        self.assertIn("--clean", seen_cmds[0])
+        self.assertIn("/tmp/fake-secrets.json", seen_cmds[0])
+        self.assertTrue(res["dry_run"])
+        self.assertTrue(res["built"])
+        self.assertEqual(res["image"], str(uf2))
+        self.assertEqual(res["size"], 256)
+        call.assert_called_once_with("GET", "/ota/status", None)
+
+    def test_ota_build_and_flash_preflights_before_building_and_waits_by_default(self) -> None:
+        # Unprovisioned target fails fast before invoking build-and-flash.py.
+        bad_call = mock.Mock(return_value=self.status | {"partition_table": False})
+        with mock.patch.object(hidctl.subprocess, "run") as run_mock:
+            with self.assertRaises(hidctl.HidctlError):
+                hidctl.dispatch(self.parser.parse_args(["ota", "build-and-flash"]), bad_call)
+            run_mock.assert_not_called()
+
+        # Provisioned target builds, uploads, commits, and waits by default.
+        uf2 = self.path.with_suffix(".uf2")
+        uf2.write_bytes(uf2_block(0, 1, b"Q" * 256))
+        new_status = {"ok": True, "ota_active_partition": 1, "ota_pending_buy": False, "version": "0.8.0"}
+        new_ota = self.status | {"active_partition": 1, "pending_buy": False}
+        call = mock.Mock(side_effect=[self.status, {"ok": True}, {"ok": True}, self.commit.copy(),
+                                      new_status, new_ota])
+        with (mock.patch.object(hidctl, "OTA_DEFAULT_UF2", uf2),
+              mock.patch.object(hidctl.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              mock.patch.object(hidctl.time, "sleep"),
+              contextlib.redirect_stderr(io.StringIO())):
+            res = hidctl.dispatch(self.parser.parse_args(["ota", "build-and-flash"]), call)
+        self.assertTrue(res["built"])
+        self.assertTrue(res["confirmed"])
+        self.assertEqual(res["active_partition"], 1)
+
+        # --no-wait skips waiting; build failure raises HidctlError.
+        call_nowait = mock.Mock(side_effect=[self.status, {"ok": True}, {"ok": True}, self.commit.copy()])
+        with (mock.patch.object(hidctl, "OTA_DEFAULT_UF2", uf2),
+              mock.patch.object(hidctl.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              contextlib.redirect_stderr(io.StringIO())):
+            res2 = hidctl.dispatch(self.parser.parse_args(["ota", "build-and-flash", "--no-wait"]), call_nowait)
+        self.assertNotIn("confirmed", res2)
+        with (mock.patch.object(hidctl.subprocess, "run", return_value=mock.Mock(returncode=2)),
+              self.assertRaisesRegex(hidctl.HidctlError, "firmware build failed")):
+            hidctl.dispatch(self.parser.parse_args(["ota", "build-and-flash"]),
+                            mock.Mock(return_value=self.status))
+
+    def test_build_and_flash_script_ota_mode_delegates_to_hidctl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secrets = tmp_path / "secrets.json"
+            secrets.write_text(json.dumps({"token": FAKE_TOKEN, "networks": []}), encoding="utf-8")
+            build_dir = tmp_path / "build"
+            build_dir.mkdir()
+            (build_dir / "build.ninja").write_text("", encoding="utf-8")
+            uf2 = build_dir / "pico_wireless_hid.uf2"
+            uf2.write_bytes(b"\0" * 1024)
+            gen = build_dir / "generated" / "generated_config.h"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return mock.Mock(returncode=0)
+
+            with (mock.patch.object(build_and_flash, "BUILD_DIR", build_dir),
+                  mock.patch.object(build_and_flash, "GEN_HEADER", gen),
+                  mock.patch.object(build_and_flash, "UF2_PATH", uf2),
+                  mock.patch.object(build_and_flash, "report_size"),
+                  mock.patch.object(build_and_flash.subprocess, "run", side_effect=fake_run),
+                  mock.patch.object(sys, "argv", ["build-and-flash.py", "--secrets", str(secrets),
+                                                  "--ota", "--via", "relay", "--timeout-s", "60"]),
+                  contextlib.redirect_stdout(io.StringIO())):
+                rc = build_and_flash.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls[0][:2], ["cmake", "--build"])
+            ota_cmd = calls[1]
+            self.assertIn("--via", ota_cmd)
+            self.assertIn("relay", ota_cmd)
+            self.assertIn("ota", ota_cmd)
+            self.assertIn("flash", ota_cmd)
+            self.assertIn("--wait", ota_cmd)
+            self.assertIn("60.0", ota_cmd)
+
+            with (mock.patch.object(sys, "argv", ["build-and-flash.py", "--ota", "--provision-ota"]),
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(build_and_flash.main(), 1)
+
 
 @unittest.skipUnless(shutil.which("picotool"), "picotool not on PATH")
 class OtaProvisioningTests(unittest.TestCase):
