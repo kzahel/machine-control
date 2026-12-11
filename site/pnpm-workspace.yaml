@@ -1,9 +1,12 @@
 packages:
   - "."
 
-# Miniflare pins an older 7.x client; retain its major while applying fixes.
+# Miniflare pins older 7.x/8.x clients and svgo@4.1.0 still depends on
+# css-what@^7.0.0; override to patched releases while keeping the build green.
 overrides:
   "undici@7": "^7.30.1"
+  "ws@8": "^8.23.0"
+  "css-what": "^8.1.0"
 
 # The blog loader uses a fixed build-time glob. Remove this exception once the
 # lockfile resolves to patched picomatch versions.
