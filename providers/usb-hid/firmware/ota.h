@@ -29,7 +29,9 @@ typedef struct {
 
 // Init and task run only on the main loop core, outside the async context.
 void ota_init(void);
-void ota_task(bool wifi_connected);
+void ota_task(bool wifi_connected, const char *wifi_ssid);
+uint32_t ota_wifi_ssid_hint(const char *ssid);
+uint32_t ota_boot_wifi_hint(void);
 
 // The single-core lwIP context serializes requests. Consume status there.
 const ota_status_t *ota_status(void);

@@ -12,6 +12,7 @@ typedef struct {
     uint8_t boot_type;
     int8_t partition;
     uint8_t tbyb_and_update_info;
+    uint32_t reboot_params[2];
 } boot_info_t;
 
 int rom_get_boot_info(boot_info_t *info);

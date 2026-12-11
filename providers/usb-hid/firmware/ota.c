@@ -17,6 +17,8 @@
 #define APP_MIN_OFFSET (2u * FLASH_SECTOR_SIZE)
 #define OTA_FLASH_LIMIT 0x3fa000u
 #define OTA_REBOOT_DELAY_MS 150
+#define OTA_WIFI_HINT_TAG 0x57000000u
+#define OTA_WIFI_HINT_MASK 0xff000000u
 
 _Static_assert(OTA_CHUNK_BYTES == FLASH_SECTOR_SIZE, "one chunk must fit in a sector");
 _Static_assert(OTA_FLASH_LIMIT <= SLOT_STORE_OFFSET, "keep app partitions below BLE storage");
@@ -35,6 +37,7 @@ static ota_status_t status = {.active_partition = -1, .target_partition = -1, .e
 static critical_section_t task_lock;
 static absolute_time_t reboot_at;
 static bool working, cancelled, buy_attempted;
+static uint32_t boot_wifi_hint, reboot_wifi_hint;
 static mbedtls_sha256_context hash;
 static uint8_t expected_hash[32];
 
@@ -67,14 +70,33 @@ static partition_t partition_from_rom(uint32_t loc) {
                          end > first ? (end - first) * FLASH_SECTOR_SIZE : 0};
 }
 
+uint32_t ota_wifi_ssid_hint(const char *ssid) {
+    if (!ssid || !ssid[0]) return 0;
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)ssid; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return OTA_WIFI_HINT_TAG | ((h ^ (h >> 24)) & 0x00ffffffu);
+}
+
+uint32_t ota_boot_wifi_hint(void) {
+    return boot_wifi_hint;
+}
+
 void ota_init(void) {
     critical_section_init(&task_lock);
     buy_attempted = false;
+    boot_wifi_hint = 0;
+    reboot_wifi_hint = 0;
     boot_info_t boot;
     if (rom_get_boot_info(&boot)) {
         status.active_partition = boot.partition >= 0 ? boot.partition : -1;
         status.pending_buy = (boot.boot_type & ~BOOT_TYPE_CHAINED_FLAG) == BOOT_TYPE_FLASH_UPDATE &&
                              (boot.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING);
+        if (status.pending_buy && (boot.reboot_params[1] & OTA_WIFI_HINT_MASK) == OTA_WIFI_HINT_TAG) {
+            boot_wifi_hint = boot.reboot_params[1];
+        }
     }
 
     // No-op when the ROM already loaded the table at boot; reloads it after a
@@ -381,7 +403,10 @@ ota_result_t ota_abort(void) {
     return (ota_result_t){200, NULL};
 }
 
-void ota_task(bool wifi_connected) {
+void ota_task(bool wifi_connected, const char *wifi_ssid) {
+    if (wifi_connected && wifi_ssid && wifi_ssid[0]) {
+        reboot_wifi_hint = ota_wifi_ssid_hint(wifi_ssid);
+    }
     if (status.pending_buy && !buy_attempted && wifi_connected && status.target_partition >= 0) {
         // The SDK wrapper already calls flash_safe_execute. ROM disables the
         // trial watchdog on entry, so request a normal boot if buying fails.
@@ -410,7 +435,7 @@ void ota_task(bool wifi_connected) {
     critical_section_exit(&task_lock);
     if (reboot) {
         rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS,
-                   100, XIP_BASE + status.target_offset, 0);
+                   100, XIP_BASE + status.target_offset, reboot_wifi_hint);
         critical_section_enter_blocking(&task_lock);
         status.state = OTA_ERROR;
         status.error = "OTA flash-update reboot failed";

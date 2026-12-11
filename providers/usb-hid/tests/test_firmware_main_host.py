@@ -433,6 +433,42 @@ class OtaTests(unittest.TestCase):
         self.assertFalse(self.lib.t_ota_queried_before_load())
         self.assertEqual(self.status()["target_partition"], 1)
 
+    def test_wifi_hint_passes_active_ssid_hash_across_trial_reboot(self) -> None:
+        self.setup_ota()
+        self.lib.t_ota_task_ssid.argtypes = [ctypes.c_bool, ctypes.c_char_p]
+        self.lib.t_ota_ssid_hint.argtypes = [ctypes.c_char_p]
+        self.lib.t_ota_ssid_hint.restype = ctypes.c_uint32
+        self.lib.t_ota_boot_wifi_hint.restype = ctypes.c_uint32
+        self.lib.t_ota_reboot_param1.restype = ctypes.c_uint32
+        self.lib.t_ota_setup_hint.argtypes = [ctypes.c_int] * 3 + [ctypes.c_uint32] * 3 + [
+            ctypes.c_bool, ctypes.c_int, ctypes.c_uint32
+        ]
+
+        self.assertEqual(self.lib.t_ota_ssid_hint(None), 0)
+        self.assertEqual(self.lib.t_ota_ssid_hint(b""), 0)
+        hint = self.lib.t_ota_ssid_hint(b"OfficeWiFi")
+        self.assertEqual(hint & 0xFF000000, 0x57000000)
+        self.assertNotEqual(hint, self.lib.t_ota_ssid_hint(b"HomeWiFi"))
+
+        image = ota_image(256)
+        self.begin(image)
+        self.chunk(image)
+        self.lib.t_ota_task_ssid(True, b"OfficeWiFi")
+        self.assertEqual(self.fw.post("/ota/commit")[0], 200)
+        self.lib.t_advance_ms(150)
+        self.lib.t_ota_task_ssid(False, b"")
+        self.assertEqual(self.lib.t_ota_reboots(), 1)
+        self.assertEqual(self.lib.t_ota_reboot_param1(), hint)
+
+        loc = lambda span: span[0] | (span[1] << 13)
+        # Valid tagged hint is exposed on trial boot, ignored on normal boot or untagged param1.
+        self.lib.t_ota_setup_hint(2, 1, 1, loc((2, 509)), loc((510, 1017)), self.SLOT_B, True, 0, hint)
+        self.assertEqual(self.lib.t_ota_boot_wifi_hint(), hint)
+        self.lib.t_ota_setup_hint(2, 1, 1, loc((2, 509)), loc((510, 1017)), self.SLOT_B, False, 0, hint)
+        self.assertEqual(self.lib.t_ota_boot_wifi_hint(), 0)
+        self.lib.t_ota_setup_hint(2, 1, 1, loc((2, 509)), loc((510, 1017)), self.SLOT_B, True, 0, 0x12345678)
+        self.assertEqual(self.lib.t_ota_boot_wifi_hint(), 0)
+
 
 class BatchTests(unittest.TestCase):
     def setUp(self) -> None:

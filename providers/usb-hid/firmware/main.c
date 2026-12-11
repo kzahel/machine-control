@@ -3698,6 +3698,15 @@ int main(void) {
     // Bring up USB HID immediately for fast boot
     bool usb_initialized = tusb_init();
     ota_init();
+    uint32_t wifi_hint = ota_boot_wifi_hint();
+    if (wifi_hint) {
+        for (int i = 0; i < HID_WIFI_NETWORK_COUNT; i++) {
+            if (ota_wifi_ssid_hint(HID_WIFI_NETWORKS[i].ssid) == wifi_hint) {
+                wifi_net_idx = i;
+                break;
+            }
+        }
+    }
 
     if (cyw43_arch_init_with_country(HID_WIFI_COUNTRY) == 0) {
         cyw43_arch_enable_sta_mode();
@@ -3723,7 +3732,7 @@ int main(void) {
 
         // Persists BLE slot changes (flash writes stay out of the async context).
         ble_hid_task();
-        ota_task(usb_initialized && wifi_state == WIFI_STATE_CONNECTED);
+        ota_task(usb_initialized && wifi_state == WIFI_STATE_CONNECTED, wifi_connected_ssid);
 
         if (pending_bootsel && absolute_time_diff_us(get_absolute_time(), pending_action_at) <= 0) {
             reset_usb_boot(0, 0);

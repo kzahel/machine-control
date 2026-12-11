@@ -17,7 +17,7 @@ build exist; live hardware verification is tracked separately.
 | 2 | **Software USB detach (`hid usb off\|on`)** | M6 (v0.5.0) | Verified (v0.5.0) | Toggle TinyUSB `tud_disconnect()` / `tud_connect()` so Pico Hands can draw USB power without exposing a USB HID device while targeting BLE hosts (or simulate hot-unplug). |
 | 3 | **True HID touchscreen / digitizer (USB + BLE)** | M7 (v0.6.0) | Verified (v0.6.0) | Single-touch HID Digitizer (`0..32767` tip-switch + X/Y) for real taps, drags, and swipes on Android, Windows, ChromeOS, and iOS/iPadOS without cursor acceleration or AssistiveTouch. |
 | 4 | **Atomic batch / macro sequences (`POST /batch`, `hid batch`)** | M6 (v0.5.0) | Verified (v0.5.0) | Execute multi-step key/mouse/consumer/wait sequences in one HTTP/relay call with deterministic firmware timing. |
-| 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Standard image verified (v0.7.0); live A/B PT provisioning pending physical BOOTSEL | RP2350 A/B flash partitions with trial boot and automatic rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
+| 5 | **Wi-Fi / relay OTA firmware updates (RP2350 A/B partitions)** | M8 (v0.7.0) | Verified (v0.7.0) | RP2350 A/B flash partitions with trial boot, active-SSID trial-boot hint, and automatic 16.7 s ROM watchdog rollback, preserving BLE slot storage (`0x3FC000`) and the BTstack TLV bank (`0x3FD000`). |
 | 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Verified (v0.5.0 keys; v0.6.0 gamepad) | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
 | 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset, LAN WoL)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
 | 8 | **BLE/USB resilience, keep-awake, health telemetry, & Pico Hands branding** | M6 (v0.5.0) | Verified (v0.5.0) | Optional subtle keep-awake jiggler (`hid keepawake`), richer BLE diagnostics in `/status` + `hid doctor` (`ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`), and consistent **Pico Hands** naming across docs and CLI help. |
@@ -108,18 +108,26 @@ reconnecting across `macbookfit` and `iphone`). Implementation notes:
 
 ### M8 (v0.7.0) — Wi-Fi / Relay OTA Firmware Updates (RP2350 A/B Partitions)
 
-Status: **Implemented & standard image live-verified (v0.7.0)** — 351 provider
-tests, 366 client tests, 20 relay tests, warning-free `pico2_w` build
-(`-Wall -Wextra` clean), cross-provider Opus 5.5 High + Codex Sol 6.2 reviews
-(bootrom storage-address & flash-update semantics verified against
-`raspberrypi/pico-bootrom-rp2350` and `raspberrypi/pico-examples`), real
-`picotool 2.3.1` partition-table verification (`hash: verified`, zero BTstack
-overlap), and live standard-UF2 hardware verification on `pico-hid-1`
-(`version: "0.7.0"`, `/ota/status` fail-closed without PT, `hid ota flash --dry-run`,
-`build-and-flash.py --provision-ota --dry-run`, `hid doctor`, zero macOS
-Keyboard Setup Assistant popups, and BLE switching across `macbookfit` and
-`iphone`). One-time USB partition-table provisioning (`--provision-ota`) with
-physical access to BOOTSEL, live A/B OTA, and rollback verification are pending.
+Status: **Hardware-verified (v0.7.0)** — 352 provider tests, 366 client tests,
+20 relay tests, warning-free `pico2_w` build (`-Wall -Wextra` clean),
+cross-provider Opus 5.5 High + Codex Sol 6.2 reviews, real `picotool 2.3.1`
+partition-table verification (`hash: verified`, zero BTstack overlap), and full
+live A/B OTA + rollback verification on `pico-hid-1`:
+- Provisioned RP2350 A/B partition table (`--provision-ota`) with zero BLE slot
+  loss (all 3 paired BLE slots survived) and zero macOS Keyboard Setup
+  Assistant popups.
+- Verified two-way live relay OTA (`Slot B -> Slot A` in 25.2 s, `Slot A -> Slot B`
+  in 23.9 s over the `wss://` relay, both `bought: true`) and direct-IP
+  LAN OTA (`+7.51 s` back online & bought).
+- Added a `reboot_params[1]` active-SSID 24-bit FNV-1a hash hint (`ota_wifi_ssid_hint`)
+  carried across `REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE` so multi-SSID devices
+  reconnect to the active network first during TBYB trial boot (leaving >9 s of
+  headroom before the ~16.7 s RP2350 ROM watchdog).
+- Verified automatic RP2350 ROM watchdog rollback using a deliberately
+  broken-Wi-Fi trial image: device went offline at `+0.26 s`, triggered the
+  ~16.7 s ROM watchdog (`boot_offset = 16.94 s`), and automatically returned
+  online on the previous bought slot at `+23.22 s` (`diagnostics: []`, BLE
+  slots intact).
 
 - Slot A at `0x002000..0x1FE000` and Slot B at `0x1FE000..0x3FA000`
   each hold 2032 KiB. Picotool verifies the paired table with its BTstack

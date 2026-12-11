@@ -2,6 +2,7 @@
 #include <assert.h>
 
 #include "boot/picobin.h"
+#include "boot/picoboot_constants.h"
 #include "hardware/regs/addressmap.h"
 #include "mbedtls/sha256.h"
 #include "pico/bootrom.h"
@@ -13,18 +14,19 @@ uint8_t test_flash[0x400000];
 static boot_info_t boot = {.partition = -1};
 static int partition_count, b_index, safe_depth, erase_count, write_count, buy_count, reboot_count;
 static uint32_t partitions[2], mapped_offset;
-static uint32_t reboot_flags, reboot_delay_ms, reboot_address;
+static uint32_t reboot_flags, reboot_delay_ms, reboot_address, reboot_param1;
 static bool cancel_at_flash, corrupt_at_flash;
 static int buy_result, table_loads;
 static bool queried_before_load;
 static uint8_t hash_input[0x1fc000];
 static void (*sha256)(const uint8_t *, size_t, uint8_t *);
 
-void t_ota_setup(int count, int active, int b, uint32_t a_loc, uint32_t b_loc,
-                 uint32_t mapped, bool trial, int buy_rc) {
+void t_ota_setup_hint(int count, int active, int b, uint32_t a_loc, uint32_t b_loc,
+                      uint32_t mapped, bool trial, int buy_rc, uint32_t param1) {
     partition_count = count;
     boot = (boot_info_t){.partition = (int8_t)active, .boot_type = trial ? BOOT_TYPE_FLASH_UPDATE : 0,
-                         .tbyb_and_update_info = trial ? BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING : 0};
+                         .tbyb_and_update_info = trial ? BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING : 0,
+                         .reboot_params = {0, param1}};
     b_index = b;
     partitions[0] = a_loc;
     partitions[1] = b_loc;
@@ -32,8 +34,14 @@ void t_ota_setup(int count, int active, int b, uint32_t a_loc, uint32_t b_loc,
     buy_result = buy_rc;
     table_loads = 0;
     queried_before_load = false;
+    reboot_param1 = 0;
     memset(test_flash, 0xa5, sizeof(test_flash));
     ota_init();
+}
+
+void t_ota_setup(int count, int active, int b, uint32_t a_loc, uint32_t b_loc,
+                 uint32_t mapped, bool trial, int buy_rc) {
+    t_ota_setup_hint(count, active, b, a_loc, b_loc, mapped, trial, buy_rc, 0);
 }
 
 int rom_get_boot_info(boot_info_t *out) {
@@ -110,11 +118,13 @@ int rom_explicit_buy(uint8_t *buffer, uint32_t size) {
 }
 
 int rom_reboot(uint32_t flags, uint32_t delay_ms, uint32_t p0, uint32_t p1) {
-    assert(!test_lwip_lock_depth && !safe_depth && p1 == 0);
+    assert(!test_lwip_lock_depth && !safe_depth);
+    if ((flags & 0xfu) == REBOOT2_FLAG_REBOOT_TYPE_NORMAL) assert(p1 == 0);
     reboot_count++;
     reboot_flags = flags;
     reboot_delay_ms = delay_ms;
     reboot_address = p0;
+    reboot_param1 = p1;
     return -1;  // A successful hardware reboot with NO_RETURN never returns.
 }
 
@@ -138,7 +148,10 @@ int mbedtls_sha256_finish(mbedtls_sha256_context *ctx, uint8_t output[32]) {
 }
 
 void t_ota_hash_callback(void (*cb)(const uint8_t *, size_t, uint8_t *)) { sha256 = cb; }
-void t_ota_task(bool connected) { ota_task(connected); }
+void t_ota_task(bool connected) { ota_task(connected, NULL); }
+void t_ota_task_ssid(bool connected, const char *ssid) { ota_task(connected, ssid); }
+uint32_t t_ota_ssid_hint(const char *ssid) { return ota_wifi_ssid_hint(ssid); }
+uint32_t t_ota_boot_wifi_hint(void) { return ota_boot_wifi_hint(); }
 int t_ota_erases(void) { return erase_count; }
 int t_ota_writes(void) { return write_count; }
 int t_ota_buys(void) { return buy_count; }
@@ -148,6 +161,7 @@ int t_ota_reboots(void) { return reboot_count; }
 uint32_t t_ota_reboot_flags(void) { return reboot_flags; }
 uint32_t t_ota_reboot_delay(void) { return reboot_delay_ms; }
 uint32_t t_ota_reboot_address(void) { return reboot_address; }
+uint32_t t_ota_reboot_param1(void) { return reboot_param1; }
 const uint8_t *t_ota_flash(uint32_t offset) { return test_flash + offset; }
 void t_ota_cancel_at_flash(void) { cancel_at_flash = true; }
 void t_ota_corrupt_at_flash(void) { corrupt_at_flash = true; }
