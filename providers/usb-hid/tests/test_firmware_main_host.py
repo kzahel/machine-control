@@ -895,7 +895,7 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.9.0")
+        self.assertEqual(st["version"], "0.9.1")
         self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
@@ -2509,8 +2509,8 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
         src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
-        self.assertIn("#define HID_FW_VERSION_BCD 0x0900", src)
-        self.assertIn('#define HID_FW_VERSION_STRING "0.9.0"', src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0901", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.9.1"', src)
         self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
         v1 = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_v1_t;", 1)[0]
         self.assertEqual(v1, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"

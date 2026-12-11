@@ -25,7 +25,7 @@
 #include "hid_report_desc.h"
 #include "ota.h"
 
-#define FW_VERSION "0.9.0"
+#define FW_VERSION "0.9.1"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0

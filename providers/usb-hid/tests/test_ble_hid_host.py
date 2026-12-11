@@ -608,7 +608,9 @@ class BleSlotProfileAndCccdTests(unittest.TestCase):
         lib.t_inject_cccd_enable(0x0081, 5, 0)
         self.assertEqual(lib.t_cccd_mask(), (1 << 1))
 
-        # Persist to flash, reboot into a fresh instance, and verify slot 5 stays 'full'.
+        # Persist to flash (deferred after pairing_complete so flash erase does
+        # not stall post-pairing GATT reads), reboot, and verify slot 5 stays 'full'.
+        lib.t_advance_ms(2000)
         lib.t_task(1)
         flash_buf = ctypes.create_string_buffer(768)
         lib.t_flash_read_raw(flash_buf, 768)
@@ -683,6 +685,80 @@ class BleSlotProfileAndCccdTests(unittest.TestCase):
         self.assertEqual(lib2.t_active_profile_name().decode(), "standard")
         self.assertEqual(lib2.t_has_gamepad(), 0)
         self.assertEqual(lib2.t_last_hids_desc_len(), 249)
+
+    def test_pairing_defers_security_request_and_post_pairing_flash_write(self) -> None:
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        # In pairing mode, LE connect does NOT send sm_request_pairing immediately
+        # so macOS can finish ATT MTU + primary service discovery (0x1812) first.
+        self.assertEqual(lib.t_start_pairing(6, b"mac-mini", 60), 0)
+        lib.t_task(1)
+        flash_writes_before = lib.t_flash_program_count()
+        req_before = lib.t_sm_req_pairing_calls()
+
+        lib.t_inject_le_connect(0x0090)
+        self.assertEqual(lib.t_sm_req_pairing_calls(), req_before)
+
+        # Still not fired at 499 ms; fires at 500 ms for hosts waiting on Security Request.
+        lib.t_advance_ms(499)
+        self.assertEqual(lib.t_sm_req_pairing_calls(), req_before)
+        lib.t_advance_ms(1)
+        self.assertEqual(lib.t_sm_req_pairing_calls(), req_before + 1)
+
+        # Complete pairing: flash write is deferred for 2000 ms so it does not stall GATT.
+        peer = b"\xaa\xbb\xcc\xdd\xee\x06"
+        lib.t_set_le_db_identity(0, 1, peer)
+        lib.t_inject_just_works_req(0x0090)
+        lib.t_inject_pairing_complete(0x0090, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), flash_writes_before)
+
+        lib.t_advance_ms(1999)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), flash_writes_before)
+
+        lib.t_advance_ms(1)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), flash_writes_before + 1)
+
+        # On a subsequent reconnect (not pairing mode), sm_request_pairing fires immediately.
+        lib.t_inject_disconnect(0x0090, 0x13)
+        req_reconn = lib.t_sm_req_pairing_calls()
+        lib.t_inject_le_connect(0x0091)
+        self.assertEqual(lib.t_sm_req_pairing_calls(), req_reconn + 1)
+
+    def test_pairing_early_host_smp_cancels_deferred_security_request_and_disconnect_flushes_store(self) -> None:
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        self.assertEqual(lib.t_start_pairing(6, b"mac-mini", 60), 0)
+        lib.t_task(1)
+        flash_writes_before = lib.t_flash_program_count()
+        req_before = lib.t_sm_req_pairing_calls()
+
+        lib.t_inject_le_connect(0x0092)
+        lib.t_advance_ms(200)
+        # Host initiates SMP early (e.g. after reading an encrypted HID report characteristic).
+        lib.t_inject_pairing_started(0x0092)
+        lib.t_advance_ms(500)
+        self.assertEqual(lib.t_sm_req_pairing_calls(), req_before)
+
+        lib.t_set_le_db_identity(0, 1, b"\xaa\xbb\xcc\xdd\xee\x07")
+        lib.t_inject_just_works_req(0x0092)
+        lib.t_inject_pairing_complete(0x0092, 0)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), flash_writes_before)
+
+        # Disconnecting before the 2000 ms defer window expires flushes immediately.
+        lib.t_inject_disconnect(0x0092, 0x13)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), flash_writes_before + 1)
 
 
 if __name__ == "__main__":

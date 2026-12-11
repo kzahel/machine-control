@@ -1746,7 +1746,7 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.9.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.9.1"', main_c)
         self.assertEqual(hidctl.BLE_SLOT_COUNT, 16)
         btstack = (self.FIRMWARE / "btstack_config.h").read_text(encoding="utf-8")
         self.assertIn("#define MAX_NR_LE_DEVICE_DB_ENTRIES 16", btstack)

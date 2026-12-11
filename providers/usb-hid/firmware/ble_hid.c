@@ -56,9 +56,9 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.9.0"
+#define HID_FW_VERSION_STRING "0.9.1"
 #endif
-#define HID_FW_VERSION_BCD 0x0900
+#define HID_FW_VERSION_BCD 0x0901
 
 //--------------------------------------------------------------------+
 // HID report map (Report IDs 1..5)
@@ -262,8 +262,24 @@ static bool pairing = false;
 static absolute_time_t pairing_deadline;
 static btstack_timer_source_t pairing_timer;
 static btstack_timer_source_t pair_stale_timer;
+static btstack_timer_source_t pair_sec_req_timer;
 static btstack_timer_source_t verify_timer;
 static btstack_timer_source_t directed_timer;
+
+#ifndef BLE_PAIR_SEC_REQ_DELAY_MS
+// In pairing mode, defer peripheral-initiated sm_request_pairing() briefly so
+// hosts (notably macOS BluetoothSettings, which closes its temporary pairing
+// CBConnection ~25 ms after SMP completes) finish ATT MTU exchange and primary
+// service discovery (0x1812) before SMP starts. Hosts that trigger SMP earlier
+// via encrypted characteristic reads still pair immediately.
+#define BLE_PAIR_SEC_REQ_DELAY_MS 500u
+#endif
+#ifndef BLE_PAIR_STORE_DELAY_MS
+// Defer the synchronous flash sector erase/program after pairing completes so
+// flash_safe_execute() (~50 ms IRQ stall) does not interrupt post-pairing GATT
+// Report Map reads and CCCD writes.
+#define BLE_PAIR_STORE_DELAY_MS 2000u
+#endif
 
 // Directed reconnect burst: armed when reconnect advertising starts for a
 // paired slot (boot, select, disconnect) and consumed by apply_advertising().
@@ -448,6 +464,11 @@ static void format_addr(const uint8_t a[6], char out[18]) {
 static void store_mark_dirty(void) {
     store_dirty = true;
     store_retry_at = get_absolute_time();
+}
+
+static void store_mark_dirty_after(uint32_t delay_ms) {
+    store_dirty = true;
+    store_retry_at = make_timeout_time_ms(delay_ms);
 }
 
 static void store_defaults(void) {
@@ -760,6 +781,10 @@ static void stop_pair_stale_timer(void) {
     btstack_run_loop_remove_timer(&pair_stale_timer);
 }
 
+static void stop_pair_sec_req_timer(void) {
+    btstack_run_loop_remove_timer(&pair_sec_req_timer);
+}
+
 static void reset_connection_state(void) {
     con_handle = HCI_CON_HANDLE_INVALID;
     con_verified = false;
@@ -772,6 +797,7 @@ static void reset_connection_state(void) {
     last_send_status = 0;
     btstack_run_loop_remove_timer(&verify_timer);
     stop_pair_stale_timer();
+    stop_pair_sec_req_timer();
 }
 
 static void stop_pairing_timer(void) {
@@ -812,6 +838,7 @@ static void pairing_timeout_handler(btstack_timer_source_t *ts) {
     if (!pairing) return;
     pairing = false;
     stop_pair_stale_timer();
+    stop_pair_sec_req_timer();
     adv_mode = store.slots[store.active_slot].paired ? ADV_RECONNECT : ADV_OFF;
     if (con_handle != HCI_CON_HANDLE_INVALID && !con_verified) {
         gap_advertisements_enable(0);
@@ -830,6 +857,13 @@ static void pair_stale_timeout_handler(btstack_timer_source_t *ts) {
     (void)ts;
     if (pairing && con_handle != HCI_CON_HANDLE_INVALID && !con_verified) {
         gap_disconnect(con_handle);
+    }
+}
+
+static void pair_sec_req_timeout_handler(btstack_timer_source_t *ts) {
+    (void)ts;
+    if (pairing && con_handle != HCI_CON_HANDLE_INVALID && !con_verified) {
+        sm_request_pairing(con_handle);
     }
 }
 
@@ -903,11 +937,12 @@ static void pairing_complete(hci_con_handle_t handle) {
     s->peer_addr_type = (uint8_t)type;
     memcpy(s->peer_addr, addr, 6);
     if (!s->name[0]) snprintf(s->name, sizeof(s->name), "slot-%d", slot);
-    store_mark_dirty();
+    store_mark_dirty_after(BLE_PAIR_STORE_DELAY_MS);
 
     pairing = false;
     stop_pairing_timer();
     stop_pair_stale_timer();
+    stop_pair_sec_req_timer();
     adv_mode = ADV_RECONNECT;
     con_verified = true;
     btstack_run_loop_remove_timer(&verify_timer);
@@ -1020,19 +1055,23 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
                 btstack_run_loop_set_timer_handler(&pair_stale_timer, pair_stale_timeout_handler);
                 btstack_run_loop_set_timer(&pair_stale_timer, BLE_PAIR_STALE_CONN_TIMEOUT_MS);
                 btstack_run_loop_add_timer(&pair_stale_timer);
+                btstack_run_loop_set_timer_handler(&pair_sec_req_timer, pair_sec_req_timeout_handler);
+                btstack_run_loop_set_timer(&pair_sec_req_timer, BLE_PAIR_SEC_REQ_DELAY_MS);
+                btstack_run_loop_add_timer(&pair_sec_req_timer);
             } else {
                 btstack_run_loop_set_timer_handler(&verify_timer, verify_timeout_handler);
                 btstack_run_loop_set_timer(&verify_timer, VERIFY_TIMEOUT_MS);
                 btstack_run_loop_add_timer(&verify_timer);
+                // Ask the bonded host to encrypt right away.
+                sm_request_pairing(con_handle);
             }
-            // Ask the host to encrypt (bonded host) or pair (pairing mode).
-            sm_request_pairing(con_handle);
             break;
 
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             if (hci_event_disconnection_complete_get_connection_handle(packet) != con_handle) break;
             last_disconnect_reason = hci_event_disconnection_complete_get_reason(packet);
             reset_connection_state();
+            if (store_dirty) store_retry_at = get_absolute_time();
             directed_finish(DIR_END_CANCELLED);
             want_directed_reconnect();
             if (hci_working) apply_advertising();
@@ -1041,6 +1080,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
         case HCI_EVENT_ENCRYPTION_CHANGE:
             if (hci_event_encryption_change_get_status(packet) == ERROR_CODE_SUCCESS &&
                 hci_event_encryption_change_get_encryption_enabled(packet)) {
+                stop_pair_sec_req_timer();
                 verify_peer(hci_event_encryption_change_get_connection_handle(packet));
             }
             break;
@@ -1048,12 +1088,14 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
         case HCI_EVENT_ENCRYPTION_CHANGE_V2:
             if (hci_event_encryption_change_v2_get_status(packet) == ERROR_CODE_SUCCESS &&
                 hci_event_encryption_change_v2_get_encryption_enabled(packet)) {
+                stop_pair_sec_req_timer();
                 verify_peer(hci_event_encryption_change_v2_get_connection_handle(packet));
             }
             break;
 
         case SM_EVENT_REENCRYPTION_COMPLETE:
             if (sm_event_reencryption_complete_get_status(packet) == ERROR_CODE_SUCCESS) {
+                stop_pair_sec_req_timer();
                 verify_peer(sm_event_reencryption_complete_get_handle(packet));
             }
             break;
@@ -1065,12 +1107,18 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             // IRK_LOOKUP_FAILED), even if a silent stale peer never replies.
             // Only disarm on actual peer SMP progress (Just Works / Numeric
             // Comparison request or pairing completion).
+            // Once SMP has started (either central- or peripheral-initiated),
+            // there is no need for the deferred Security Request timer to fire.
+            stop_pair_sec_req_timer();
             break;
 
         case SM_EVENT_JUST_WORKS_REQUEST: {
             hci_con_handle_t handle = sm_event_just_works_request_get_handle(packet);
             if (pairing) {
-                if (handle == con_handle) stop_pair_stale_timer();
+                if (handle == con_handle) {
+                    stop_pair_stale_timer();
+                    stop_pair_sec_req_timer();
+                }
                 sm_just_works_confirm(handle);
             } else {
                 sm_bonding_decline(handle);
@@ -1081,7 +1129,10 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
         case SM_EVENT_NUMERIC_COMPARISON_REQUEST: {
             hci_con_handle_t handle = sm_event_numeric_comparison_request_get_handle(packet);
             if (pairing) {
-                if (handle == con_handle) stop_pair_stale_timer();
+                if (handle == con_handle) {
+                    stop_pair_stale_timer();
+                    stop_pair_sec_req_timer();
+                }
                 sm_numeric_comparison_confirm(handle);
             } else {
                 sm_bonding_decline(handle);
@@ -1354,6 +1405,7 @@ ble_hid_result_t ble_hid_select_slot(int slot) {
         pairing = false;
         stop_pairing_timer();
         stop_pair_stale_timer();
+        stop_pair_sec_req_timer();
         stop_directed_timer();
         if (store.active_slot != slot) {
             store.active_slot = (uint8_t)slot;
@@ -1411,6 +1463,7 @@ ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t t
         pairing_deadline = make_timeout_time_ms(timeout_s * 1000u);
         stop_pairing_timer();
         stop_pair_stale_timer();
+        stop_pair_sec_req_timer();
         directed_finish(DIR_END_CANCELLED);
         directed_wanted = false;
         btstack_run_loop_set_timer(&pairing_timer, timeout_s * 1000u);
