@@ -1452,6 +1452,10 @@ static int dispatch_ble(const char *method, const char *path, const char *body,
 
     int code = 400;
     if (strcmp(path, "/ble/pair") == 0) {
+        if (ota_status()->pending_buy) {
+            return api_reply(resp_buf, resp_cap, 409,
+                             "{\"ok\":false,\"error\":\"BLE bond changes are blocked until OTA trial is confirmed\"}\n");
+        }
         int32_t slot = -1;
         if (!json_get_int(body, "slot", &slot)) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing slot\"}\n");
@@ -1492,6 +1496,10 @@ static int dispatch_ble(const char *method, const char *path, const char *body,
     }
 
     if (strcmp(path, "/ble/forget") == 0) {
+        if (ota_status()->pending_buy) {
+            return api_reply(resp_buf, resp_cap, 409,
+                             "{\"ok\":false,\"error\":\"BLE bond changes are blocked until OTA trial is confirmed\"}\n");
+        }
         int slot = ble_slot_from_body(body, resp_buf, resp_cap, &code);
         if (slot < 0) return code;
         ble_hid_result_t r = ble_hid_forget_slot(slot);
@@ -2396,11 +2404,15 @@ static bool led_desired_state(uint32_t now_ms) {
     return (now_ms - last_hid_activity_ms) >= 40;
 }
 
+// Last LED GPIO state actually applied by led_task() on the main loop.
+// Safe to read from request handlers (GET /led, POST /led, GET /status).
+static bool led_gpio_initialized = false;
+static volatile bool led_applied_on = false;
+
 static int led_reply(char *resp_buf, size_t resp_cap) {
     uint8_t mode = ble_hid_get_led_mode();
-    bool on = led_desired_state(to_ms_since_boot(get_absolute_time()));
     snprintf(resp_buf, resp_cap, "{\"ok\":true,\"mode\":\"%s\",\"led_on\":%s}\n",
-             led_mode_name(mode), on ? "true" : "false");
+             led_mode_name(mode), led_applied_on ? "true" : "false");
     return 200;
 }
 
@@ -2427,6 +2439,9 @@ static int handle_led(const char *method, const char *body, char *resp_buf, size
     }
     if (!led_mode_from_value(mv, &mode)) {
         return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid mode (auto|off|on)\"}\n");
+    }
+    if (!ble_hid_store_writable()) {
+        return api_reply(resp_buf, resp_cap, 503, "{\"ok\":false,\"error\":\"persistent storage unavailable\"}\n");
     }
     ble_hid_set_led_mode(mode);
     return led_reply(resp_buf, resp_cap);
@@ -2658,7 +2673,7 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  ota->partition_table ? "true" : "false", ota->active_partition,
                  ota->pending_buy ? "true" : "false", ota_available() ? "true" : "false",
                  led_mode_name(ble_hid_get_led_mode()),
-                 led_desired_state(to_ms_since_boot(get_absolute_time())) ? "true" : "false");
+                 led_applied_on ? "true" : "false");
         return 200;
     }
 
@@ -3749,14 +3764,11 @@ static void keepawake_task(void) {
     cyw43_arch_lwip_end();
 }
 
-static bool led_gpio_initialized = false;
-static bool led_gpio_state = false;
-
 static void led_task(void) {
     bool desired = led_desired_state(to_ms_since_boot(get_absolute_time()));
-    if (!led_gpio_initialized || desired != led_gpio_state) {
+    if (!led_gpio_initialized || desired != led_applied_on) {
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, desired ? 1 : 0);
-        led_gpio_state = desired;
+        led_applied_on = desired;
         led_gpio_initialized = true;
     }
 }
@@ -3770,6 +3782,7 @@ int main(void) {
     // Bring up USB HID immediately for fast boot
     bool usb_initialized = tusb_init();
     ota_init();
+    ble_hid_store_init();
     uint32_t wifi_hint = ota_boot_wifi_hint();
     if (wifi_hint) {
         for (int i = 0; i < HID_WIFI_NETWORK_COUNT; i++) {
@@ -3802,9 +3815,10 @@ int main(void) {
             next_wifi_poll = make_timeout_time_ms(50);
         }
 
-        // Persists BLE slot changes (flash writes stay out of the async context).
-        ble_hid_task();
         ota_task(usb_initialized && wifi_state == WIFI_STATE_CONNECTED, wifi_connected_ssid);
+        // Persists BLE slot and LED changes once an OTA trial boot is bought
+        // (flash writes stay out of the async context).
+        ble_hid_task(!ota_status()->pending_buy);
 
         if (pending_bootsel && absolute_time_diff_us(get_absolute_time(), pending_action_at) <= 0) {
             reset_usb_boot(0, 0);

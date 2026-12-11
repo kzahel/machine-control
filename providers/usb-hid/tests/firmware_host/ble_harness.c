@@ -237,12 +237,15 @@ int t_store_dirty(void) { return store_dirty ? 1 : 0; }
 int t_lock_depth(void) { return lock_depth; }
 
 void t_set_uid(const uint8_t uid[8]) { memcpy(test_uid, uid, 8); }
+void t_store_init(void) { ble_hid_store_init(); }
+int t_store_writable(void) { return ble_hid_store_writable() ? 1 : 0; }
 int t_init(void) { return ble_hid_init() ? 1 : 0; }
 
 // Simulates a full reboot keeping only test_flash_sector intact.
 void t_reset_ram_for_reboot(void) {
     ble_up = false;
     hci_working = false;
+    store_loaded = false;
     store_writable = false;
     memset(&store, 0, sizeof(store));
     store_dirty = false;
@@ -273,7 +276,7 @@ void t_reset_ram_for_reboot(void) {
     flash_last_program_len = 0;
 }
 
-void t_task(void) { ble_hid_task(); }
+void t_task(int persist_allowed) { ble_hid_task(persist_allowed != 0); }
 
 void t_hci_working(void) {
     uint8_t pkt[3] = {BTSTACK_EVENT_STATE, 1, HCI_STATE_WORKING};
@@ -337,6 +340,13 @@ void t_inject_disconnect(uint16_t handle, uint8_t reason) {
         (uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8), reason
     };
     if (reg_hci_handler) reg_hci_handler(HCI_EVENT_PACKET, 0, pkt, sizeof(pkt));
+}
+
+void t_inject_pairing_started(uint16_t handle) {
+    uint8_t pkt[4] = {
+        SM_EVENT_PAIRING_STARTED, 2, (uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8)
+    };
+    if (reg_sm_handler) reg_sm_handler(HCI_EVENT_PACKET, 0, pkt, sizeof(pkt));
 }
 
 void t_inject_just_works_req(uint16_t handle) {

@@ -42,10 +42,13 @@
 #define HCI_HOST_SCO_PACKET_LEN 120
 #define HCI_HOST_SCO_PACKET_NUM 3
 
-// LE Device DB (bonds) in the BTstack TLV flash bank. Sixteen host slots;
-// each host bond is keyed by the host's identity address (16 entries x ~68 B
-// fits well within one 4 KB BTstack TLV bank).
+// LE Device DB (bonds) and GATT Server CCC storage in the BTstack TLV flash
+// bank. Sixteen host slots; each host bond is keyed by its identity address
+// and can enable up to 6 CCC descriptors (5 HID input reports + Battery Level):
+// 16 x 6 = 96 CCC entries (~2,704 B total live TLV data with 16 device DB
+// entries, leaving ~1,392 B headroom inside the 4,096 B TLV bank).
 #define NVM_NUM_DEVICE_DB_ENTRIES 16
+#define NVN_NUM_GATT_SERVER_CCC 96
 #define NVM_NUM_LINK_KEYS 8
 
 // No malloc for BTstack; the static GATT DB comes from ble_hid.gatt.

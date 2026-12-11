@@ -239,6 +239,7 @@ typedef enum {
 
 static bool ble_up = false;
 static bool hci_working = false;
+static bool store_loaded = false;
 static bool store_writable = false;
 static slot_store_t store;
 static volatile bool store_dirty = false;
@@ -341,6 +342,18 @@ static inline void ctx_lock(void) {
 
 static inline void ctx_unlock(void) {
     async_context_release_lock(cyw43_arch_async_context());
+}
+
+// Acquires the CYW43 async-context lock when CYW43 has been initialised, so
+// flash store and LED mode helpers remain safe even when BLE is unavailable.
+static inline async_context_t *ctx_try_lock(void) {
+    async_context_t *ctx = cyw43_arch_async_context();
+    if (ctx) async_context_acquire_lock_blocking(ctx);
+    return ctx;
+}
+
+static inline void ctx_try_unlock(async_context_t *ctx) {
+    if (ctx) async_context_release_lock(ctx);
 }
 
 //--------------------------------------------------------------------+
@@ -484,13 +497,27 @@ static void flash_write_slot_sector(void *param) {
     flash_range_program(SLOT_STORE_OFFSET, op->pages, SLOT_STORE_FLASH_SIZE);
 }
 
-void ble_hid_task(void) {
-    if (!ble_up || !store_dirty) return;
+void ble_hid_store_init(void) {
+    if (store_loaded) return;
+    store_load();
+    extern char __flash_binary_end;
+    uintptr_t binary_end = (uintptr_t)&__flash_binary_end - XIP_BASE;
+    store_writable = binary_end <= SLOT_STORE_OFFSET;
+    if (!store_writable) last_error = "firmware image overlaps slot flash sector";
+    store_loaded = true;
+}
+
+bool ble_hid_store_writable(void) {
+    return store_writable;
+}
+
+void ble_hid_task(bool persist_allowed) {
+    if (!store_loaded || !persist_allowed || !store_dirty) return;
     // absolute_time_t is 64-bit; read it under the lock so a concurrent
     // store_mark_dirty() cannot tear it on the 32-bit core.
-    ctx_lock();
+    async_context_t *ctx = ctx_try_lock();
     absolute_time_t retry_at = store_retry_at;
-    ctx_unlock();
+    ctx_try_unlock(ctx);
     if (absolute_time_diff_us(get_absolute_time(), retry_at) > 0) return;
     if (!store_writable) {
         store_dirty = false;
@@ -499,14 +526,14 @@ void ble_hid_task(void) {
 
     static uint8_t pages[SLOT_STORE_FLASH_SIZE] __attribute__((aligned(4)));
     memset(pages, 0xFF, sizeof(pages));
-    ctx_lock();
+    ctx = ctx_try_lock();
     store.magic = SLOT_STORE_MAGIC;
     store.version = SLOT_STORE_VERSION;
     store.length = (uint16_t)sizeof(slot_store_t);
     store.crc32 = store_crc(&store);
     memcpy(pages, &store, sizeof(store));
     store_dirty = false;
-    ctx_unlock();
+    ctx_try_unlock(ctx);
 
     const uint8_t *flash = (const uint8_t *)((uintptr_t)SLOT_STORE_READ_BASE + (uintptr_t)SLOT_STORE_OFFSET);
     if (memcmp(flash, pages, sizeof(slot_store_t)) == 0) {
@@ -518,10 +545,10 @@ void ble_hid_task(void) {
     if (rc != PICO_OK || memcmp(flash, pages, sizeof(slot_store_t)) != 0) {
         last_error = (rc != PICO_OK) ? "slot flash write not permitted" : "slot flash verify failed";
         // Retry later unless a newer change already re-marked the store.
-        ctx_lock();
+        ctx = ctx_try_lock();
         store_dirty = true;
         store_retry_at = make_timeout_time_ms(5000);
-        ctx_unlock();
+        ctx_try_unlock(ctx);
     } else {
         last_error = "";
     }
@@ -985,26 +1012,47 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             }
             break;
 
-        case SM_EVENT_JUST_WORKS_REQUEST:
-            if (pairing) {
-                sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
-            } else {
-                sm_bonding_decline(sm_event_just_works_request_get_handle(packet));
+        case SM_EVENT_PAIRING_STARTED:
+            // Once SMP pairing actually begins, let BTstack's 30 s SMP timer
+            // and our overall pairing-window deadline govern completion rather
+            // than dropping a user still confirming the OS pairing dialog.
+            if (pairing && sm_event_pairing_started_get_handle(packet) == con_handle) {
+                stop_pair_stale_timer();
             }
             break;
 
-        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
+        case SM_EVENT_JUST_WORKS_REQUEST: {
+            hci_con_handle_t handle = sm_event_just_works_request_get_handle(packet);
             if (pairing) {
-                sm_numeric_comparison_confirm(sm_event_numeric_comparison_request_get_handle(packet));
+                if (handle == con_handle) stop_pair_stale_timer();
+                sm_just_works_confirm(handle);
             } else {
-                sm_bonding_decline(sm_event_numeric_comparison_request_get_handle(packet));
+                sm_bonding_decline(handle);
             }
             break;
+        }
+
+        case SM_EVENT_NUMERIC_COMPARISON_REQUEST: {
+            hci_con_handle_t handle = sm_event_numeric_comparison_request_get_handle(packet);
+            if (pairing) {
+                if (handle == con_handle) stop_pair_stale_timer();
+                sm_numeric_comparison_confirm(handle);
+            } else {
+                sm_bonding_decline(handle);
+            }
+            break;
+        }
 
         case SM_EVENT_PAIRING_COMPLETE: {
             hci_con_handle_t handle = sm_event_pairing_complete_get_handle(packet);
             if (handle != con_handle) break;
-            if (sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
+            if (sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
+                if (pairing) {
+                    stop_pair_stale_timer();
+                    gap_disconnect(handle);
+                }
+                break;
+            }
             if (pairing) {
                 pairing_complete(handle);
             } else {
@@ -1062,11 +1110,7 @@ bool ble_hid_init(void) {
 
     for (int i = 0; i < BLE_SLOT_COUNT; i++) derive_slot_addr(i, slot_addr[i]);
 
-    store_load();
-    extern char __flash_binary_end;
-    uintptr_t binary_end = (uintptr_t)&__flash_binary_end - XIP_BASE;
-    store_writable = binary_end <= SLOT_STORE_OFFSET;
-    if (!store_writable) last_error = "firmware image overlaps slot flash sector";
+    ble_hid_store_init();
 
     ctx_lock();
     l2cap_init();
@@ -1409,21 +1453,20 @@ uint8_t ble_hid_kbd_leds(void) {
 }
 
 uint8_t ble_hid_get_led_mode(void) {
-    if (!ble_up) return store.led_mode;
-    ctx_lock();
+    async_context_t *ctx = ctx_try_lock();
     uint8_t m = store.led_mode;
-    ctx_unlock();
+    ctx_try_unlock(ctx);
     return m;
 }
 
 bool ble_hid_set_led_mode(uint8_t mode) {
     if (mode > BLE_LED_MODE_ON) return false;
-    if (ble_up) ctx_lock();
+    async_context_t *ctx = ctx_try_lock();
     if (store.led_mode != mode) {
         store.led_mode = mode;
         store_mark_dirty();
     }
-    if (ble_up) ctx_unlock();
+    ctx_try_unlock(ctx);
     return true;
 }
 

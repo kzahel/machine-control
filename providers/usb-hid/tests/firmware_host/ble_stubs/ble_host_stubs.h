@@ -94,6 +94,7 @@ typedef uint8_t hid_report_type_t;
 
 #define SM_EVENT_JUST_WORKS_REQUEST         0xD0u
 #define SM_EVENT_NUMERIC_COMPARISON_REQUEST 0xD4u
+#define SM_EVENT_PAIRING_STARTED            0xD6u
 #define SM_EVENT_PAIRING_COMPLETE           0xD8u
 #define SM_EVENT_REENCRYPTION_COMPLETE      0xDAu
 
@@ -200,6 +201,9 @@ static inline hci_con_handle_t sm_event_just_works_request_get_handle(const uint
     return (hci_con_handle_t)(p[2] | (p[3] << 8));
 }
 static inline hci_con_handle_t sm_event_numeric_comparison_request_get_handle(const uint8_t *p) {
+    return (hci_con_handle_t)(p[2] | (p[3] << 8));
+}
+static inline hci_con_handle_t sm_event_pairing_started_get_handle(const uint8_t *p) {
     return (hci_con_handle_t)(p[2] | (p[3] << 8));
 }
 static inline hci_con_handle_t sm_event_pairing_complete_get_handle(const uint8_t *p) {

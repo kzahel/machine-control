@@ -286,6 +286,20 @@ class RelayClientHostTests(unittest.TestCase):
         self.assertEqual(replies, [{"id": "nul", "status": 400, "body": {"ok": False, "error": "NUL byte in body"}}])
         self.assertEqual(self.lib.t_dispatch_count(), count)
 
+    def test_led_raw_body_keeps_duplicates_and_string_wrapped_json(self) -> None:
+        self.h.connect()
+        dup = '{"mode":"off","mode":"on"}'
+        self.h.request({"id": "led1", "method": "POST", "path": "/led", "body": dup})
+        self.assertEqual(self.lib.t_last_path().decode(), "/led")
+        self.assertEqual(self.lib.t_last_body().decode(), dup)
+        wrapped = '"{\\"mode\\":\\"off\\"}"'
+        self.h.request({"id": "led2", "method": "POST", "path": "/led", "body": wrapped})
+        self.assertEqual(self.lib.t_last_body().decode(), wrapped)
+        count = self.lib.t_dispatch_count()
+        replies = self.h.request({"id": "led-nul", "method": "POST", "path": "/led", "body": '{"mode":"off"}\0'})
+        self.assertEqual(replies, [{"id": "led-nul", "status": 400, "body": {"ok": False, "error": "NUL byte in body"}}])
+        self.assertEqual(self.lib.t_dispatch_count(), count)
+
     def test_status_and_id_echo(self) -> None:
         self.h.connect()
         replies = self.h.request('{"id":"q\\"x","method":"GET","path":"/missing"}')

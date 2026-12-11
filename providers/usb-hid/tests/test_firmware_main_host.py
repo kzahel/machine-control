@@ -474,6 +474,38 @@ class OtaTests(unittest.TestCase):
         self.lib.t_ota_setup_hint(2, 1, 1, loc((2, 509)), loc((510, 1017)), self.SLOT_B, True, 0, 0x12345678)
         self.assertEqual(self.lib.t_ota_boot_wifi_hint(), 0)
 
+    def test_ble_bond_ops_blocked_while_ota_trial_pending_buy(self) -> None:
+        self.setup_ota(active=1, trial=True)
+        self.assertTrue(self.status()["pending_buy"])
+
+        expected_err = "BLE bond changes are blocked until OTA trial is confirmed"
+        code, res = self.fw.post("/ble/pair", {"slot": 0, "name": "trial-host"})
+        self.assertEqual((code, res), (409, {"ok": False, "error": expected_err}))
+        code, res = self.fw.post("/ble/forget", {"slot": 0})
+        self.assertEqual((code, res), (409, {"ok": False, "error": expected_err}))
+
+        # Non-bond-mutating BLE endpoints remain allowed during trial boot.
+        code, res = self.fw.post("/ble/select", {"slot": 0})
+        self.assertEqual((code, res["ok"]), (200, True))
+        code, res = self.fw.post("/ble/disconnect", {})
+        self.assertEqual((code, res["ok"]), (200, True))
+
+        # Once the trial partition is bought, /ble/pair and /ble/forget are unblocked.
+        self.lib.t_ota_task(True)
+        self.assertFalse(self.status()["pending_buy"])
+        code, res = self.fw.post("/ble/pair", {"slot": 0, "name": "trial-host"})
+        self.assertEqual((code, res["ok"]), (200, True))
+        code, res = self.fw.post("/ble/forget", {"slot": 0})
+        self.assertEqual((code, res["ok"]), (200, True))
+
+        # Main loop wires !ota_status()->pending_buy into ble_hid_task() and
+        # initializes the flash store independently of BLE radio init.
+        src = (FIRMWARE / "main.c").read_text(encoding="utf-8")
+        self.assertIn("ble_hid_store_init();", src)
+        self.assertIn("ble_hid_task(!ota_status()->pending_buy);", src)
+        btstack_cfg = (FIRMWARE / "btstack_config.h").read_text(encoding="utf-8")
+        self.assertIn("#define NVN_NUM_GATT_SERVER_CCC 96", btstack_cfg)
+
 
 class BatchTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2493,7 +2525,7 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertIn("#define SLOT_STORE_V1_VERSION    1u", src)
         self.assertIn("#define SLOT_STORE_VERSION       2u", src)
         for fn in ("ble_hid_send_touch", "ble_hid_send_gamepad", "ble_hid_touch_held", "ble_hid_gamepad_active",
-                   "ble_hid_get_led_mode", "ble_hid_set_led_mode"):
+                   "ble_hid_get_led_mode", "ble_hid_set_led_mode", "ble_hid_store_init", "ble_hid_store_writable"):
             self.assertIn(fn, (FIRMWARE / "ble_hid.h").read_text(encoding="utf-8"))
 
 
@@ -2504,16 +2536,31 @@ class LedModeTests(unittest.TestCase):
         fw.usb_up()
         fw.lib.t_set_now_ms(5000)
 
+        # Before led_task() has applied GPIO state, led_on reflects applied state (False).
+        code, res = fw.call("GET", "/led")
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "auto", "led_on": False}))
+
+        # Once led_task() applies GPIO, GET /led and GET /status report applied True.
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 1)
         code, res = fw.call("GET", "/led")
         self.assertEqual((code, res), (200, {"ok": True, "mode": "auto", "led_on": True}))
 
+        # POST /led updates mode immediately; led_on stays at last applied GPIO state
+        # until led_task() runs on the main loop.
         code, res = fw.post("/led", {"mode": "off"})
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "off", "led_on": True}))
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 0)
+        code, res = fw.call("GET", "/led")
         self.assertEqual((code, res), (200, {"ok": True, "mode": "off", "led_on": False}))
         st = fw.status()
         self.assertEqual((st["led_mode"], st["led_on"]), ("off", False))
 
         code, res = fw.post("/led", {"mode": "on"})
-        self.assertEqual((code, res), (200, {"ok": True, "mode": "on", "led_on": True}))
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "on", "led_on": False}))
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 1)
         code, res = fw.call("GET", "/led")
         self.assertEqual((code, res), (200, {"ok": True, "mode": "on", "led_on": True}))
         st = fw.status()
@@ -2521,6 +2568,19 @@ class LedModeTests(unittest.TestCase):
 
         code, res = fw.post("/led", {"mode": "auto"})
         self.assertEqual((code, res), (200, {"ok": True, "mode": "auto", "led_on": True}))
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 1)
+
+    def test_post_led_unwritable_store_returns_503(self) -> None:
+        fw = Firmware()
+        fw.lib.t_set_store_writable(0)
+        code, res = fw.post("/led", {"mode": "off"})
+        self.assertEqual((code, res), (503, {"ok": False, "error": "persistent storage unavailable"}))
+        # Mode was not mutated when persistent storage is unavailable.
+        self.assertEqual(fw.call("GET", "/led")[1]["mode"], "auto")
+        # Invalid requests still fail validation with 400.
+        code, _ = fw.post("/led", {"mode": "blink"})
+        self.assertEqual(code, 400)
 
     def test_led_requires_authentication(self) -> None:
         fw = Firmware()
@@ -2544,6 +2604,7 @@ class LedModeTests(unittest.TestCase):
             ('{"mode":"off","extra":1}', "unknown field: extra"),
             ('{"mode":"off","mode":"on"}', "invalid JSON"),
             ('{"mode":"off","m\\u006fde":"on"}', "invalid JSON"),
+            ('"{\\"mode\\":\\"off\\"}"', "invalid JSON"),
         ):
             with self.subTest(body=raw):
                 code, res = fw.post("/led", raw)

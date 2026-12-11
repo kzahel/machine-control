@@ -419,6 +419,77 @@ describe('HTTP API', () => {
     assert.deepEqual(res.json, { ok: false, error: 'ota write busy' });
   });
 
+  test('/led forwards raw JSON text so duplicate keys and string-wrapped JSON reach firmware intact', async () => {
+    const { base, wsBase } = await startRelay();
+    const { frames } = await connectDevice(wsBase, {
+      handler(frame, ws) {
+        // Mirror firmware's strict root-object check: a JSON string literal
+        // (starts with '"') or duplicate keys must be rejected with 400.
+        const raw = typeof frame.body === 'string' ? frame.body : JSON.stringify(frame.body);
+        const trimmed = raw.trim();
+        const isRootObj = trimmed.startsWith('{') && trimmed.endsWith('}');
+        const hasDupMode = (raw.match(/"mode"\s*:/g) ?? []).length > 1;
+        if (!isRootObj || hasDupMode) {
+          ws.send(JSON.stringify({ id: frame.id, status: 400, body: { ok: false, error: 'invalid JSON body' } }));
+        } else {
+          ws.send(JSON.stringify({ id: frame.id, status: 200, body: { ok: true, mode: 'off', led_on: false } }));
+        }
+      },
+    });
+
+    const dup = '{"mode":"off","mode":"on"}';
+    let res = await call(base, `/d/${DEVICE_ID}/led`, { method: 'POST', body: dup });
+    assert.equal(frames[0].body, dup);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.json, { ok: false, error: 'invalid JSON body' });
+
+    const wrapped = JSON.stringify('{"mode":"off"}');
+    res = await call(base, `/d/${DEVICE_ID}/led`, { method: 'POST', body: wrapped });
+    assert.equal(frames[1].body, wrapped);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.json, { ok: false, error: 'invalid JSON body' });
+
+    const valid = '{"mode":"off"}';
+    res = await call(base, `/d/${DEVICE_ID}/led`, { method: 'POST', body: valid });
+    assert.equal(frames[2].body, valid);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { ok: true, mode: 'off', led_on: false });
+  });
+
+  test('/ble/slots caps concurrent inflight requests per device at 2 with 429', async () => {
+    const { base, wsBase } = await startRelay({ maxInflightPerDevice: 16, requestTimeoutMs: 3000 });
+    const device = await connectDevice(wsBase);
+
+    const s1 = call(base, `/d/${DEVICE_ID}/ble/slots`);
+    const s2 = call(base, `/d/${DEVICE_ID}/ble/slots`);
+    await device.nextFrame(2);
+
+    // A 3rd concurrent /ble/slots request is rejected immediately with 429 without forwarding.
+    const s3 = await call(base, `/d/${DEVICE_ID}/ble/slots`);
+    assert.equal(s3.status, 429);
+    assert.deepEqual(s3.json, { ok: false, error: 'too many concurrent /ble/slots requests' });
+    assert.equal(device.frames.length, 2);
+
+    // Other endpoints are unaffected while 2 /ble/slots requests are in flight.
+    const statusReq = call(base, `/d/${DEVICE_ID}/status`);
+    const statusFrame = await device.nextFrame(3);
+    assert.equal(statusFrame.path, '/status');
+    device.reply({ id: statusFrame.id, status: 200, body: { ok: true } });
+    assert.equal((await statusReq).status, 200);
+
+    // Completing one /ble/slots frees a slot for another /ble/slots request.
+    device.reply({ id: device.frames[0].id, status: 200, body: { ok: true, slots: [] } });
+    assert.equal((await s1).status, 200);
+
+    const s4 = call(base, `/d/${DEVICE_ID}/ble/slots`);
+    const frame4 = await device.nextFrame(4);
+    assert.equal(frame4.path, '/ble/slots');
+    device.reply({ id: device.frames[1].id, status: 200, body: { ok: true, slots: [] } });
+    device.reply({ id: frame4.id, status: 200, body: { ok: true, slots: [] } });
+    assert.equal((await s2).status, 200);
+    assert.equal((await s4).status, 200);
+  });
+
   test('oversized HTTP bodies return 413 and are not forwarded', async () => {
     const { base, wsBase } = await startRelay();
     const device = await connectDevice(wsBase);

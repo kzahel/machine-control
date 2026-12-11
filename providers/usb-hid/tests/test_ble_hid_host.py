@@ -87,6 +87,7 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_crc32.restype = ctypes.c_uint32
     lib.t_flash_last_program_len.restype = ctypes.c_size_t
     lib.t_set_uid.argtypes = [ctypes.c_char_p]
+    lib.t_task.argtypes = [ctypes.c_int]
     lib.t_advance_ms.argtypes = [ctypes.c_uint32]
     lib.t_start_pairing.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
     lib.t_select_slot.argtypes = [ctypes.c_int]
@@ -97,6 +98,7 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_set_le_db_identity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
     lib.t_inject_le_connect.argtypes = [ctypes.c_uint16]
     lib.t_inject_disconnect.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
+    lib.t_inject_pairing_started.argtypes = [ctypes.c_uint16]
     lib.t_inject_just_works_req.argtypes = [ctypes.c_uint16]
     lib.t_inject_pairing_complete.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
     lib.t_flash_erase_all()
@@ -195,8 +197,8 @@ class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
             seen_addrs.add(slot["addr"])
         self.assertEqual(len(seen_addrs), 16)
 
-        # Main loop persists v2 across 3 flash pages (768 bytes).
-        lib.t_task()
+        # Main loop persists v2 across 3 flash pages (768 bytes) once allowed.
+        lib.t_task(1)
         self.assertEqual(lib.t_store_dirty(), 0)
         self.assertEqual(lib.t_flash_erase_count(), 1)
         self.assertEqual(lib.t_flash_program_count(), 1)
@@ -216,7 +218,7 @@ class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
         self.assertEqual(lib.t_store_dirty(), 0)
         self.assertEqual(lib.t_active_slot(), 3)
         self.assertEqual(lib.t_get_led_mode(), 0)
-        lib.t_task()
+        lib.t_task(1)
         self.assertEqual(lib.t_flash_erase_count(), 0)
         self.assertGreater(lib.t_slots_json(3072), 0)
         reloaded = json.loads(lib.t_slots_json_str().decode())
@@ -267,17 +269,17 @@ class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
         self.assertEqual(lib.t_set_led_mode(255), 0)
         self.assertEqual(lib.t_store_dirty(), 0)
 
-        # Setting off persists via ble_hid_task() even with no BLE link.
+        # Setting off persists via ble_hid_task(true) even with no BLE link.
         self.assertEqual(lib.t_set_led_mode(1), 1)
         self.assertEqual(lib.t_store_dirty(), 1)
-        lib.t_task()
+        lib.t_task(1)
         self.assertEqual(lib.t_flash_erase_count(), 1)
         self.assertEqual(lib.t_store_dirty(), 0)
 
         # Re-setting the same mode does not dirty or re-erase flash.
         self.assertEqual(lib.t_set_led_mode(1), 1)
         self.assertEqual(lib.t_store_dirty(), 0)
-        lib.t_task()
+        lib.t_task(1)
         self.assertEqual(lib.t_flash_erase_count(), 1)
 
         # Reboot reload restores led_mode == 1 ("off").
@@ -287,10 +289,88 @@ class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
 
         # Switch to "on" (2), persist, and reboot reload.
         self.assertEqual(lib.t_set_led_mode(2), 1)
-        lib.t_task()
+        lib.t_task(1)
         lib.t_reset_ram_for_reboot()
         self.assertEqual(lib.t_init(), 1)
         self.assertEqual(lib.t_get_led_mode(), 2)
+        self.assertEqual(lib.t_lock_depth(), 0)
+
+    def test_v1_to_v2_migration_deferred_while_ota_trial_pending_buy(self) -> None:
+        lib = load_fresh_lib()
+        v1_slots = [
+            ("living-room-tv", True, 0, bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x01])),
+            ("", False, 0, bytes(6)),
+            ("work-mac", True, 1, bytes([0x22, 0x33, 0x44, 0x55, 0x66, 0x02])),
+            ("", False, 0, bytes(6)),
+            ("", False, 0, bytes(6)),
+            ("", False, 0, bytes(6)),
+        ]
+        v1_raw = build_v1_store(active_slot=2, slots=v1_slots)
+        lib.t_flash_write_raw(v1_raw, len(v1_raw))
+
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_store_dirty(), 1)
+
+        # While OTA trial boot is pending buy (persist_allowed=false), zero flash
+        # erases/writes occur, leaving the v1 sector intact for rollback.
+        lib.t_task(0)
+        self.assertEqual(lib.t_flash_erase_count(), 0)
+        self.assertEqual(lib.t_flash_program_count(), 0)
+        self.assertEqual(lib.t_store_dirty(), 1)
+
+        # LED mode mutation during trial boot also defers flash writes.
+        self.assertEqual(lib.t_set_led_mode(2), 1)
+        lib.t_task(0)
+        self.assertEqual(lib.t_flash_erase_count(), 0)
+        self.assertEqual(lib.t_flash_program_count(), 0)
+        self.assertEqual(lib.t_store_dirty(), 1)
+
+        # Raw flash still contains the original v1 record byte-for-byte.
+        raw_now = ctypes.create_string_buffer(256)
+        lib.t_flash_read_raw(raw_now, 256)
+        self.assertEqual(raw_now.raw, v1_raw)
+
+        # Once OTA trial is bought (persist_allowed=true), v2 flushes cleanly.
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_erase_count(), 1)
+        self.assertEqual(lib.t_flash_program_count(), 1)
+        self.assertEqual(lib.t_flash_last_program_len(), 768)
+        self.assertEqual(lib.t_store_dirty(), 0)
+
+        flash_buf = ctypes.create_string_buffer(768)
+        lib.t_flash_read_raw(flash_buf, 768)
+        magic, ver, length, active, led_mode = struct.unpack_from("<IHHBB", flash_buf.raw, 0)
+        self.assertEqual((magic, ver, length, active, led_mode), (SLOT_STORE_MAGIC, SLOT_STORE_VERSION, 656, 2, 2))
+        self.assertEqual(lib.t_lock_depth(), 0)
+
+    def test_led_store_persists_without_ble_init(self) -> None:
+        lib = load_fresh_lib()
+        v1_slots = [("tv", True, 0, bytes([1, 2, 3, 4, 5, 6]))] + [("", False, 0, bytes(6))] * 5
+        v1_raw = build_v1_store(active_slot=0, slots=v1_slots)
+        lib.t_flash_write_raw(v1_raw, len(v1_raw))
+
+        # Initialise only the flash store (simulating CYW43/BLE init failure).
+        lib.t_store_init()
+        self.assertEqual(lib.t_store_writable(), 1)
+        self.assertEqual(lib.t_store_dirty(), 1)
+        self.assertEqual(lib.t_get_led_mode(), 0)
+
+        # Deferred while persist_allowed=false.
+        lib.t_task(0)
+        self.assertEqual(lib.t_flash_erase_count(), 0)
+
+        # LED mode updates and flushes cleanly even though ble_hid_init() never ran.
+        self.assertEqual(lib.t_set_led_mode(1), 1)
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_erase_count(), 1)
+        self.assertEqual(lib.t_flash_program_count(), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
+
+        # Reboot reload without BLE init restores LED mode and v1 slot data.
+        lib.t_reset_ram_for_reboot()
+        lib.t_store_init()
+        self.assertEqual(lib.t_get_led_mode(), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
         self.assertEqual(lib.t_lock_depth(), 0)
 
 
@@ -409,6 +489,74 @@ class BlePairingStaleConnectionTests(unittest.TestCase):
         self.assertEqual(lib.t_forget_slot(9), 0)
         self.assertEqual(lib.t_pair_stale_timer_active(), 0)
         self.assertEqual(lib.t_is_pairing(), 0)
+
+    def test_active_smp_pairing_not_dropped_by_stale_timer(self) -> None:
+        lib = self.boot_hci()
+        self.assertEqual(lib.t_start_pairing(11, b"slow-user", 60), 0)
+        lib.t_inject_le_connect(0x0061)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+
+        # SM_EVENT_PAIRING_STARTED for an unrelated handle does not cancel the timer.
+        lib.t_inject_pairing_started(0x0099)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+
+        # Real peer starts SMP pairing at +2 s (human now looking at OS confirm dialog).
+        lib.t_advance_ms(2000)
+        lib.t_inject_pairing_started(0x0061)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+
+        # Advancing past 8000 ms (to 12000 ms total) must NOT drop the active pairing link.
+        lib.t_advance_ms(10000)
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+        self.assertEqual(lib.t_is_pairing(), 1)
+
+        # User confirms at 12000 ms -> pairing completes cleanly.
+        lib.t_inject_just_works_req(0x0061)
+        self.assertEqual(lib.t_sm_jw_confirm_calls(), 1)
+        lib.t_set_le_db_identity(0, 0, bytes([0xCC, 0x11, 0x22, 0x33, 0x44, 0x61]))
+        lib.t_inject_pairing_complete(0x0061, 0x00)
+        self.assertEqual(lib.t_is_pairing(), 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "ready")
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+
+        # SM_EVENT_JUST_WORKS_REQUEST alone (without SM_EVENT_PAIRING_STARTED) also cancels the timer.
+        lib2 = self.boot_hci()
+        self.assertEqual(lib2.t_start_pairing(13, b"jw-only", 60), 0)
+        lib2.t_inject_le_connect(0x0062)
+        self.assertEqual(lib2.t_pair_stale_timer_active(), 1)
+        lib2.t_advance_ms(1000)
+        lib2.t_inject_just_works_req(0x0062)
+        self.assertEqual(lib2.t_pair_stale_timer_active(), 0)
+        lib2.t_advance_ms(11000)
+        self.assertEqual(lib2.t_disconnect_calls(), 0)
+
+    def test_failed_pairing_complete_disconnects_and_resumes_advertising(self) -> None:
+        lib = self.boot_hci()
+        self.assertEqual(lib.t_start_pairing(14, b"retry-host", 60), 0)
+        adv_before = lib.t_adv_enable_calls()
+
+        lib.t_inject_le_connect(0x0071)
+        lib.t_advance_ms(1500)
+        lib.t_inject_pairing_started(0x0071)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+
+        # Pairing fails (e.g. user cancelled or auth failure): disconnect immediately.
+        lib.t_inject_pairing_complete(0x0071, 0x05)
+        self.assertEqual(lib.t_disconnect_calls(), 1)
+        self.assertEqual(lib.t_last_disconnect_handle(), 0x0071)
+        self.assertEqual(lib.t_is_pairing(), 1)
+        self.assertEqual(lib.t_is_connected(), 0)
+
+        # Disconnect completion immediately resumes ADV_PAIRING for the remaining window.
+        lib.t_inject_disconnect(0x0071, 0x16)
+        self.assertEqual(lib.t_is_pairing(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "pairing")
+        self.assertEqual(lib.t_adv_mode_name().decode(), "pairing")
+        self.assertEqual(lib.t_adv_enabled(), 1)
+        self.assertGreater(lib.t_adv_enable_calls(), adv_before)
+        self.assertEqual(lib.t_last_adv_flags(), 0x05)
+        self.assertEqual(lib.t_pairing_timer_active(), 1)
 
 
 if __name__ == "__main__":

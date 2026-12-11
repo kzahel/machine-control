@@ -61,13 +61,22 @@ typedef struct {
     uint8_t local_addr[6];     /* this slot's Random Static address (MSB first) */
 } ble_hid_slot_info_t;
 
-/* Call once after cyw43_arch_init*(). Loads slots from flash, registers the
- * GATT services and powers on the controller. Returns false if BLE is
- * unavailable; the remaining functions then report BLE_HID_ERR_DISABLED. */
+/* Load the slot/LED store from flash and determine whether SLOT_STORE_OFFSET
+ * is writable. Safe to call before or without ble_hid_init() so LED
+ * persistence works even if BLE fails to initialise; idempotent. */
+void ble_hid_store_init(void);
+bool ble_hid_store_writable(void);
+
+/* Call once after cyw43_arch_init*(). Loads slots from flash (if not already
+ * loaded by ble_hid_store_init()), registers the GATT services and powers on
+ * the controller. Returns false if BLE is unavailable; the remaining BLE
+ * functions then report BLE_HID_ERR_DISABLED. */
 bool ble_hid_init(void);
 
-/* Main-loop housekeeping: persists slot changes to flash. */
-void ble_hid_task(void);
+/* Main-loop housekeeping: persists slot and LED changes to flash when
+ * persist_allowed is true (pass !ota_status()->pending_buy so unbought OTA
+ * trial boots never rewrite the v1 store sector before the trial is bought). */
+void ble_hid_task(bool persist_allowed);
 
 bool ble_hid_enabled(void);
 /* True when a link is up (con_handle valid), its peer has been verified as

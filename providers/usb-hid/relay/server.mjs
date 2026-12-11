@@ -21,6 +21,9 @@ const MAX_TOKEN_LENGTH = 512;
 const REPLACED_CLOSE_CODE = 4000;
 const CLOSE_GRACE_MS = 2000;
 const MAX_DRAIN_BYTES = 1024 * 1024;
+// /ble/slots responses can reach ~2-3 KiB each (16 slots); cap concurrency per
+// device so bursts cannot overflow the firmware's 8 KiB WebSocket TX queue.
+const MAX_INFLIGHT_BLE_SLOTS_PER_DEVICE = 2;
 
 const LIMITS = {
   requestTimeoutMs: { min: 1, max: 30000, default: 5000 },
@@ -428,9 +431,10 @@ export function createRelayServer(rawConfig) {
     let body;
     if (req.method === 'POST' && raw.length > 0) {
       const text = raw.toString('utf8');
-      if (path.startsWith('/ota/')) {
-        // Let the firmware validate OTA JSON exactly as received, including
-        // duplicate members that JSON.parse would discard.
+      if (path.startsWith('/ota/') || path === '/led') {
+        // Let the firmware validate OTA and /led JSON exactly as received,
+        // including duplicate keys and string-wrapped JSON that JSON.parse
+        // would normalize before firmware strict validation sees it.
         body = text;
       } else {
         try {
@@ -446,6 +450,15 @@ export function createRelayServer(rawConfig) {
     }
     if (conn.pending.size >= config.maxInflightPerDevice) {
       return sendError(res, 429, 'device busy');
+    }
+    if (path === '/ble/slots') {
+      let slotsInflight = 0;
+      for (const pending of conn.pending.values()) {
+        if (pending.path === '/ble/slots') slotsInflight += 1;
+      }
+      if (slotsInflight >= MAX_INFLIGHT_BLE_SLOTS_PER_DEVICE) {
+        return sendError(res, 429, 'too many concurrent /ble/slots requests');
+      }
     }
     forward(conn, res, req.method, path, body);
   }

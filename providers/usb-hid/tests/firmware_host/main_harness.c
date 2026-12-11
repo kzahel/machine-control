@@ -151,6 +151,7 @@ static bool fake_ble_touch = false;   // ble_hid.c touch_delivered
 static bool fake_ble_gamepad = false; // ble_hid.c gamepad_delivered
 static uint32_t fake_ble_connects = 2;
 static uint8_t fake_led_mode = BLE_LED_MODE_AUTO;
+static bool fake_store_writable = true;
 static char fake_slots_json[API_RESP_BUF_SIZE] = "{\"ok\":true}";
 static int fake_led_gpio = -1;
 static int fake_led_puts = 0;
@@ -167,8 +168,10 @@ void cyw43_arch_gpio_put(int pin, int v) {
     }
 }
 
+void ble_hid_store_init(void) {}
+bool ble_hid_store_writable(void) { return fake_store_writable; }
 bool ble_hid_init(void) { return true; }
-void ble_hid_task(void) {}
+void ble_hid_task(bool persist_allowed) { (void)persist_allowed; }
 bool ble_hid_enabled(void) { return true; }
 uint32_t ble_hid_connection_epoch(void) { return fake_ble ? fake_epoch : 0; }
 bool ble_hid_is_connected(void) { return ble_hid_connection_epoch() != 0; }
@@ -427,6 +430,7 @@ void t_set_wifi_connected(int c) { wifi_state = c ? WIFI_STATE_CONNECTED : WIFI_
 void t_set_ble_pairing(int p) { fake_ble_pairing = p != 0; }
 void t_set_last_hid_activity_ms(uint32_t ms) { last_hid_activity_ms = ms; }
 void t_set_slots_json(const char *s) { snprintf(fake_slots_json, sizeof(fake_slots_json), "%s", s ? s : "{}"); }
+void t_set_store_writable(int w) { fake_store_writable = w != 0; }
 void t_led_task(void) { led_task(); }
 int t_led_gpio(void) { return fake_led_gpio; }
 int t_led_puts(void) { return fake_led_puts; }
