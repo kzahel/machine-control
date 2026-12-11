@@ -143,35 +143,49 @@ live A/B OTA + rollback verification on `pico-hid-1`:
 
 ### M9 (v0.8.0) — 16 BLE Host Slots, LED Mode Persistence, & Stale Pairing-Connection Drop
 
-Status: **Implemented (v0.8.0)** — host unit tests, relay tests, and warning-free
-`pico2_w` build (`-Wall -Wextra` clean); live OTA/hardware verification pending.
+Status: **Hardware-verified (v0.8.0)** — 377 provider tests (including a real
+`ble_hid.c` host test harness), 22 relay tests, warning-free `pico2_w` build
+(`-Wall -Wextra` clean), cross-provider Codex Sol 6.2 High reviews (2 passes),
+and live wireless OTA verification over the `wss://` relay on standalone
+wall-powered hardware (`29.2 s` OTA `v0.7.0 -> v0.8.0`, automatic `v1 -> v2`
+migration preserving all existing bonds and MAC addresses byte-for-byte,
+16-slot JSON over LAN and relay, `hid led off|on|auto` persisted across reboot,
+and stale-peer disconnect during pairing).
 
 - **16 BLE host slots (`0..15`) with automatic v1→v2 flash migration:**
   - `BLE_SLOT_COUNT` raised from `6` to `16` alongside `MAX_NR_LE_DEVICE_DB_ENTRIES`
-    and `NVM_NUM_DEVICE_DB_ENTRIES` (`16` entries fit in ~1.1 KB of the existing
-    4 KB BTstack TLV flash bank, keeping `0x3FC000` / `0x3FD000` and
-    `partition_table.json` unchanged).
+    and `NVM_NUM_DEVICE_DB_ENTRIES` (`16`), plus `NVN_NUM_GATT_SERVER_CCC` raised
+    from `20` to `96` (`16` hosts × `6` CCC descriptors: 5 HID reports + Battery
+    Level; ~2.7 KB live TLV inside the existing 4 KB BTstack bank, keeping
+    `0x3FC000` / `0x3FD000` and `partition_table.json` unchanged).
   - `slot_store_t` bumped to version `2` (656 bytes, written across three
     256-byte flash pages = 768 bytes within the 4 KB sector at `0x3FC000`).
     On boot from v1 flash (256-byte, 6-slot record), `store_load()` copies
     `active_slot` and slots `0..5`, initializes slots `6..15` empty with
     `led_mode = auto`, preserves deterministic Random Static MAC addresses for
     slots `0..5` byte-for-byte so existing bonds survive OTA untouched, and
-    persists v2 on the main loop.
+    defers flushing v2 (and blocks `ble pair`/`forget` with 409) while
+    `ota_status()->pending_buy` is true so an OTA watchdog rollback to v0.7.0
+    never encounters an unreadable v2 sector.
   - Response buffers raised (`API_RESP_BUF_SIZE` / `RELAY_RESP_CAP` = `3072`,
     `HTTP_RESP_BUF_SIZE` = `3328`) so `GET /ble/slots` with 16 max-length
-    (31-char) names never truncates over LAN or relay.
+    (31-char) names never truncates over LAN or relay; the relay caps
+    concurrent `/ble/slots` requests per device at 2 (`429`) and forwards
+    `POST /led` bodies raw.
 - **Onboard LED mode (`auto | off | on`) with flash persistence:**
   - Stored in the v2 `slot_store_t` (`led_mode` byte) so preference survives
-    reboots and OTA updates without another flash sector.
+    reboots and OTA updates without another flash sector, decoupled from BLE
+    radio init (`503` if persistent flash is unavailable).
   - Authenticated `GET /led` and `POST /led` (`{"mode": "auto"|"off"|"on"}`)
     with strict JSON validation, exposed in `GET /status` and `hid doctor`
-    (`led_mode`, `led_on`), and driven by `hid led [auto|off|on]`.
+    (`led_mode`, applied `led_on`), and driven by `hid led [auto|off|on]`.
 - **Auto-drop stale unpaired BLE connections during pairing mode:**
-  - While `pairing == true`, a peer that connects without completing
-    `SM_EVENT_PAIRING_COMPLETE` within `BLE_PAIR_STALE_CONN_TIMEOUT_MS` (8000 ms)
-    is disconnected via `gap_disconnect()`, cleanly resuming `ADV_PAIRING`
-    advertising for the rest of the pairing window.
+  - While `pairing == true`, an idle peer that connects without genuine peer
+    SMP progress (`SM_EVENT_JUST_WORKS_REQUEST` / `SM_EVENT_NUMERIC_COMPARISON_REQUEST`
+    / `SM_EVENT_PAIRING_COMPLETE`) within `BLE_PAIR_STALE_CONN_TIMEOUT_MS`
+    (8000 ms) is disconnected via `gap_disconnect()`, and failed
+    `SM_EVENT_PAIRING_COMPLETE` disconnects immediately, cleanly resuming
+    `ADV_PAIRING` advertising for the rest of the pairing window.
 - **Versioning:** `FW_VERSION` = `"0.8.0"`, BLE Device Info PnP version =
   `0x0800`; USB `bcdDevice` remains `0x0100` so hosts never re-trigger setup
   prompts.
