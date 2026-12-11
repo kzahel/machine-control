@@ -491,18 +491,28 @@ class BlePairingStaleConnectionTests(unittest.TestCase):
         self.assertEqual(lib.t_is_pairing(), 0)
 
     def test_active_smp_pairing_not_dropped_by_stale_timer(self) -> None:
+        # Local SM_EVENT_PAIRING_STARTED (emitted by BTstack on our own Security
+        # Request even when a stale peer is silent) must NOT disarm the 8 s timer.
+        lib_silent = self.boot_hci()
+        self.assertEqual(lib_silent.t_start_pairing(11, b"silent-peer", 60), 0)
+        lib_silent.t_inject_le_connect(0x0060)
+        self.assertEqual(lib_silent.t_pair_stale_timer_active(), 1)
+        lib_silent.t_advance_ms(1000)
+        lib_silent.t_inject_pairing_started(0x0060)
+        self.assertEqual(lib_silent.t_pair_stale_timer_active(), 1)
+        lib_silent.t_advance_ms(BLE_PAIR_STALE_CONN_TIMEOUT_MS - 1000)
+        self.assertEqual(lib_silent.t_disconnect_calls(), 1)
+        self.assertEqual(lib_silent.t_last_disconnect_handle(), 0x0060)
+
+        # Genuine peer SMP progress (SM_EVENT_JUST_WORKS_REQUEST) disarms the
+        # 8 s idle-link timer so slow human confirmation completes cleanly.
         lib = self.boot_hci()
-        self.assertEqual(lib.t_start_pairing(11, b"slow-user", 60), 0)
+        self.assertEqual(lib.t_start_pairing(12, b"slow-user", 60), 0)
         lib.t_inject_le_connect(0x0061)
         self.assertEqual(lib.t_pair_stale_timer_active(), 1)
-
-        # SM_EVENT_PAIRING_STARTED for an unrelated handle does not cancel the timer.
-        lib.t_inject_pairing_started(0x0099)
-        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
-
-        # Real peer starts SMP pairing at +2 s (human now looking at OS confirm dialog).
         lib.t_advance_ms(2000)
-        lib.t_inject_pairing_started(0x0061)
+        lib.t_inject_just_works_req(0x0061)
+        self.assertEqual(lib.t_sm_jw_confirm_calls(), 1)
         self.assertEqual(lib.t_pair_stale_timer_active(), 0)
 
         # Advancing past 8000 ms (to 12000 ms total) must NOT drop the active pairing link.
@@ -510,26 +520,13 @@ class BlePairingStaleConnectionTests(unittest.TestCase):
         self.assertEqual(lib.t_disconnect_calls(), 0)
         self.assertEqual(lib.t_is_pairing(), 1)
 
-        # User confirms at 12000 ms -> pairing completes cleanly.
-        lib.t_inject_just_works_req(0x0061)
-        self.assertEqual(lib.t_sm_jw_confirm_calls(), 1)
+        # Pairing completes cleanly at 12000 ms.
         lib.t_set_le_db_identity(0, 0, bytes([0xCC, 0x11, 0x22, 0x33, 0x44, 0x61]))
         lib.t_inject_pairing_complete(0x0061, 0x00)
         self.assertEqual(lib.t_is_pairing(), 0)
         self.assertEqual(lib.t_is_connected(), 1)
         self.assertEqual(lib.t_state_name().decode(), "ready")
         self.assertEqual(lib.t_disconnect_calls(), 0)
-
-        # SM_EVENT_JUST_WORKS_REQUEST alone (without SM_EVENT_PAIRING_STARTED) also cancels the timer.
-        lib2 = self.boot_hci()
-        self.assertEqual(lib2.t_start_pairing(13, b"jw-only", 60), 0)
-        lib2.t_inject_le_connect(0x0062)
-        self.assertEqual(lib2.t_pair_stale_timer_active(), 1)
-        lib2.t_advance_ms(1000)
-        lib2.t_inject_just_works_req(0x0062)
-        self.assertEqual(lib2.t_pair_stale_timer_active(), 0)
-        lib2.t_advance_ms(11000)
-        self.assertEqual(lib2.t_disconnect_calls(), 0)
 
     def test_failed_pairing_complete_disconnects_and_resumes_advertising(self) -> None:
         lib = self.boot_hci()
@@ -539,10 +536,11 @@ class BlePairingStaleConnectionTests(unittest.TestCase):
         lib.t_inject_le_connect(0x0071)
         lib.t_advance_ms(1500)
         lib.t_inject_pairing_started(0x0071)
-        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
 
-        # Pairing fails (e.g. user cancelled or auth failure): disconnect immediately.
+        # Pairing fails (e.g. user cancelled or auth failure): clears timer and disconnects immediately.
         lib.t_inject_pairing_complete(0x0071, 0x05)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
         self.assertEqual(lib.t_disconnect_calls(), 1)
         self.assertEqual(lib.t_last_disconnect_handle(), 0x0071)
         self.assertEqual(lib.t_is_pairing(), 1)

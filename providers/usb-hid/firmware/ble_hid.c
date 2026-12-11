@@ -1013,12 +1013,12 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             break;
 
         case SM_EVENT_PAIRING_STARTED:
-            // Once SMP pairing actually begins, let BTstack's 30 s SMP timer
-            // and our overall pairing-window deadline govern completion rather
-            // than dropping a user still confirming the OS pairing dialog.
-            if (pairing && sm_event_pairing_started_get_handle(packet) == con_handle) {
-                stop_pair_stale_timer();
-            }
+            // Do NOT disarm pair_stale_timer here: BTstack emits
+            // SM_EVENT_PAIRING_STARTED locally as soon as our responder sends a
+            // Security Request for a peer without a usable key (sm.c
+            // IRK_LOOKUP_FAILED), even if a silent stale peer never replies.
+            // Only disarm on actual peer SMP progress (Just Works / Numeric
+            // Comparison request or pairing completion).
             break;
 
         case SM_EVENT_JUST_WORKS_REQUEST: {
