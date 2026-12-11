@@ -895,7 +895,7 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.8.0")
+        self.assertEqual(st["version"], "0.9.0")
         self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
@@ -2084,7 +2084,7 @@ class BleEpochTests(unittest.TestCase):
         self.assertIn("end_epoch();", body("static void reset_connection_state(void) {"))
         self.assertIn("end_epoch();", body("static void restart_link(void) {"))  # ble_hid_select_slot
         self.assertIn("restart_link();", body("ble_hid_result_t ble_hid_select_slot(int slot) {"))
-        for sig in ("ble_hid_result_t ble_hid_start_pairing(", "ble_hid_result_t ble_hid_disconnect(void) {",
+        for sig in ("ble_hid_result_t ble_hid_start_pairing_ex(", "ble_hid_result_t ble_hid_disconnect(void) {",
                     "ble_hid_result_t ble_hid_forget_slot(int slot) {"):
             self.assertIn("end_epoch();", body(sig), sig)
         # Every gap_disconnect() of a possibly verified link ends the epoch first.
@@ -2509,8 +2509,8 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
         src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
-        self.assertIn("#define HID_FW_VERSION_BCD 0x0800", src)
-        self.assertIn('#define HID_FW_VERSION_STRING "0.8.0"', src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0900", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.9.0"', src)
         self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
         v1 = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_v1_t;", 1)[0]
         self.assertEqual(v1, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"
@@ -2519,7 +2519,8 @@ class HidDescriptorTests(unittest.TestCase):
                              "    slot_rec_t slots[SLOT_STORE_V1_SLOT_COUNT];\n    uint32_t crc32;\n")
         v2 = src.split("} slot_store_v1_t;\n\ntypedef struct {", 1)[1].split("} slot_store_t;", 1)[0]
         self.assertEqual(v2, "\n    uint32_t magic;\n    uint16_t version;\n    uint16_t length;\n"
-                             "    uint8_t active_slot;\n    uint8_t led_mode;\n    uint8_t reserved[2];\n"
+                             "    uint8_t active_slot;\n    uint8_t led_mode;\n"
+                             "    uint16_t slot_standard_mask; // bit N = 1 -> standard (iOS-safe, no gamepad); 0 -> full (pre-0.9.0 v2 reserved=0 stays full)\n"
                              "    slot_rec_t slots[BLE_SLOT_COUNT];\n    uint32_t crc32;\n")
         self.assertIn("#define SLOT_STORE_MAGIC         0x534C4248u", src)
         self.assertIn("#define SLOT_STORE_V1_VERSION    1u", src)
@@ -2717,6 +2718,76 @@ class BleSlots16Tests(unittest.TestCase):
         self.assertEqual(len(body["slots"]), 16)
         self.assertEqual(body["slots"][15]["name"], slots[15]["name"])
 
+    def test_ble_profile_endpoints_and_gamepad_gating(self) -> None:
+        fw = Firmware()
+        fw.lib.t_set_ble(1)
+
+        # Standard profile blocks BLE gamepad (/gamepad/press and /batch) with 409,
+        # while USB gamepad remains unaffected.
+        fw.lib.t_set_ble_profile(0)
+        st = fw.status()
+        self.assertEqual(st["ble_profile"], "standard")
+        self.assertEqual(st["ble_cccd_mask"], 0x003E)
+        code, res = fw.post("/gamepad/press", {"buttons": 1, "transport": "ble"})
+        self.assertEqual(code, 409)
+        self.assertIn("profile", res["error"])
+        code, res = fw.post("/batch", {"transport": "ble", "steps": [{"op": "gamepad_press", "buttons": 1}]})
+        self.assertEqual(code, 409)
+        self.assertIn("profile", res["error"])
+
+        # USB gamepad still works even when BLE slot profile is 'standard'.
+        fw.lib.t_usb_enumerate()
+        code, res = fw.post("/gamepad/press", {"buttons": 1, "transport": "usb"})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "usb"))
+
+        # POST /ble/profile switches unpaired slot to 'full' (re_pair_required=False) and enables BLE gamepad.
+        code, res = fw.post("/ble/profile", {"slot": 5, "profile": "full"})
+        self.assertEqual((code, res["ok"], res["profile"], res["updated"], res["re_pair_required"]),
+                         (200, True, "full", True, False))
+        code, res = fw.post("/gamepad/press", {"buttons": 1, "transport": "ble"})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "ble"))
+
+        # Changing profile on an already-paired slot flags re_pair_required=True; idempotent change is False.
+        fw.lib.t_set_ble_paired(1)
+        code, res = fw.post("/ble/profile", {"slot": 5, "profile": "full"})
+        self.assertEqual((code, res["ok"], res["re_pair_required"]), (200, True, False))
+        code, res = fw.post("/ble/profile", {"slot": 5, "profile": "standard"})
+        self.assertEqual((code, res["ok"], res["profile"], res["re_pair_required"]), (200, True, "standard", True))
+        fw.lib.t_set_ble_paired(0)
+
+        # Changing profile while pairing is active is rejected with 409.
+        fw.lib.t_set_ble_pairing(1)
+        code, res = fw.post("/ble/profile", {"slot": 5, "profile": "full"})
+        self.assertEqual(code, 409)
+        self.assertIn("pairing", res["error"])
+        fw.lib.t_set_ble_pairing(0)
+
+        # Malformed or ambiguous slot selectors must be rejected with 400 (never fall back to name).
+        for bad_sel in ({"slot": "bad", "name": "pixel9", "profile": "full"},
+                        {"slot": 5, "name": "pixel9", "profile": "full"},
+                        {"slot": "bad", "profile": "full"}):
+            code, res = fw.post("/ble/profile", bad_sel)
+            self.assertEqual(code, 400, (bad_sel, res))
+
+        # Nested "profile" keys in unrelated objects must not be read (top-level JSON members only).
+        code, res = fw.post("/ble/pair", {"slot": 1, "metadata": {"profile": "full"}})
+        self.assertEqual((code, res["ok"], res["profile"]), (200, True, "standard"))
+        code, res = fw.post("/ble/profile", {"slot": 5, "metadata": {"profile": "full"}})
+        self.assertEqual(code, 400)
+        code, res = fw.post("/ble/pair", '{"slot": 1, "profile": "full"} garbage')
+        self.assertEqual(code, 400)
+
+        # Invalid profile is rejected with 400.
+        code, res = fw.post("/ble/profile", {"slot": 5, "profile": "turbo"})
+        self.assertEqual(code, 400)
+        code, res = fw.post("/ble/pair", {"slot": 1, "name": "iphone", "profile": "turbo"})
+        self.assertEqual(code, 400)
+
+        # POST /ble/pair defaults to 'standard' and accepts explicit 'full'.
+        code, res = fw.post("/ble/pair", {"slot": 1, "name": "iphone"})
+        self.assertEqual((code, res["ok"], res["profile"]), (200, True, "standard"))
+        code, res = fw.post("/ble/pair", {"slot": 5, "name": "pixel9", "profile": "full"})
+        self.assertEqual((code, res["ok"], res["profile"]), (200, True, "full"))
 
 
 if __name__ == "__main__":

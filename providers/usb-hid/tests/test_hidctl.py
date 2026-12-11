@@ -1719,6 +1719,9 @@ class FirmwareBleConfigTests(unittest.TestCase):
         self.assertTrue(all("ENCRYPTION_KEY_SIZE_16" in line for line in reports))
         src = (self.FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
+        # Single GATT DB keeps GATT_DATABASE_HASH constant across slots and OTA updates.
+        self.assertNotIn("att_set_db", src)
+        self.assertFalse((self.FIRMWARE / "ble_hid_standard.gatt").exists())
         self.assertIn("SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING", src)
         self.assertIn("IO_CAPABILITY_NO_INPUT_NO_OUTPUT", src)
 
@@ -1743,7 +1746,7 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.8.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.9.0"', main_c)
         self.assertEqual(hidctl.BLE_SLOT_COUNT, 16)
         btstack = (self.FIRMWARE / "btstack_config.h").read_text(encoding="utf-8")
         self.assertIn("#define MAX_NR_LE_DEVICE_DB_ENTRIES 16", btstack)
@@ -2200,6 +2203,31 @@ class DoctorM6Tests(TempWorld):
         self.assertIsNone(old_report["led_mode"])
         self.assertIsNone(old_report["led_on"])
 
+    def test_ble_profile_cli_and_cccd_doctor_diagnostic(self) -> None:
+        parser = hidctl.build_parser()
+        call = mock.Mock(return_value={"ok": True})
+        hidctl.dispatch(parser.parse_args(["ble", "pair", "5", "--name", "pixel9", "--profile", "full"]), call)
+        call.assert_called_with("POST", "/ble/pair", {"slot": 5, "timeout_s": 60, "name": "pixel9", "profile": "full"})
+        hidctl.dispatch(parser.parse_args(["ble", "pair", "1", "--name", "iphone"]), call)
+        call.assert_called_with("POST", "/ble/pair", {"slot": 1, "timeout_s": 60, "name": "iphone"})
+        hidctl.dispatch(parser.parse_args(["ble", "profile", "pixel9", "full"]), call)
+        call.assert_called_with("POST", "/ble/profile", {"name": "pixel9", "profile": "full"})
+        hidctl.dispatch(parser.parse_args(["ble", "profile", "1", "standard"]), call)
+        call.assert_called_with("POST", "/ble/profile", {"slot": 1, "profile": "standard"})
+
+        # Cached-CCCD reconnects (ble_cccd_mask=0, ble_last_send_status=0) must not false-alarm;
+        # nonzero ble_last_send_status surfaces a diagnostic note.
+        notes_ok = hidctl.doctor_diagnostics({
+            "version": "0.9.0", "ble_enabled": True, "ble_connected": True,
+            "ble_cccd_mask": 0, "ble_last_send_status": 0, "ble_profile": "full",
+        })
+        self.assertEqual(notes_ok, [])
+        notes_err = hidctl.doctor_diagnostics({
+            "version": "0.9.0", "ble_enabled": True, "ble_connected": True,
+            "ble_cccd_mask": 0, "ble_last_send_status": 0x05, "ble_profile": "full",
+        })
+        self.assertTrue(any("0x05" in n for n in notes_err), notes_err)
+
 
 class M7CommandTests(unittest.TestCase):
     """touch and gamepad payloads (Pico Hands v0.6.0)."""
@@ -2394,3 +2422,32 @@ class BrandingTests(unittest.TestCase):
         self.assertIn("Pico Hands", text)
         for cmd in ("usb", "batch", "keepawake", "touch", "gamepad"):
             self.assertIn(cmd, text)
+
+    def test_ble_profile_re_pair_note_goes_to_stderr(self) -> None:
+        calls = []
+
+        def fake_call(method, path, payload=None):
+            calls.append((method, path, payload))
+            return {"ok": True, "slot": 5, "name": "pixel9", "paired": True,
+                    "profile": "full", "updated": True, "re_pair_required": True}
+
+        args = hidctl.build_parser().parse_args(["ble", "profile", "pixel9", "full"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            resp = hidctl.dispatch_ble(args, fake_call)
+        self.assertEqual(calls, [("POST", "/ble/profile", {"name": "pixel9", "profile": "full"})])
+        self.assertTrue(resp["re_pair_required"])
+        self.assertIn("cache the HID Report Map", err.getvalue())
+
+    def test_doctor_ble_send_status_and_cccd_reconnect_no_false_alarm(self) -> None:
+        # Bonded Android reconnects reuse cached TLV CCCDs (ble_cccd_mask=0) cleanly.
+        notes_ok = hidctl.doctor_diagnostics({
+            "version": "0.9.0", "ble_enabled": True, "ble_connected": True,
+            "ble_connect_count": 1, "ble_cccd_mask": 0, "ble_last_send_status": 0,
+        })
+        self.assertEqual(notes_ok, [])
+        notes_err = "\n".join(hidctl.doctor_diagnostics({
+            "version": "0.9.0", "ble_enabled": True, "ble_connected": True,
+            "ble_connect_count": 1, "ble_cccd_mask": 0, "ble_last_send_status": 0x16,
+        }))
+        self.assertIn("0x16", notes_err)

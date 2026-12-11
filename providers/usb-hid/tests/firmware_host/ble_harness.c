@@ -18,7 +18,7 @@
 uint8_t test_flash_sector[FLASH_SECTOR_SIZE];
 char __flash_binary_end;
 uint64_t test_now_us = 1000000;
-const uint8_t profile_data[1] = {0};
+const uint8_t profile_data[1] = {1};
 
 #include "ble_hid.c"
 
@@ -70,6 +70,11 @@ int flash_safe_execute(void (*func)(void *), void *param, uint32_t enter_exit_ti
 //--------------------------------------------------------------------+
 static btstack_packet_handler_t reg_hci_handler = NULL;
 static btstack_packet_handler_t reg_sm_handler = NULL;
+static btstack_packet_handler_t reg_hids_handler = NULL;
+static const uint8_t *last_att_db = NULL;
+static uint16_t last_hids_desc_len = 0;
+static uint8_t last_hids_report_count = 0;
+static int hids_init_calls = 0;
 
 static int adv_enabled = 0;
 static int adv_enable_calls = 0;
@@ -108,7 +113,8 @@ void le_device_db_info(int index, int *addr_type, bd_addr_t addr, uint8_t *irk) 
     if (addr) memcpy(addr, db_addr, 6);
 }
 void att_server_init(const uint8_t *db, att_read_callback_t read_cb, void *write_cb) {
-    (void)db; (void)read_cb; (void)write_cb;
+    (void)read_cb; (void)write_cb;
+    last_att_db = db;
 }
 uint16_t att_read_callback_handle_blob(const uint8_t *blob, uint16_t blob_size, uint16_t offset,
                                        uint8_t *buffer, uint16_t buffer_size) {
@@ -125,9 +131,12 @@ void device_information_service_server_set_pnp_id(uint8_t src, uint16_t vid, uin
 }
 void hids_device_init_with_storage(uint8_t country, const uint8_t *desc, uint16_t len, uint8_t count,
                                    hids_device_report_t *storage) {
-    (void)country; (void)desc; (void)len; (void)count; (void)storage;
+    (void)country; (void)desc; (void)storage;
+    hids_init_calls++;
+    last_hids_desc_len = len;
+    last_hids_report_count = count;
 }
-void hids_device_register_packet_handler(btstack_packet_handler_t handler) { (void)handler; }
+void hids_device_register_packet_handler(btstack_packet_handler_t handler) { reg_hids_handler = handler; }
 void hids_device_register_get_report_callback(hids_get_report_callback_t cb) { (void)cb; }
 uint8_t hids_device_request_can_send_now_event(hci_con_handle_t handle) { (void)handle; return ERROR_CODE_SUCCESS; }
 uint8_t hids_device_send_input_report_for_id(hci_con_handle_t handle, uint8_t report_id, const uint8_t *data,
@@ -258,6 +267,11 @@ void t_reset_ram_for_reboot(void) {
     con_handle = HCI_CON_HANDLE_INVALID;
     con_verified = false;
     conn_epoch = 0;
+    active_profile_full = false;
+    profile_initialized = false;
+    cccd_enabled_mask = 0;
+    last_send_status = 0;
+    hids_init_calls = 0;
     timer_count = 0;
     pairing_timer.active = false;
     pair_stale_timer.active = false;
@@ -373,3 +387,26 @@ int t_sm_jw_confirm_calls(void) { return sm_jw_confirm_calls; }
 int t_pair_stale_timer_active(void) { return pair_stale_timer.active ? 1 : 0; }
 int t_pairing_timer_active(void) { return pairing_timer.active ? 1 : 0; }
 int t_verify_timer_active(void) { return verify_timer.active ? 1 : 0; }
+
+int t_start_pairing_ex(int slot, const char *name, uint32_t timeout_s, int profile) {
+    return (int)ble_hid_start_pairing_ex(slot, name, timeout_s, (ble_hid_profile_t)profile);
+}
+int t_set_slot_profile(int slot, int profile) {
+    return (int)ble_hid_set_slot_profile(slot, (ble_hid_profile_t)profile);
+}
+const char *t_active_profile_name(void) { return ble_hid_active_profile_name(); }
+int t_has_gamepad(void) { return ble_hid_has_gamepad() ? 1 : 0; }
+int t_cccd_mask(void) { return (int)ble_hid_cccd_mask(); }
+int t_last_send_status(void) { return (int)ble_hid_last_send_status(); }
+int t_last_att_db_tag(void) { return last_att_db ? (int)last_att_db[0] : 0; }
+int t_hids_init_calls(void) { return hids_init_calls; }
+int t_last_hids_desc_len(void) { return (int)last_hids_desc_len; }
+int t_last_hids_report_count(void) { return (int)last_hids_report_count; }
+int t_send_gamepad(uint16_t buttons) { return ble_hid_send_gamepad(buttons, PH_GAMEPAD_HAT_CENTER, 0, 0, 0, 0) ? 1 : 0; }
+void t_inject_cccd_enable(uint16_t handle, uint8_t report_id, uint8_t enable) {
+    uint8_t pkt[7] = {
+        HCI_EVENT_HIDS_META, 5, HIDS_SUBEVENT_INPUT_REPORT_ENABLE,
+        (uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8), report_id, enable
+    };
+    if (reg_hids_handler) reg_hids_handler(HCI_EVENT_PACKET, 0, pkt, sizeof(pkt));
+}

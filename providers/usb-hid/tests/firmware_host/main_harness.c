@@ -150,6 +150,9 @@ static uint8_t fake_ble_held = 0;     // ble_hid.c mouse_buttons_delivered
 static bool fake_ble_touch = false;   // ble_hid.c touch_delivered
 static bool fake_ble_gamepad = false; // ble_hid.c gamepad_delivered
 static uint32_t fake_ble_connects = 2;
+static ble_hid_profile_t fake_ble_profile = BLE_HID_PROFILE_FULL;
+static uint16_t fake_ble_cccd_mask = 0x003E;
+static uint8_t fake_ble_last_send_status = 0;
 static uint8_t fake_led_mode = BLE_LED_MODE_AUTO;
 static bool fake_store_writable = true;
 static char fake_slots_json[API_RESP_BUF_SIZE] = "{\"ok\":true}";
@@ -183,12 +186,37 @@ const char *ble_hid_adv_mode_name(void) { return fake_ble ? "off" : "undirected"
 uint32_t ble_hid_last_connected_ms(void) { return 1234; }
 uint8_t ble_hid_last_disconnect_reason(void) { return 0x13; }
 uint32_t ble_hid_connect_count(void) { return fake_ble_connects; }
-bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) { (void)slot; memset(out, 0, sizeof(*out)); return true; }
+const char *ble_hid_profile_name(ble_hid_profile_t profile) {
+    return profile == BLE_HID_PROFILE_FULL ? "full" : "standard";
+}
+const char *ble_hid_active_profile_name(void) { return ble_hid_profile_name(fake_ble_profile); }
+bool ble_hid_has_gamepad(void) { return fake_ble_profile == BLE_HID_PROFILE_FULL; }
+uint16_t ble_hid_cccd_mask(void) { return fake_ble ? fake_ble_cccd_mask : 0; }
+uint8_t ble_hid_last_send_status(void) { return fake_ble_last_send_status; }
+static bool fake_ble_paired = false;
+bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out) {
+    (void)slot;
+    memset(out, 0, sizeof(*out));
+    out->paired = fake_ble_paired;
+    out->profile = fake_ble_profile;
+    return true;
+}
 int ble_hid_find_slot(const char *name) { (void)name; return -1; }
 ble_hid_result_t ble_hid_select_slot(int slot) { (void)slot; fake_epoch = 0; return BLE_HID_OK; }
 ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t t) {
+    return ble_hid_start_pairing_ex(slot, name, t, BLE_HID_PROFILE_STANDARD);
+}
+ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t t, ble_hid_profile_t profile) {
     (void)slot; (void)name; (void)t;
+    fake_ble_profile = profile;
     fake_epoch = 0;
+    return BLE_HID_OK;
+}
+ble_hid_result_t ble_hid_set_slot_profile(int slot, ble_hid_profile_t profile) {
+    (void)slot;
+    if (profile != BLE_HID_PROFILE_STANDARD && profile != BLE_HID_PROFILE_FULL) return BLE_HID_ERR_BAD_PROFILE;
+    if (fake_ble_pairing) return BLE_HID_ERR_BUSY;
+    fake_ble_profile = profile;
     return BLE_HID_OK;
 }
 ble_hid_result_t ble_hid_disconnect(void) { fake_epoch = 0; return BLE_HID_OK; }
@@ -207,6 +235,8 @@ int ble_hid_slots_json(char *buf, size_t cap) {
 const char *ble_hid_result_message(ble_hid_result_t r) {
     switch (r) {
         case BLE_HID_ERR_BAD_SLOT: return "slot out of range (0-15)";
+        case BLE_HID_ERR_BAD_PROFILE: return "profile must be 'standard' or 'full'";
+        case BLE_HID_ERR_BUSY: return "cannot change profile while slot is pairing";
         default: return "error";
     }
 }
@@ -428,6 +458,9 @@ void t_advance_ms(uint32_t ms) { test_now_us += (uint64_t)ms * 1000u; }
 void t_set_now_ms(uint32_t ms) { test_now_us = (uint64_t)ms * 1000u; }
 void t_set_wifi_connected(int c) { wifi_state = c ? WIFI_STATE_CONNECTED : WIFI_STATE_CONNECTING; }
 void t_set_ble_pairing(int p) { fake_ble_pairing = p != 0; }
+void t_set_ble_paired(int p) { fake_ble_paired = p != 0; }
+void t_set_ble_profile(int full) { fake_ble_profile = full ? BLE_HID_PROFILE_FULL : BLE_HID_PROFILE_STANDARD; }
+void t_set_ble_cccd_mask(int mask) { fake_ble_cccd_mask = (uint16_t)mask; }
 void t_set_last_hid_activity_ms(uint32_t ms) { last_hid_activity_ms = ms; }
 void t_set_slots_json(const char *s) { snprintf(fake_slots_json, sizeof(fake_slots_json), "%s", s ? s : "{}"); }
 void t_set_store_writable(int w) { fake_store_writable = w != 0; }

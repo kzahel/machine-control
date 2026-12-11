@@ -80,6 +80,7 @@ LAN_CONNECT_TIMEOUT = 2.5
 VIA_CHOICES = ("auto", "lan", "relay")
 TRANSPORT_CHOICES = ("auto", "usb", "ble")
 LED_MODES = ("auto", "off", "on")
+BLE_PROFILE_CHOICES = ("standard", "full")
 BLE_SLOT_COUNT = 16
 BLE_PAIR_TIMEOUT_DEFAULT = 60
 BLE_PAIR_TIMEOUT_MAX = 300
@@ -1462,7 +1463,8 @@ STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "usb_enabled", "rssi
                  "kbd_leds", "queue_depth", "events_sent", "uptime_ms",
                  "relay_configured", "relay_connected", "relay_state", "relay_error",
                  "ble_enabled", "ble_connected", "ble_slot", "ble_pairing", "ble_state",
-                 "ble_adv_mode", "ble_connect_count", "ble_last_connected_ms",
+                 "ble_adv_mode", "ble_profile", "ble_cccd_mask", "ble_last_send_status",
+                 "ble_connect_count", "ble_last_connected_ms",
                  "ble_last_disconnect_reason",
                  "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges",
                  "touch_down", "gamepad_active", "ota_partition_table", "ota_active_partition",
@@ -1531,6 +1533,9 @@ def doctor_diagnostics(status: dict) -> list[str]:
         if reason:
             name = HCI_REASONS.get(reason, "see Bluetooth Core error codes")
             notes.append(f"last BLE disconnect reason 0x{reason:02X}: {name}")
+        send_err = status.get("ble_last_send_status")
+        if send_err:
+            notes.append(f"last BLE HID report send failed with BTstack status 0x{int(send_err):02X}")
         if status.get("ble_connect_count") == 0 and not status.get("ble_connected"):
             notes.append("no verified BLE connection since boot")
     if status.get("touch_down"):
@@ -1767,7 +1772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scroll.add_argument("wheel", type=int)
     p_scroll.add_argument("--pan", type=int, default=0)
 
-    p_ble = sub.add_parser("ble", help="BLE host slots: slots, pair, select, disconnect, forget")
+    p_ble = sub.add_parser("ble", help="BLE host slots: slots, pair, select, profile, disconnect, forget")
     ble_sub = p_ble.add_subparsers(dest="ble_cmd", required=True)
     ble_sub.add_parser("slots", help="List the sixteen BLE host slots and the connection state")
     p_pair = ble_sub.add_parser("pair", help="Clear a slot's bond and advertise for pairing")
@@ -1776,8 +1781,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("--timeout-s", type=int, default=BLE_PAIR_TIMEOUT_DEFAULT,
                         help=f"Pairing window in seconds (1-{BLE_PAIR_TIMEOUT_MAX}, default "
                              f"{BLE_PAIR_TIMEOUT_DEFAULT})")
+    p_pair.add_argument("--profile", choices=BLE_PROFILE_CHOICES, default=None,
+                        help="BLE HID profile: standard (default, iOS-safe: kbd+mouse+consumer+touch) "
+                             "or full (adds gamepad; non-iOS hosts)")
     p_select = ble_sub.add_parser("select", help="Switch BLE output to a paired slot")
     p_select.add_argument("slot_or_name")
+    p_prof = ble_sub.add_parser("profile", help="Set a slot's BLE HID profile (standard or full); "
+                                                "paired hosts cache the report map until re-paired")
+    p_prof.add_argument("slot_or_name")
+    p_prof.add_argument("profile", choices=BLE_PROFILE_CHOICES)
     ble_sub.add_parser("disconnect", help="Drop the BLE link and stop advertising")
     p_forget = ble_sub.add_parser("forget", help="Delete a slot's bond and name")
     p_forget.add_argument("slot_or_name")
@@ -1925,9 +1937,19 @@ def dispatch_ble(args: argparse.Namespace, call: Caller) -> dict:
         payload: dict = {"slot": parse_ble_slot(args.slot), "timeout_s": args.timeout_s}
         if args.name is not None:
             payload["name"] = validate_ble_name(args.name)
+        if args.profile is not None:
+            payload["profile"] = args.profile
         return call("POST", "/ble/pair", payload)
     if sub == "select":
         return call("POST", "/ble/select", ble_slot_selector(args.slot_or_name))
+    if sub == "profile":
+        payload = ble_slot_selector(args.slot_or_name)
+        payload["profile"] = args.profile
+        resp = call("POST", "/ble/profile", payload)
+        if resp.get("re_pair_required"):
+            print("note: slot is already paired; hosts cache the HID Report Map until forgotten "
+                  "and re-paired", file=sys.stderr)
+        return resp
     if sub == "disconnect":
         return call("POST", "/ble/disconnect", {})
     if sub == "forget":

@@ -409,10 +409,11 @@ BTstack's LE Device DB (16 entries); the slot table maps each bond to its slot.
 
 | Operation | Behavior |
 | --- | --- |
-| `pair <slot> [--name N] [--timeout-s 60]` | Drops any BLE link, deletes the slot's previous bond, makes it the active slot, and advertises discoverably for 1-300 s. The first host to complete pairing is bound to the slot; pairing then ends. On timeout the dongle stops advertising (the slot is unpaired). |
-| `select <slot\|name>` | Requires a paired slot (`409 slot not paired` otherwise). Drops the current link, switches to the slot's address, and advertises for reconnection; only that slot's bonded host can complete a connection. Persists the active slot. Selecting the slot that is already connected does nothing. |
+| `pair <slot> [--name N] [--timeout-s 60] [--profile standard\|full]` | Drops any BLE link, deletes the slot's previous bond, makes it the active slot, sets its BLE HID profile (default `standard`: keyboard + mouse + consumer + touch, 249 B report map, iOS/iPadOS-safe; opt-in `full`: adds Report ID 5 gamepad, 317 B, for non-iOS hosts), and advertises discoverably for 1-300 s. The first host to complete pairing is bound to the slot; pairing then ends. On timeout the dongle stops advertising (the slot is unpaired). |
+| `profile <slot\|name> <standard\|full>` | Updates a slot's persisted BLE HID profile without clearing its bond (rejected with `409` while the slot is actively pairing). Returns `"re_pair_required": true` if the slot is already paired and the profile changed: hosts cache the HID Report Map at pairing time, so forget and re-pair on the host for a profile change to take effect. Existing pre-`0.9.0` bonds automatically retain `full` on OTA upgrade, while fresh pairings default to `standard`. Both profiles share one GATT database (`ble_hid.gatt`), keeping `GATT_DATABASE_HASH` and persisted CCCDs intact across slots and OTA updates. |
+| `select <slot\|name>` | Requires a paired slot (`409 slot not paired` otherwise). Drops the current link, switches to the slot's address and profile, and advertises for reconnection; only that slot's bonded host can complete a connection. Persists the active slot. Selecting the slot that is already connected does nothing. |
 | `disconnect` | Drops the link and stops advertising until the next `select` or `pair`. After a reboot the active slot advertises again. |
-| `forget <slot\|name>` | Deletes the slot's bond and clears its name. If it is the active slot, the link drops and advertising stops. |
+| `forget <slot\|name>` | Deletes the slot's bond, clears its name, and resets its profile to `standard`. If it is the active slot, the link drops and advertising stops. |
 
 Outside pairing mode, the dongle rejects new pairing requests and
 disconnects any connection that does not encrypt with the active slot's
@@ -587,13 +588,14 @@ bin/hidctl ota status                             # partition, staging progress,
 bin/hidctl bootsel                                # reboot into the USB bootloader for reflashing
 bin/hidctl reboot
 
-bin/hidctl ble slots                              # sixteen slots, active slot, link and pairing state
-bin/hidctl ble pair 0 --name office-tv            # advertise "Pico-HID-0" for 60 s; accept on the TV
-bin/hidctl ble pair 1 --name iphone-se --timeout-s 120
+bin/hidctl ble slots                              # sixteen slots, active slot, profiles, link and pairing state
+bin/hidctl ble pair 0 --name office-tv            # advertise "Pico-HID-0" (default 'standard' profile, iOS-safe)
+bin/hidctl ble pair 5 --name phone --profile full # opt in to 'full' profile (adds BLE gamepad; non-iOS hosts)
+bin/hidctl ble profile phone full                 # switch an existing slot between 'standard' and 'full'
 bin/hidctl ble select office-tv                   # or a slot number; works through the relay too
 bin/hidctl --transport ble consumer home          # force BLE even while USB is mounted
 bin/hidctl ble disconnect                         # drop the link and stop advertising
-bin/hidctl ble forget 1                           # delete the bond and the name
+bin/hidctl ble forget 1                           # delete the bond, name, and profile
 ```
 
 Consumer names (firmware and `hidctl` share one table; case-insensitive,

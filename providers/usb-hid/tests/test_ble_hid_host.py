@@ -78,8 +78,12 @@ def load_fresh_lib() -> ctypes.CDLL:
     copy = _lib_path.with_name(f"ble_harness_{_lib_counter}.so")
     shutil.copyfile(_lib_path, copy)
     lib = ctypes.CDLL(str(copy))
-    for name in ("t_state_name", "t_adv_mode_name", "t_slots_json_str"):
+    for name in ("t_state_name", "t_adv_mode_name", "t_slots_json_str", "t_active_profile_name"):
         getattr(lib, name).restype = ctypes.c_char_p
+    lib.t_start_pairing_ex.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int]
+    lib.t_set_slot_profile.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.t_send_gamepad.argtypes = [ctypes.c_uint16]
+    lib.t_inject_cccd_enable.argtypes = [ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint8]
     lib.t_flash_write_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.t_flash_read_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.t_flash_read_raw.restype = ctypes.c_size_t
@@ -555,6 +559,130 @@ class BlePairingStaleConnectionTests(unittest.TestCase):
         self.assertGreater(lib.t_adv_enable_calls(), adv_before)
         self.assertEqual(lib.t_last_adv_flags(), 0x05)
         self.assertEqual(lib.t_pairing_timer_active(), 1)
+
+
+class BleSlotProfileAndCccdTests(unittest.TestCase):
+    def test_standard_default_profile_and_full_opt_in_persist_across_reboot(self) -> None:
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        # Default slot 0 uses the iOS-safe standard profile (249 B map, all 7 GATT reports registered,
+        # no gamepad) while keeping the single GATT DB (profile_data = tag 1) constant across all profiles.
+        self.assertEqual(lib.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib.t_has_gamepad(), 0)
+        self.assertEqual(lib.t_last_att_db_tag(), 1)
+        self.assertEqual(lib.t_hids_init_calls(), 1)
+        self.assertEqual(lib.t_last_hids_desc_len(), 249)
+        self.assertEqual(lib.t_last_hids_report_count(), 7)
+
+        # Pair slot 5 with 'full' profile (profile=1 -> 317 B map, 7 reports, gamepad enabled;
+        # GATT DB stays tag 1 so GATT_DATABASE_HASH never changes).
+        self.assertEqual(lib.t_start_pairing_ex(5, b"pixel9", 60, 1), 0)
+        self.assertEqual(lib.t_active_profile_name().decode(), "full")
+        self.assertEqual(lib.t_has_gamepad(), 1)
+        self.assertEqual(lib.t_last_att_db_tag(), 1)
+        self.assertEqual(lib.t_hids_init_calls(), 2)
+        self.assertEqual(lib.t_last_hids_desc_len(), 317)
+        self.assertEqual(lib.t_last_hids_report_count(), 7)
+
+        # Changing the active slot's profile mid-pairing is rejected (BLE_HID_ERR_BUSY = 7).
+        self.assertEqual(lib.t_set_slot_profile(5, 0), 7)
+        self.assertEqual(lib.t_active_profile_name().decode(), "full")
+        self.assertEqual(lib.t_hids_init_calls(), 2)
+
+        # Complete pairing on slot 5 and verify gamepad send succeeds on 'full'.
+        peer = b"\xaa\xbb\xcc\xdd\xee\x05"
+        lib.t_set_le_db_identity(0, 1, peer)
+        lib.t_inject_le_connect(0x0081)
+        lib.t_inject_just_works_req(0x0081)
+        lib.t_inject_pairing_complete(0x0081, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_send_gamepad(0x0001), 1)
+
+        # CCCD telemetry tracks host notifications and clears on disconnect.
+        lib.t_inject_cccd_enable(0x0081, 1, 1)
+        lib.t_inject_cccd_enable(0x0081, 5, 1)
+        self.assertEqual(lib.t_cccd_mask(), (1 << 1) | (1 << 5))
+        lib.t_inject_cccd_enable(0x0081, 5, 0)
+        self.assertEqual(lib.t_cccd_mask(), (1 << 1))
+
+        # Persist to flash, reboot into a fresh instance, and verify slot 5 stays 'full'.
+        lib.t_task(1)
+        flash_buf = ctypes.create_string_buffer(768)
+        lib.t_flash_read_raw(flash_buf, 768)
+        lib2 = load_fresh_lib()
+        lib2.t_flash_write_raw(flash_buf.raw, 768)
+        self.assertEqual(lib2.t_init(), 1)
+        self.assertEqual(lib2.t_active_profile_name().decode(), "full")
+        self.assertEqual(lib2.t_has_gamepad(), 1)
+        self.assertGreater(lib2.t_slots_json(3072), 0)
+        slots_doc = json.loads(lib2.t_slots_json_str().decode())
+        self.assertEqual(slots_doc["profile"], "full")
+        self.assertEqual(slots_doc["slots"][5]["profile"], "full")
+        self.assertEqual(slots_doc["slots"][1]["profile"], "standard")
+
+        # Switching slot 5 to 'standard' updates report map and blocks BLE gamepad,
+        # while keeping all 7 GATT report characteristics registered (Report 5 CCCD remains valid).
+        self.assertEqual(lib2.t_set_slot_profile(5, 0), 0)
+        self.assertEqual(lib2.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib2.t_has_gamepad(), 0)
+        self.assertEqual(lib2.t_last_hids_desc_len(), 249)
+        self.assertEqual(lib2.t_last_hids_report_count(), 7)
+        # Re-setting the same profile is a no-op (no redundant HIDS re-init).
+        calls_before = lib2.t_hids_init_calls()
+        self.assertEqual(lib2.t_set_slot_profile(5, 0), 0)
+        self.assertEqual(lib2.t_hids_init_calls(), calls_before)
+
+        # Pair slot 1 (standard) and verify BLE gamepad report is refused while connected.
+        self.assertEqual(lib2.t_start_pairing_ex(1, b"iphone", 60, 0), 0)
+        lib2.t_set_le_db_identity(1, 1, b"\x11\x22\x33\x44\x55\x01")
+        lib2.t_inject_le_connect(0x0082)
+        lib2.t_inject_just_works_req(0x0082)
+        lib2.t_inject_pairing_complete(0x0082, 0)
+        self.assertEqual(lib2.t_send_gamepad(0x0001), 0)
+        lib2.t_inject_disconnect(0x0082, 0x13)
+        self.assertEqual(lib2.t_cccd_mask(), 0)
+
+        # Forgetting a 'full' slot resets its profile bit back to 'standard'.
+        self.assertEqual(lib2.t_set_slot_profile(5, 1), 0)
+        self.assertEqual(lib2.t_forget_slot(5), 0)
+        self.assertGreater(lib2.t_slots_json(3072), 0)
+        slots_after = json.loads(lib2.t_slots_json_str().decode())
+        self.assertEqual(slots_after["slots"][5]["profile"], "standard")
+
+    def test_ota_upgrade_from_v080_preserves_full_profile_for_existing_bonds(self) -> None:
+        # Simulate a v0.8.0 v2 flash sector where reserved[2] (now slot_standard_mask) was 0x0000.
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_populate_slot_for_test(5, b"pixel9", 1, 1, b"\xaa\xbb\xcc\xdd\xee\x05")
+        self.assertEqual(lib.t_set_slot_profile(5, 1), 0)
+        self.assertEqual(lib.t_select_slot(5), 0)
+        lib.t_task(1)
+        raw = bytearray(656)
+        buf = ctypes.create_string_buffer(656)
+        lib.t_flash_read_raw(buf, 656)
+        raw[:] = buf.raw
+        # Zero out bytes 10..11 (slot_standard_mask, which were reserved[2] = 0 in v0.8.0) and recompute CRC32.
+        raw[10] = 0
+        raw[11] = 0
+        crc = lib.t_crc32(bytes(raw[:652]), 652)
+        struct.pack_into("<I", raw, 652, crc)
+
+        lib2 = load_fresh_lib()
+        lib2.t_flash_write_raw(bytes(raw), len(raw))
+        self.assertEqual(lib2.t_init(), 1)
+        lib2.t_hci_working()
+        self.assertEqual(lib2.t_active_profile_name().decode(), "full")
+        self.assertEqual(lib2.t_has_gamepad(), 1)
+        self.assertEqual(lib2.t_last_hids_desc_len(), 317)
+        # A fresh pairing still defaults to 'standard' unless 'full' is requested.
+        self.assertEqual(lib2.t_start_pairing(1, b"iphone", 60), 0)
+        self.assertEqual(lib2.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib2.t_has_gamepad(), 0)
+        self.assertEqual(lib2.t_last_hids_desc_len(), 249)
 
 
 if __name__ == "__main__":

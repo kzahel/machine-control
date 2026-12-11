@@ -265,14 +265,27 @@ Bluetooth address, so only the host bonded to the selected slot can connect.
 Slot commands work over the LAN and through the relay.
 
 ```sh
-hidctl ble slots                                    # active slot, link state, names, paired flags
-hidctl ble pair 0 --name office-tv [--timeout-s 60] # clears slot 0's bond; advertises for pairing
+hidctl ble slots                                    # active slot, link state, profiles, names, paired flags
+hidctl ble pair 0 --name office-tv [--timeout-s 60] # clears slot 0's bond; default 'standard' profile (iOS-safe)
+hidctl ble pair 5 --name phone --profile full       # opt in to 'full' profile (adds BLE gamepad; non-iOS)
+hidctl ble profile phone full                       # switch an existing slot's profile (standard|full)
 hidctl ble select office-tv                         # or `select 1`; drops the link and switches
 hidctl --transport ble consumer home                # send to the BLE host even if USB is mounted
 hidctl ble disconnect                               # drop the link; stop advertising
-hidctl ble forget 1                                 # delete the bond and name
+hidctl ble forget 1                                 # delete the bond, name, and profile
 ```
 
+- **Per-slot BLE HID profiles (`v0.9.0+`):** Slots default to `standard`
+  (keyboard + mouse + consumer + touch, 249 B report map — required for fresh
+  iOS/iPadOS pairing because iOS suppresses Hardware Keyboard attachment if
+  `Usage (Game Pad)` is present in the same BLE HID service). Pass
+  `--profile full` when pairing Android/Linux/Windows/macOS hosts that need
+  BLE gamepad input (USB gamepad always works regardless of BLE profile).
+  `hidctl ble profile <slot> <standard|full>` updates the stored profile (409
+  if that slot is currently pairing) and returns `re_pair_required: true` on
+  already-paired slots because hosts cache the HID Report Map until forgotten
+  and re-paired. Existing pre-`0.9.0` bonds automatically retain `full` across
+  OTA upgrades.
 - Pairing needs one acceptance on the host: open its Bluetooth settings
   (Android/Google TV: Remotes & Accessories → Pair; Apple TV: Remotes and
   Devices → Bluetooth; iPhone/iPad/macOS: Bluetooth), choose

@@ -25,7 +25,7 @@
 #include "hid_report_desc.h"
 #include "ota.h"
 
-#define FW_VERSION "0.8.0"
+#define FW_VERSION "0.9.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -1395,23 +1395,43 @@ static bool consumer_usage_from(const char *obj, int32_t *usage, const char **er
 static int ble_error_reply(ble_hid_result_t r, char *resp_buf, size_t resp_cap) {
     int code = 400;
     if (r == BLE_HID_ERR_DISABLED) code = 503;
-    else if (r == BLE_HID_ERR_NOT_PAIRED || r == BLE_HID_ERR_NAME_IN_USE) code = 409;
+    else if (r == BLE_HID_ERR_NOT_PAIRED || r == BLE_HID_ERR_NAME_IN_USE || r == BLE_HID_ERR_BUSY) code = 409;
     snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n", ble_hid_result_message(r));
     return code;
 }
 
-// Reads {"slot": n} or {"name": "..."}; returns the slot or -1 with a reply.
+// Reads exactly one top-level selector: {"slot": n} or {"name": "..."};
+// returns the slot or -1 with a reply.
 static int ble_slot_from_body(const char *body, char *resp_buf, size_t resp_cap, int *code) {
-    int32_t slot = -1;
-    if (json_get_int(body, "slot", &slot)) {
+    if (!json_root_object(body)) {
+        *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid json\"}\n");
+        return -1;
+    }
+    const char *v_slot = json_member(body, "slot");
+    const char *v_name = json_member(body, "name");
+    if (v_slot && v_name) {
+        *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"specify either slot or name, not both\"}\n");
+        return -1;
+    }
+    if (v_slot) {
+        int32_t slot = -1;
+        if (!json_int_at(v_slot, &slot)) {
+            *code = api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid slot\"}\n");
+            return -1;
+        }
         if (slot < 0 || slot >= BLE_SLOT_COUNT) {
             *code = ble_error_reply(BLE_HID_ERR_BAD_SLOT, resp_buf, resp_cap);
             return -1;
         }
         return (int)slot;
     }
-    char name[BLE_SLOT_NAME_MAX + 1];
-    if (json_get_string(body, "name", name, sizeof(name)) && name[0]) {
+    if (v_name) {
+        char name[BLE_SLOT_NAME_MAX + 1];
+        int flags = json_string_at(v_name, name, sizeof(name));
+        if (flags < 0 || (flags & JSTR_TRUNCATED) != 0 || !name[0]) {
+            *code = ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
+            return -1;
+        }
         int found = ble_hid_find_slot(name);
         if (found < 0) {
             *code = api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"no slot with that name\"}\n");
@@ -1422,13 +1442,26 @@ static int ble_slot_from_body(const char *body, char *resp_buf, size_t resp_cap,
     return -1;
 }
 
+static bool parse_ble_profile(const char *s, ble_hid_profile_t *out) {
+    if (!s || !out) return false;
+    if (strcmp(s, "standard") == 0) {
+        *out = BLE_HID_PROFILE_STANDARD;
+        return true;
+    }
+    if (strcmp(s, "full") == 0) {
+        *out = BLE_HID_PROFILE_FULL;
+        return true;
+    }
+    return false;
+}
+
 static int ble_slot_reply(char *resp_buf, size_t resp_cap, int slot, const char *extra) {
     ble_hid_slot_info_t info;
     ble_hid_get_slot(slot, &info);
     snprintf(resp_buf, resp_cap,
-             "{\"ok\":true,\"slot\":%d,\"name\":\"%s\",\"paired\":%s,"
+             "{\"ok\":true,\"slot\":%d,\"name\":\"%s\",\"paired\":%s,\"profile\":\"%s\","
              "\"addr\":\"%02x:%02x:%02x:%02x:%02x:%02x\"%s}\n",
-             slot, info.name, info.paired ? "true" : "false",
+             slot, info.name, info.paired ? "true" : "false", ble_hid_profile_name(info.profile),
              info.local_addr[0], info.local_addr[1], info.local_addr[2],
              info.local_addr[3], info.local_addr[4], info.local_addr[5], extra ? extra : "");
     return 200;
@@ -1456,29 +1489,71 @@ static int dispatch_ble(const char *method, const char *path, const char *body,
             return api_reply(resp_buf, resp_cap, 409,
                              "{\"ok\":false,\"error\":\"BLE bond changes are blocked until OTA trial is confirmed\"}\n");
         }
+        if (!json_root_object(body)) {
+            return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid json\"}\n");
+        }
+        const char *v_slot = json_member(body, "slot");
         int32_t slot = -1;
-        if (!json_get_int(body, "slot", &slot)) {
+        if (!v_slot || !json_int_at(v_slot, &slot)) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing slot\"}\n");
         }
         if (slot < 0 || slot >= BLE_SLOT_COUNT) return ble_error_reply(BLE_HID_ERR_BAD_SLOT, resp_buf, resp_cap);
         char name[BLE_SLOT_NAME_MAX + 1] = "";
-        if (json_find_value(body, "name") && !json_get_string(body, "name", name, sizeof(name))) {
-            return ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
+        const char *v_name = json_member(body, "name");
+        if (v_name) {
+            int flags = json_string_at(v_name, name, sizeof(name));
+            if (flags < 0 || (flags & JSTR_TRUNCATED) != 0) {
+                return ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
+            }
         }
         if (strlen(name) >= BLE_SLOT_NAME_MAX) return ble_error_reply(BLE_HID_ERR_BAD_NAME, resp_buf, resp_cap);
         int32_t timeout_s = BLE_PAIR_TIMEOUT_DEFAULT_S;
-        if (json_find_value(body, "timeout_s") && !json_get_int(body, "timeout_s", &timeout_s)) {
+        const char *v_timeout = json_member(body, "timeout_s");
+        if (v_timeout && !json_int_at(v_timeout, &timeout_s)) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid timeout_s\"}\n");
         }
         if (timeout_s < 1 || timeout_s > BLE_PAIR_TIMEOUT_MAX_S) {
             return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"timeout_s must be 1-300\"}\n");
         }
-        ble_hid_result_t r = ble_hid_start_pairing((int)slot, name, (uint32_t)timeout_s);
+        ble_hid_profile_t profile = BLE_HID_PROFILE_STANDARD;
+        const char *v_profile = json_member(body, "profile");
+        if (v_profile) {
+            char prof_s[16] = "";
+            int flags = json_string_at(v_profile, prof_s, sizeof(prof_s));
+            if (flags < 0 || (flags & JSTR_TRUNCATED) != 0 || !parse_ble_profile(prof_s, &profile)) {
+                return ble_error_reply(BLE_HID_ERR_BAD_PROFILE, resp_buf, resp_cap);
+            }
+        }
+        ble_hid_result_t r = ble_hid_start_pairing_ex((int)slot, name, (uint32_t)timeout_s, profile);
         if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
         char extra[96];
         snprintf(extra, sizeof(extra), ",\"pairing\":true,\"timeout_s\":%ld,\"advertising_as\":\"" HID_BLE_NAME_PREFIX "-%ld\"",
                  (long)timeout_s, (long)slot);
         return ble_slot_reply(resp_buf, resp_cap, (int)slot, extra);
+    }
+
+    if (strcmp(path, "/ble/profile") == 0) {
+        if (ota_status()->pending_buy) {
+            return api_reply(resp_buf, resp_cap, 409,
+                             "{\"ok\":false,\"error\":\"BLE slot changes are blocked until OTA trial is confirmed\"}\n");
+        }
+        int slot = ble_slot_from_body(body, resp_buf, resp_cap, &code);
+        if (slot < 0) return code;
+        const char *v_profile = json_member(body, "profile");
+        char prof_s[16] = "";
+        ble_hid_profile_t profile = BLE_HID_PROFILE_STANDARD;
+        int flags = v_profile ? json_string_at(v_profile, prof_s, sizeof(prof_s)) : -1;
+        if (flags < 0 || (flags & JSTR_TRUNCATED) != 0 || !parse_ble_profile(prof_s, &profile)) {
+            return ble_error_reply(BLE_HID_ERR_BAD_PROFILE, resp_buf, resp_cap);
+        }
+        ble_hid_slot_info_t before;
+        ble_hid_get_slot(slot, &before);
+        bool re_pair_required = before.paired && before.profile != profile;
+        ble_hid_result_t r = ble_hid_set_slot_profile(slot, profile);
+        if (r != BLE_HID_OK) return ble_error_reply(r, resp_buf, resp_cap);
+        return ble_slot_reply(resp_buf, resp_cap, slot,
+                              re_pair_required ? ",\"updated\":true,\"re_pair_required\":true"
+                                               : ",\"updated\":true,\"re_pair_required\":false");
     }
 
     if (strcmp(path, "/ble/select") == 0) {
@@ -2015,10 +2090,13 @@ static void batch_emit_gamepad(batch_ctx_t *b, hid_transport_t tr, const gamepad
 }
 
 // Route for a gamepad step: pinned to the transport holding a non-neutral
-// state.
+// state. BLE requires the active slot's profile to include Gamepad ('full').
 static bool batch_gamepad_transport(batch_ctx_t *b, const char *step, hid_transport_t *out) {
     const bool held = !gamepad_is_neutral(&b->gp);
     if (!batch_transport_ex(b, step, false, held ? &b->gp_tr : NULL, "gamepad state", out)) return false;
+    if (*out == HID_TRANSPORT_BLE && !ble_hid_has_gamepad()) {
+        return batch_fail(b, 409, "ble slot profile does not include gamepad (pair or set profile 'full')");
+    }
     b->gp_tr = (uint8_t)*out;
     return true;
 }
@@ -2634,7 +2712,8 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  "\"ble_enabled\":%s,\"ble_connected\":%s,\"ble_slot\":%d,"
                  "\"ble_pairing\":%s,\"ble_state\":\"%s\",\"ble_adv_mode\":\"%s\","
                  "\"ble_last_connected_ms\":%lu,\"ble_last_disconnect_reason\":%u,"
-                 "\"ble_connect_count\":%lu,\"usb_enabled\":%s,"
+                 "\"ble_connect_count\":%lu,\"ble_profile\":\"%s\","
+                 "\"ble_cccd_mask\":%u,\"ble_last_send_status\":%u,\"usb_enabled\":%s,"
                  "\"keepawake_enabled\":%s,\"keepawake_interval_s\":%u,"
                  "\"keepawake_transport\":\"%s\",\"keepawake_nudges\":%lu,"
                  "\"touch_down\":%s,\"gamepad_active\":%s,"
@@ -2663,6 +2742,9 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  (unsigned long)ble_hid_last_connected_ms(),
                  (unsigned)ble_hid_last_disconnect_reason(),
                  (unsigned long)ble_hid_connect_count(),
+                 ble_hid_active_profile_name(),
+                 (unsigned)ble_hid_cccd_mask(),
+                 (unsigned)ble_hid_last_send_status(),
                  usb_enabled ? "true" : "false",
                  keepawake_enabled ? "true" : "false",
                  (unsigned)keepawake_interval_s,

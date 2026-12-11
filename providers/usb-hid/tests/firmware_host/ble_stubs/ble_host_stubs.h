@@ -91,6 +91,7 @@ typedef uint8_t hid_report_type_t;
 #define GAP_SUBEVENT_LE_CONNECTION_COMPLETE 0x01u
 #define HIDS_SUBEVENT_CAN_SEND_NOW          0x01u
 #define HIDS_SUBEVENT_SET_REPORT            0x02u
+#define HIDS_SUBEVENT_INPUT_REPORT_ENABLE   0x05u
 
 #define SM_EVENT_JUST_WORKS_REQUEST         0xD0u
 #define SM_EVENT_NUMERIC_COMPARISON_REQUEST 0xD4u
@@ -214,6 +215,11 @@ static inline uint8_t hci_event_hids_meta_get_subevent_code(const uint8_t *p) { 
 static inline hci_con_handle_t hids_subevent_can_send_now_get_con_handle(const uint8_t *p) {
     return (hci_con_handle_t)(p[3] | (p[4] << 8));
 }
+static inline hci_con_handle_t hids_subevent_input_report_enable_get_con_handle(const uint8_t *p) {
+    return (hci_con_handle_t)(p[3] | (p[4] << 8));
+}
+static inline uint8_t hids_subevent_input_report_enable_get_report_id(const uint8_t *p) { return p[5]; }
+static inline uint8_t hids_subevent_input_report_enable_get_enable(const uint8_t *p) { return p[6]; }
 static inline uint8_t hids_subevent_set_report_get_report_id(const uint8_t *p) { return p[3]; }
 static inline uint8_t hids_subevent_set_report_get_report_type(const uint8_t *p) { return p[4]; }
 static inline uint8_t hids_subevent_set_report_get_report_length(const uint8_t *p) { return p[5]; }

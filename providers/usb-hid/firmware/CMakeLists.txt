@@ -49,8 +49,10 @@ target_link_libraries(pico_wireless_hid
     tinyusb_device
 )
 
-# GATT database. The profile is compiled under a distinct name (ble_hid_db.h)
-# so the generated header does not shadow the ble_hid.h API header.
+# Single GATT database (compiled under ble_hid_db.h so it does not shadow the
+# ble_hid.h API header). Per-slot 'standard' vs 'full' profiles adjust only the
+# HIDS Report Map prefix length (249 B vs 317 B), keeping GATT_DATABASE_HASH
+# constant across slots and OTA updates.
 configure_file(${CMAKE_CURRENT_LIST_DIR}/ble_hid.gatt
                ${CMAKE_CURRENT_BINARY_DIR}/gatt/ble_hid_db.gatt COPYONLY)
 pico_btstack_make_gatt_header(pico_wireless_hid PRIVATE

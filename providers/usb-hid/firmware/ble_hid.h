@@ -45,17 +45,25 @@ typedef enum {
 } ble_led_mode_t;
 
 typedef enum {
+    BLE_HID_PROFILE_STANDARD = 0, /* Keyboard + Mouse + Consumer + Touchscreen (iOS/iPadOS-safe) */
+    BLE_HID_PROFILE_FULL = 1,     /* Standard + Gamepad (Report ID 5; Android/Windows/Linux/macOS) */
+} ble_hid_profile_t;
+
+typedef enum {
     BLE_HID_OK = 0,
     BLE_HID_ERR_DISABLED,      /* BLE not initialised (CYW43 init failed) */
     BLE_HID_ERR_BAD_SLOT,
     BLE_HID_ERR_BAD_NAME,
     BLE_HID_ERR_NOT_PAIRED,    /* select of a slot with no bonded host */
     BLE_HID_ERR_NAME_IN_USE,   /* another slot already has this name */
+    BLE_HID_ERR_BAD_PROFILE,   /* profile not standard|full */
+    BLE_HID_ERR_BUSY,          /* cannot change profile while slot is pairing */
 } ble_hid_result_t;
 
 typedef struct {
     char name[BLE_SLOT_NAME_MAX];
     bool paired;
+    ble_hid_profile_t profile;
     uint8_t peer_addr_type;
     uint8_t peer_addr[6];
     uint8_t local_addr[6];     /* this slot's Random Static address (MSB first) */
@@ -112,6 +120,15 @@ uint32_t ble_hid_last_connected_ms(void);
 uint8_t ble_hid_last_disconnect_reason(void);
 /* Verified connections (bonded reconnect or completed pairing) since boot. */
 uint32_t ble_hid_connect_count(void);
+/* Active BLE HID profile: "standard", "full", or "off" when BLE is disabled. */
+const char *ble_hid_active_profile_name(void);
+const char *ble_hid_profile_name(ble_hid_profile_t profile);
+/* True when the active GATT database includes Gamepad (Report ID 5). */
+bool ble_hid_has_gamepad(void);
+/* Bitmask of HID input report IDs (bit N = Report ID N) with CCCD enabled. */
+uint16_t ble_hid_cccd_mask(void);
+/* BTstack status of the most recent input report send attempt (0 = success). */
+uint8_t ble_hid_last_send_status(void);
 
 bool ble_hid_get_slot(int slot, ble_hid_slot_info_t *out);
 /* Slot index whose name equals `name` (case-sensitive), or -1. */
@@ -121,6 +138,8 @@ ble_hid_result_t ble_hid_select_slot(int slot);
 /* name may be NULL/"" to keep the slot's current name. timeout_s is clamped
  * to 1..BLE_PAIR_TIMEOUT_MAX_S (0 selects the default). */
 ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t timeout_s);
+ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t timeout_s, ble_hid_profile_t profile);
+ble_hid_result_t ble_hid_set_slot_profile(int slot, ble_hid_profile_t profile);
 ble_hid_result_t ble_hid_disconnect(void);
 ble_hid_result_t ble_hid_forget_slot(int slot);
 
