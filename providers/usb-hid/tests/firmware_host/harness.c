@@ -131,6 +131,8 @@ static char last_path[256];
 static char last_body[16384];
 static int last_auth = -1;
 static int dispatch_count = 0;
+static char custom_resp[4096];
+static int custom_resp_code = 0;
 
 int dispatch_api_request(const char *method, const char *path, const char *body,
                          bool authenticated, char *resp_buf, size_t resp_cap) {
@@ -139,6 +141,12 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
     snprintf(last_path, sizeof(last_path), "%s", path);
     snprintf(last_body, sizeof(last_body), "%s", body);
     last_auth = authenticated ? 1 : 0;
+    if (custom_resp_code != 0) {
+        int code = custom_resp_code;
+        custom_resp_code = 0;
+        snprintf(resp_buf, resp_cap, "%s", custom_resp);
+        return code;
+    }
     if (strcmp(path, "/missing") == 0) {
         snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"not found\"}\n");
         return 404;
@@ -225,3 +233,7 @@ const char *t_last_path(void) { return last_path; }
 const char *t_last_body(void) { return last_body; }
 int t_last_auth(void) { return last_auth; }
 int t_dispatch_count(void) { return dispatch_count; }
+void t_set_custom_resp(int code, const char *body) {
+    custom_resp_code = code;
+    snprintf(custom_resp, sizeof(custom_resp), "%s", body ? body : "");
+}

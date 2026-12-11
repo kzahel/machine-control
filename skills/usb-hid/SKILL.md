@@ -1,6 +1,6 @@
 ---
 name: usb-hid
-description: Drive a target through Pico Hands, a registered wireless HID dongle (Pico 2 W keyboard, mouse, consumer-control, touchscreen and gamepad over USB, or over Bluetooth LE to up to six paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
+description: Drive a target through Pico Hands, a registered wireless HID dongle (Pico 2 W keyboard, mouse, consumer-control, touchscreen and gamepad over USB, or over Bluetooth LE to up to sixteen paired TVs/phones/computers, commanded over Wi-Fi) for bootstrap, BIOS/UEFI, OS installers, OOBE/Setup Assistant, TVs and locked-down devices. Use when no target-native controller is available or the task explicitly authorizes this outer route.
 ---
 
 # Pico Hands (wireless USB + BLE HID dongle)
@@ -15,8 +15,8 @@ with firmware 0.6.0 also as a touchscreen and a gamepad. The
 controller sends it authenticated HTTP/JSON commands over Wi-Fi, either
 directly on the LAN or through an optional relay that the dongle reaches
 with an outbound `wss://` connection. Firmware 0.4.0 and later can also send the same
-keyboard, relative mouse, and consumer input over Bluetooth LE to one of six
-paired host slots and switch slots remotely (see [BLE hosts](#ble-hosts));
+keyboard, relative mouse, and consumer input over Bluetooth LE to one of
+sixteen paired host slots (0.8.0+; six on 0.4.0–0.7.0) and switch slots remotely (see [BLE hosts](#ble-hosts));
 0.6.0 adds the touchscreen and gamepad there too.
 The client
 and firmware are in [`providers/usb-hid`](../../providers/usb-hid/README.md);
@@ -150,6 +150,7 @@ hidctl release                          # clear queue; release all keys, buttons
 hidctl batch --file steps.json          # atomic multi-step sequence (also --json '...' or stdin)
 hidctl batch --dry-run --json '[...]'   # validate and print the request; send nothing
 hidctl usb off                          # software-detach USB (host sees unplug); usb on re-attaches
+hidctl led [auto|off|on]                # query or set onboard LED mode (persisted in flash; 0.8.0+)
 hidctl keepawake on --interval-s 120    # ±1 px nudge after idle; keepawake off
 hidctl touch tap 0.5 0.5 --norm         # real touchscreen tap (0..1 with --norm, or 0..32767); 0.6.0+
 hidctl touch swipe 0.5 0.8 0.5 0.2 --norm [--duration-ms 250] [--steps 12]
@@ -256,8 +257,9 @@ Both app partitions end below the paired BLE slots and bonds.
 
 ## BLE hosts
 
-The dongle is also a BLE keyboard, relative mouse, and remote with six named
-host slots (`0`..`5`). Each slot advertises as `Pico-HID-<slot>` from its own
+The dongle is also a BLE keyboard, relative mouse, and remote with sixteen
+named host slots (`0`..`15`, firmware 0.8.0+; `0`..`5` on 0.4.0–0.7.0). Each
+slot advertises as `Pico-HID-<slot>` from its own
 Bluetooth address, so only the host bonded to the selected slot can connect.
 Slot commands work over the LAN and through the relay.
 
@@ -278,7 +280,9 @@ hidctl ble forget 1                                 # delete the bond and name
   route, to accept the prompt; the dongle cannot.
 - Any device in range can pair during the window ("Just Works"), so open it
   only when the intended host is ready, keep `--timeout-s` short, and check
-  with `ble slots` that the slot is `paired` afterwards.
+  with `ble slots` that the slot is `paired` afterwards. Firmware 0.8.0+
+  automatically drops a stale unpaired connection after 8 s during pairing
+  mode and resumes pairing advertising for the rest of the window.
 - `select` of an unpaired slot fails with 409. After `select`, wait for
   `ble_connected: true` in `status` (usually 1-3 s; a sleeping TV may need to
   wake) before sending input. Firmware 0.5.0 first sends a short directed
@@ -294,10 +298,12 @@ hidctl ble forget 1                                 # delete the bond and name
 - A host bonded under 0.5.0 may need a re-pair before touch or gamepad
   input works over BLE after updating to 0.6.0 (the report map changed).
 
-LED (useful when a human or camera can see the dongle): rapid double-blink =
-BLE pairing window open; fast blink = joining Wi-Fi; slow blink = Wi-Fi up but
-no USB or BLE host connected; solid with brief flickers = ready, input being
-sent.
+LED (useful when a human or camera can see the dongle; default `led auto`):
+rapid double-blink = BLE pairing window open; fast blink = joining Wi-Fi; slow
+blink = Wi-Fi up but no USB or BLE host connected; solid with brief flickers =
+ready, input being sent. Firmware 0.8.0+ adds `hidctl led off` (always off,
+stealth mode) and `hidctl led on` (always solid on), persisted in flash across
+reboots and OTA updates.
 
 ## Observe every effect
 

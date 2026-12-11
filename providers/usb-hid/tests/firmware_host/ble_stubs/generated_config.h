@@ -1,0 +1,1 @@
+#define HID_BLE_NAME_PREFIX "Pico-HID"

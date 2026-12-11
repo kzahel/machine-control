@@ -154,7 +154,7 @@ static inline int cyw43_arch_wifi_connect_async(const char *s, const char *p, ui
     (void)s; (void)p; (void)a;
     return -1;
 }
-static inline void cyw43_arch_gpio_put(int pin, int v) { (void)pin; (void)v; }
+void cyw43_arch_gpio_put(int pin, int v);
 static inline int cyw43_tcpip_link_status(cyw43_t *s, int itf) { (void)s; (void)itf; return 0; }
 static inline int cyw43_wifi_leave(cyw43_t *s, int itf) { (void)s; (void)itf; return 0; }
 static inline int cyw43_wifi_pm(cyw43_t *s, uint32_t pm) { (void)s; (void)pm; return 0; }

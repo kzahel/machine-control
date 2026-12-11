@@ -14,8 +14,8 @@
 
 /*
  * BLE HID-over-GATT peripheral (keyboard + relative mouse + consumer control
- * + single-touch touchscreen + gamepad) with six named host slots persisted
- * in flash.
+ * + single-touch touchscreen + gamepad) with sixteen named host slots
+ * persisted in flash (along with the onboard LED mode preference).
  *
  * Reconnect advertising for a paired slot starts with a short high-duty-cycle
  * directed burst (ADV_DIRECT_IND) to the bonded host, then falls back to
@@ -32,10 +32,17 @@
  * are deferred to ble_hid_task(), which must be called from the main loop.
  */
 
-#define BLE_SLOT_COUNT 6
+#define BLE_SLOT_COUNT 16
 #define BLE_SLOT_NAME_MAX 32 /* including the terminating NUL */
 #define BLE_PAIR_TIMEOUT_DEFAULT_S 60
 #define BLE_PAIR_TIMEOUT_MAX_S 300
+#define BLE_PAIR_STALE_CONN_TIMEOUT_MS 8000u
+
+typedef enum {
+    BLE_LED_MODE_AUTO = 0,
+    BLE_LED_MODE_OFF = 1,
+    BLE_LED_MODE_ON = 2,
+} ble_led_mode_t;
 
 typedef enum {
     BLE_HID_OK = 0,
@@ -137,6 +144,13 @@ bool ble_hid_gamepad_active(void);
 
 /* Keyboard LED state last written by the BLE host (0 when none). */
 uint8_t ble_hid_kbd_leds(void);
+
+/* Onboard LED mode preference (ble_led_mode_t), persisted in the slot store
+ * flash sector at SLOT_STORE_OFFSET alongside the BLE host slots. Setting a
+ * new mode marks the store dirty so ble_hid_task() persists it on the main
+ * loop even when no BLE peer is connected. */
+uint8_t ble_hid_get_led_mode(void);
+bool ble_hid_set_led_mode(uint8_t mode);
 
 /* Writes a JSON object for GET /ble/slots (no trailing newline). Returns the
  * number of characters written, or a negative value if it did not fit. */

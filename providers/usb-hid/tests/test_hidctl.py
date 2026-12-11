@@ -596,12 +596,14 @@ class BleCommandTests(unittest.TestCase):
                          [("POST", "/ble/pair", {"slot": 0, "timeout_s": 60})])
         self.assertEqual(self.run_cmd("ble", "pair", "5", "--name", "office-tv", "--timeout-s", "120"),
                          [("POST", "/ble/pair", {"slot": 5, "timeout_s": 120, "name": "office-tv"})])
+        self.assertEqual(self.run_cmd("ble", "pair", "15", "--name", "slot-fifteen"),
+                         [("POST", "/ble/pair", {"slot": 15, "timeout_s": 60, "name": "slot-fifteen"})])
         self.assertEqual(self.run_cmd("ble", "pair", "2", "--name", "Living Room.TV_2")[0][2]["name"],
                          "Living Room.TV_2")
 
     def test_pair_validation(self) -> None:
         bad = (
-            ("ble", "pair", "6"),
+            ("ble", "pair", "16"),
             ("ble", "pair", "-1"),
             ("ble", "pair", "tv"),
             ("ble", "pair", "0", "--timeout-s", "0"),
@@ -618,15 +620,17 @@ class BleCommandTests(unittest.TestCase):
 
     def test_select_by_slot_or_name(self) -> None:
         self.assertEqual(self.run_cmd("ble", "select", "3"), [("POST", "/ble/select", {"slot": 3})])
+        self.assertEqual(self.run_cmd("ble", "select", "15"), [("POST", "/ble/select", {"slot": 15})])
         self.assertEqual(self.run_cmd("ble", "select", "office-tv"),
                          [("POST", "/ble/select", {"name": "office-tv"})])
-        for value in ("6", "-2", "no/slash", "x" * 32):
+        for value in ("16", "-2", "no/slash", "x" * 32):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.run_cmd("ble", "select", value)
 
     def test_disconnect_and_forget(self) -> None:
         self.assertEqual(self.run_cmd("ble", "disconnect"), [("POST", "/ble/disconnect", {})])
         self.assertEqual(self.run_cmd("ble", "forget", "1"), [("POST", "/ble/forget", {"slot": 1})])
+        self.assertEqual(self.run_cmd("ble", "forget", "15"), [("POST", "/ble/forget", {"slot": 15})])
         self.assertEqual(self.run_cmd("ble", "forget", "iphone-se"),
                          [("POST", "/ble/forget", {"name": "iphone-se"})])
 
@@ -1369,7 +1373,7 @@ class BleEndToEndTests(TempWorld):
 
     def test_client_side_validation_sends_nothing(self) -> None:
         lan = self.server()
-        for argv in (("ble", "pair", "9"), ("ble", "select", "bad/name"),
+        for argv in (("ble", "pair", "16"), ("ble", "select", "bad/name"),
                      ("--transport", "ble", "abs", "1", "1")):
             with self.subTest(argv=argv):
                 rc, out, err = self.run_cli(*self.lan_args(lan), *argv)
@@ -1630,7 +1634,11 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.7.0"', main_c)
+        self.assertIn('#define FW_VERSION "0.8.0"', main_c)
+        self.assertEqual(hidctl.BLE_SLOT_COUNT, 16)
+        btstack = (self.FIRMWARE / "btstack_config.h").read_text(encoding="utf-8")
+        self.assertIn("#define MAX_NR_LE_DEVICE_DB_ENTRIES 16", btstack)
+        self.assertIn("#define NVM_NUM_DEVICE_DB_ENTRIES 16", btstack)
         self.assertIn('{\\"ok\\":false,\\"error\\":\\"absolute mouse requires usb transport\\"}', main_c)
 
 
@@ -1652,6 +1660,13 @@ class M6CommandTests(unittest.TestCase):
     def test_usb_on_off(self) -> None:
         self.assertEqual(self.run_cmd("usb", "off"), [("POST", "/usb/enable", {"enabled": False})])
         self.assertEqual(self.run_cmd("usb", "on"), [("POST", "/usb/enable", {"enabled": True})])
+
+    def test_led_query_and_set(self) -> None:
+        self.assertEqual(self.run_cmd("led"), [("GET", "/led", None)])
+        for mode in ("auto", "off", "on"):
+            self.assertEqual(self.run_cmd("led", mode), [("POST", "/led", {"mode": mode})])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hidctl.build_parser().parse_args(["led", "blink"])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             hidctl.build_parser().parse_args(["usb", "maybe"])
 
@@ -2061,6 +2076,20 @@ class DoctorM6Tests(TempWorld):
         self.assertIn("slot 4 is in pairing mode", text)
         self.assertIn("MIC failure", text)
         self.assertIn("no verified BLE connection since boot", text)
+
+    def test_doctor_exposes_led_mode_and_state(self) -> None:
+        status = dict(self.M6_STATUS, version="0.8.0", led_mode="off", led_on=False)
+        call, _ = self.fake_call({"ok": True, "usb_mounted": True}, status)
+        report = hidctl.run_doctor(self.dongle(), call)
+        self.assertEqual(report["led_mode"], "off")
+        self.assertIs(report["led_on"], False)
+        self.assertEqual(report["checks"]["status"]["led_mode"], "off")
+        self.assertIs(report["checks"]["status"]["led_on"], False)
+        # Pre-0.8.0 firmware omits led_mode/led_on cleanly.
+        old_call, _ = self.fake_call({"ok": True, "usb_mounted": True}, self.M6_STATUS)
+        old_report = hidctl.run_doctor(self.dongle(), old_call)
+        self.assertIsNone(old_report["led_mode"])
+        self.assertIsNone(old_report["led_on"])
 
 
 class M7CommandTests(unittest.TestCase):

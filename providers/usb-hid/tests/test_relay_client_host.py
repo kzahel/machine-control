@@ -88,6 +88,7 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_take_out.restype = ctypes.c_size_t
     lib.t_tls_ca_len.restype = ctypes.c_size_t
     lib.t_advance_ms.argtypes = [ctypes.c_uint32]
+    lib.t_set_custom_resp.argtypes = [ctypes.c_int, ctypes.c_char_p]
     return lib
 
 
@@ -463,6 +464,34 @@ class RelayClientHostTests(unittest.TestCase):
         self.lib.t_task(0)
         self.assertEqual(self.lib.t_connected(), 0)
         self.assertNotEqual(self.h.state(), "connected")
+
+    def test_16_max_length_ble_slots_reply_fits_relay_buffer(self) -> None:
+        self.h.connect()
+        slots = [
+            {"slot": i, "name": f"slot-{i:02d}-" + ("z" * 23), "paired": True, "active": i == 15,
+             "addr": f"c{i % 10}:aa:bb:cc:dd:{i:02x}"}
+            for i in range(16)
+        ]
+        self.assertTrue(all(len(s["name"]) == 31 for s in slots))
+        payload = json.dumps({
+            "ok": True, "enabled": True, "active_slot": 15, "connected": False,
+            "pairing": True, "pairing_remaining_s": 300, "state": "advertising",
+            "error": "firmware image overlaps slot flash sector",
+            "adv_mode": "undirected", "last_connected_ms": 4294967295,
+            "last_disconnect_reason": 255, "connect_count": 4294967295, "slots": slots,
+        }, separators=(",", ":")) + "\n"
+        self.assertGreater(len(payload), 1536)
+        self.lib.t_set_custom_resp(200, payload.encode())
+        req = json.dumps({"id": "slots-16", "method": "GET", "path": "/ble/slots"}).encode()
+        self.h.feed(server_frame(0x1, req))
+        frames = parse_client_frames(self.h.take())
+        self.assertEqual(len(frames), 1)
+        fin, op, raw = frames[0]
+        self.assertEqual((fin, op), (True, 0x1))
+        reply = json.loads(raw.decode())
+        self.assertEqual((reply["id"], reply["status"]), ("slots-16", 200))
+        self.assertEqual(len(reply["body"]["slots"]), 16)
+        self.assertEqual(reply["body"]["slots"][15]["name"], slots[15]["name"])
 
 
 if __name__ == "__main__":

@@ -144,23 +144,35 @@ bool tud_hid_n_abs_mouse_report(uint8_t instance, uint8_t report_id, uint8_t but
 // Fake BLE HID and relay
 //--------------------------------------------------------------------+
 static bool fake_ble = false;
+static bool fake_ble_pairing = false;
 static bool fake_ble_deliver = true; // BTstack accepts submitted reports
 static uint8_t fake_ble_held = 0;     // ble_hid.c mouse_buttons_delivered
 static bool fake_ble_touch = false;   // ble_hid.c touch_delivered
 static bool fake_ble_gamepad = false; // ble_hid.c gamepad_delivered
 static uint32_t fake_ble_connects = 2;
+static uint8_t fake_led_mode = BLE_LED_MODE_AUTO;
+static char fake_slots_json[API_RESP_BUF_SIZE] = "{\"ok\":true}";
+static int fake_led_gpio = -1;
+static int fake_led_puts = 0;
 // ble_hid.c verified-connection epoch: new on every (re)connect, 0 while
 // down and as soon as a slot switch, pairing, disconnect or forget starts.
 static uint32_t fake_epoch_counter = 0;
 static uint32_t fake_epoch = 0;
 static void fake_new_epoch(void) { fake_epoch = ++fake_epoch_counter; }
 
+void cyw43_arch_gpio_put(int pin, int v) {
+    if (pin == CYW43_WL_GPIO_LED_PIN) {
+        fake_led_gpio = v ? 1 : 0;
+        fake_led_puts++;
+    }
+}
+
 bool ble_hid_init(void) { return true; }
 void ble_hid_task(void) {}
 bool ble_hid_enabled(void) { return true; }
 uint32_t ble_hid_connection_epoch(void) { return fake_ble ? fake_epoch : 0; }
 bool ble_hid_is_connected(void) { return ble_hid_connection_epoch() != 0; }
-bool ble_hid_is_pairing(void) { return false; }
+bool ble_hid_is_pairing(void) { return fake_ble_pairing; }
 int ble_hid_active_slot(void) { return 0; }
 const char *ble_hid_state_name(void) { return fake_ble ? "ready" : "advertising"; }
 const char *ble_hid_last_error(void) { return ""; }
@@ -179,8 +191,22 @@ ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t t) {
 ble_hid_result_t ble_hid_disconnect(void) { fake_epoch = 0; return BLE_HID_OK; }
 ble_hid_result_t ble_hid_forget_slot(int slot) { (void)slot; fake_epoch = 0; return BLE_HID_OK; }
 uint8_t ble_hid_kbd_leds(void) { return 0; }
-int ble_hid_slots_json(char *buf, size_t cap) { return snprintf(buf, cap, "{\"ok\":true}"); }
-const char *ble_hid_result_message(ble_hid_result_t r) { (void)r; return "error"; }
+uint8_t ble_hid_get_led_mode(void) { return fake_led_mode; }
+bool ble_hid_set_led_mode(uint8_t mode) {
+    if (mode > BLE_LED_MODE_ON) return false;
+    fake_led_mode = mode;
+    return true;
+}
+int ble_hid_slots_json(char *buf, size_t cap) {
+    int n = snprintf(buf, cap, "%s", fake_slots_json);
+    return (n < 0 || (size_t)n >= cap) ? -1 : n;
+}
+const char *ble_hid_result_message(ble_hid_result_t r) {
+    switch (r) {
+        case BLE_HID_ERR_BAD_SLOT: return "slot out of range (0-15)";
+        default: return "error";
+    }
+}
 
 bool ble_hid_send_keyboard(uint8_t modifiers, const uint8_t keys[6]) {
     log_report("{\"t\":\"ble\",\"kind\":\"kbd\",\"mods\":%u,\"keys\":[%u,%u,%u,%u,%u,%u]}",
@@ -221,7 +247,7 @@ bool ble_hid_gamepad_active(void) { return fake_ble && fake_ble_gamepad; }
 static int fake_alloc_fail = 0;
 static int fake_aborts = 0;
 static void *fake_last_arg = NULL;
-static char tcp_out[4096];
+static char tcp_out[8192];
 static size_t tcp_out_len = 0;
 
 void *test_http_conn_calloc(size_t size) { return fake_alloc_fail ? NULL : calloc(1, size); }
@@ -396,6 +422,14 @@ void t_run(uint32_t ms) {
     }
 }
 void t_advance_ms(uint32_t ms) { test_now_us += (uint64_t)ms * 1000u; }
+void t_set_now_ms(uint32_t ms) { test_now_us = (uint64_t)ms * 1000u; }
+void t_set_wifi_connected(int c) { wifi_state = c ? WIFI_STATE_CONNECTED : WIFI_STATE_CONNECTING; }
+void t_set_ble_pairing(int p) { fake_ble_pairing = p != 0; }
+void t_set_last_hid_activity_ms(uint32_t ms) { last_hid_activity_ms = ms; }
+void t_set_slots_json(const char *s) { snprintf(fake_slots_json, sizeof(fake_slots_json), "%s", s ? s : "{}"); }
+void t_led_task(void) { led_task(); }
+int t_led_gpio(void) { return fake_led_gpio; }
+int t_led_puts(void) { return fake_led_puts; }
 
 int t_queue_count(void) { return hid_queue_count() + (has_active_ev ? 1 : 0); }
 

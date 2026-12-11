@@ -22,9 +22,14 @@ Status:
   `POST /touch/*`, `POST /gamepad/*`, matching batch ops, and
   `hid touch` / `hid gamepad` (see
   [Touchscreen and gamepad](#touchscreen-and-gamepad)).
-- **Current** — v0.7.0 (milestone M8) implements [A/B firmware updates](#firmware-updates-over-wi-fi-or-relay)
-  over Wi-Fi and the relay. One-time USB BOOTSEL provisioning and live
-  update and rollback verification are pending. [Roadmap](ROADMAP.md)
+- **Current** — v0.7.0 (milestone M8) is hardware-verified: [A/B firmware updates](#firmware-updates-over-wi-fi-or-relay)
+  over Wi-Fi and the relay with automatic RP2350 ROM watchdog rollback.
+- **Current** — v0.8.0 (milestone M9) expands BLE host slots from 6 to 16
+  (`0`..`15`) with automatic v1→v2 flash migration preserving existing slots
+  and bonds, adds flash-persisted onboard LED control (`GET`/`POST /led`,
+  `hid led [auto|off|on]`), and auto-drops stale unpaired BLE connections
+  after 8 s during pairing mode so advertising resumes cleanly.
+  [Roadmap](ROADMAP.md)
 
 This is an **outer route**. A Raspberry Pi Pico 2 W plugs into the target's USB
 port as an ordinary keyboard, mouse, consumer-control device, touchscreen,
@@ -35,7 +40,7 @@ initial bootstrap and recovery: BIOS/UEFI setup, OS installers, macOS Setup
 Assistant, Windows OOBE, and locked-down or freshly reset devices.
 
 The same dongle can also act as a Bluetooth LE keyboard, mouse, remote,
-touchscreen, and gamepad for up to six paired hosts (TVs, phones, tablets, computers) and switch
+touchscreen, and gamepad for up to sixteen paired hosts (TVs, phones, tablets, computers) and switch
 between them remotely. BLE needs a one-time pairing acceptance on each host
 and does not work in BIOS/UEFI or installers, so USB remains the bootstrap
 route.
@@ -65,7 +70,7 @@ USB device: 6 HID interfaces, nothing else    BLE HOGP peripheral (BTstack on th
    itf 3  Consumer Control  EP 0x84              Report ID 4  Touchscreen (+ Contact Count Maximum feature)
    itf 4  Touchscreen       EP 0x85              Report ID 5  Gamepad
    itf 5  Gamepad           EP 0x86              + GAP, GATT, Battery (100 %), Device Information
-   ▼                                             6 host slots, one Random Static address each
+   ▼                                             16 host slots, one Random Static address each
 target host (any OS, firmware setup,          ▼
 installer)                                    paired TV / phone / tablet / computer
 ```
@@ -90,7 +95,7 @@ Design choices:
   `dispatch_api_request()`, so both routes run the same handlers against the
   same queue.
 - **BLE slots.** BTstack shares the CYW43439 with Wi-Fi and runs in the
-  same async context as lwIP. Each of six slots advertises from its own
+  same async context as lwIP. Each of sixteen slots advertises from its own
   deterministic Random Static address, so a host bonded to another slot
   never sees an address it knows and cannot take the link. See
   [BLE host slots](#ble-host-slots).
@@ -123,7 +128,7 @@ Files:
 | `firmware/mbedtls_config.h` | Lean Mbed TLS 3.6 configuration for the relay client |
 | `firmware/usb_descriptors.c` | Device, configuration, report, and string descriptors |
 | `firmware/hid_report_desc.h` | Touchscreen and gamepad report descriptors and report packers shared by USB and BLE |
-| `firmware/ble_hid.c`, `ble_hid.h` | BLE HOGP peripheral, six flash-persisted host slots, pairing/selection policy |
+| `firmware/ble_hid.c`, `ble_hid.h` | BLE HOGP peripheral, sixteen flash-persisted host slots, LED mode store, pairing/selection policy |
 | `firmware/ota.c`, `ota.h`, `partition_table.json` | A/B partition discovery, staged writes, and boot confirmation |
 | `firmware/ble_hid.gatt` | GATT profile (GAP, GATT, Battery, Device Information, HID); compiled to `ble_hid_db.h` |
 | `firmware/btstack_config.h` | BTstack configuration (LE peripheral, Secure Connections, CYW43 flow control) |
@@ -388,13 +393,13 @@ I/O capability ("Just Works"): the host shows a pair/connect prompt, and no
 PIN is typed. Report characteristics require an encrypted link with a
 16-byte key.
 
-**Slots.** There are six slots, `0`..`5`. Each slot stores a name (1-31 of
+**Slots.** There are sixteen slots, `0`..`15`. Each slot stores a name (1-31 of
 `A-Z a-z 0-9 space . _ -`, not all digits), whether it is paired, and the
 bonded host's identity address. Each slot advertises as
 `Pico-HID-<slot>` from its own Random Static address, derived from the
 RP2350 unique board ID and the slot index (top two bits `11`), so the
 addresses are stable across reboots and reflashing. Bonding keys live in
-BTstack's LE Device DB; the slot table maps each bond to its slot.
+BTstack's LE Device DB (16 entries); the slot table maps each bond to its slot.
 
 | Operation | Behavior |
 | --- | --- |
@@ -405,7 +410,11 @@ BTstack's LE Device DB; the slot table maps each bond to its slot.
 
 Outside pairing mode, the dongle rejects new pairing requests and
 disconnects any connection that does not encrypt with the active slot's
-bond within 10 s. After a host disconnects (for example a TV going to
+bond within 10 s. During pairing mode (v0.8.0+), if a peer connects and does
+not complete pairing within 8 s (for example a previously-bonded nearby host
+that reconnects and sits unencrypted), the dongle drops that stale link and
+resumes pairing advertising for the remainder of the pairing window. After a
+host disconnects (for example a TV going to
 standby), the dongle keeps advertising on the same slot so the host can
 reconnect.
 
@@ -438,8 +447,15 @@ bound to another slot moves it: the other slot is marked unpaired.
 | `0x3FD000`-`0x3FEFFF` | BTstack TLV flash bank (bonds), the SDK default `PICO_FLASH_BANK_STORAGE_OFFSET` |
 | `0x3FF000`-`0x3FFFFF` | Left free by the SDK for RP2350 erratum E10 |
 
-The slot table is one 256-byte record with a magic number, version, length,
-and CRC-32; a record that fails any check loads as six empty slots.
+The slot table (v2, v0.8.0+) is a 656-byte record (written across three
+256-byte flash pages, 768 bytes total) with a magic number, version, length,
+active slot, persisted LED mode (`auto`/`off`/`on`), sixteen slot entries, and
+CRC-32; a record that fails any check loads as sixteen empty slots with LED
+mode `auto`. On upgrade from v0.4.0–v0.7.0 (v1 6-slot, 256-byte record), the
+firmware automatically migrates slots `0`..`5` and `active_slot` into v2,
+leaves slots `6`..`15` empty with LED mode `auto`, preserves the deterministic
+Random Static addresses for slots `0`..`5` byte-for-byte so existing bonds
+survive OTA untouched, and writes v2 on the main loop.
 Compile-time asserts keep the sector below the TLV bank, and at boot the
 firmware refuses to write it if the image would reach it. Writes are
 deferred to the main loop and run through `flash_safe_execute()`, never
@@ -456,8 +472,9 @@ connections since boot). `GET /ble/slots` carries the same values as
 `adv_mode`, `last_connected_ms`, `last_disconnect_reason`, and
 `connect_count`.
 
-The v0.5.0 and v0.6.0 changes leave the slot table format (magic, version
-1, layout, CRC) untouched, so paired slots survive reflashing.
+The v0.5.0–v0.7.0 changes leave the v1 slot table format untouched; v0.8.0
+migrates v1→v2 automatically on first boot so existing paired slots survive
+reflashing and OTA updates intact.
 
 ## CLI (`bin/hidctl`)
 
@@ -547,6 +564,10 @@ bin/hidctl scroll -3 [--pan 2]
 bin/hidctl release                                # clear queue; release keys, buttons, consumer usage
 bin/hidctl usb off                                # software-detach USB (host sees unplug); auto -> BLE
 bin/hidctl usb on                                 # re-attach; the host re-enumerates
+bin/hidctl led                                    # query onboard LED mode (auto|off|on) and state
+bin/hidctl led off                                # stealth mode: LED always off (persisted in flash)
+bin/hidctl led on                                 # LED always solid on (persisted in flash)
+bin/hidctl led auto                               # restore status blink patterns
 bin/hidctl keepawake on --interval-s 120          # ±1 px nudge after 120 s idle; keepawake off
 bin/hidctl batch --file macro.json                # atomic sequence; also --json '...' or stdin
 bin/hidctl batch --dry-run --json '[{"op": "key", "key": "cmd+space"}]'   # print the normalized body
@@ -560,7 +581,7 @@ bin/hidctl ota status                             # partition, staging progress,
 bin/hidctl bootsel                                # reboot into the USB bootloader for reflashing
 bin/hidctl reboot
 
-bin/hidctl ble slots                              # six slots, active slot, link and pairing state
+bin/hidctl ble slots                              # sixteen slots, active slot, link and pairing state
 bin/hidctl ble pair 0 --name office-tv            # advertise "Pico-HID-0" for 60 s; accept on the TV
 bin/hidctl ble pair 1 --name iphone-se --timeout-s 120
 bin/hidctl ble select office-tv                   # or a slot number; works through the relay too
@@ -779,6 +800,7 @@ bin/machine-control --target dongle-1 hid gamepad press a
   `keepawake_nudges`; with 0.6.0, `touch_down` and `gamepad_active`.
   Firmware 0.7.0 adds `ota_partition_table`, `ota_active_partition`,
   `ota_pending_buy`, and `ota_ready`. Doctor summarizes these in `ota`.
+  Firmware 0.8.0 adds `led_mode` and `led_on`.
   `checks.health.route` says whether `lan` or `relay` answered.
 - `checks.relay`: `{"ok": true, "relay_configured": false}` without a
   relay. Otherwise `relay_configured`, `relay_url`, `device_id`,
@@ -794,7 +816,8 @@ the active BLE slot. With 0.5.0 firmware the report also has top-level
 `usb_enabled`, `keepawake` (`enabled`, `interval_s`, `transport`), and
 `ble` (`ble_state`, `ble_adv_mode`, `ble_connect_count`,
 `ble_last_connected_ms`, `ble_last_disconnect_reason`, and a
-`last_disconnect_reason_name` for common HCI codes). `diagnostics` is a list
+`last_disconnect_reason_name` for common HCI codes); with 0.8.0, `led_mode`
+and `led_on`. `diagnostics` is a list
 of plain-language notes: USB detached or not mounted, a suspended host, BLE
 pairing or advertising without a connected host and the last disconnect
 reason, keep-awake being on, a held touch contact or active gamepad, or
@@ -842,7 +865,7 @@ it. Check the effect with a separate observation route.
 | Method & path | Body | Effect |
 | --- | --- | --- |
 | `GET /health` | — | `{"ok", "hostname", "version", "usb_mounted"}`; no auth |
-| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `usb_enabled`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error`, `ble_enabled`, `ble_connected`, `ble_slot`, `ble_pairing`, `ble_state`, `ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`, `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, `keepawake_nudges`, `touch_down`, `gamepad_active`. `usb_mounted` is false while USB is software-detached |
+| `GET /status` | — | adds `uid`, `mac`, `ssid`, `ip`, `rssi`, `usb_suspended`, `usb_enabled`, `kbd_leds`, `queue_depth`, `events_sent`, `uptime_ms`, `relay_configured`, `relay_connected`, `relay_state`, `relay_error`, `ble_enabled`, `ble_connected`, `ble_slot`, `ble_pairing`, `ble_state`, `ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`, `keepawake_enabled`, `keepawake_interval_s`, `keepawake_transport`, `keepawake_nudges`, `touch_down`, `gamepad_active`, `ota_partition_table`, `ota_active_partition`, `ota_pending_buy`, `ota_ready`, `led_mode`, `led_on`. `usb_mounted` is false while USB is software-detached |
 | `POST /kbd/type` | `{"text": str ≤239, "delay_ms": 4..200 = 12}` | US-ASCII press/release per character; returns `chars`; non-ASCII skipped |
 | `POST /kbd/key` | `{"modifiers": u8, "keys": [≤6 usages], "action": "tap"\|"down"\|"up", "hold_ms": 4..2000 = 20}` | Boot keyboard report |
 | `POST /kbd/release` | `{"transport"?}` | Clears the queue (only the named transport's input with `usb`/`ble`); sends keyboard, mouse-button, and consumer (`0x0000`) releases, plus an absolute-pointer button, touch lift, and gamepad neutral where those are held; returns `usb`/`ble` booleans for where they went |
@@ -861,12 +884,14 @@ it. Check the effect with a separate observation route.
 | `POST /gamepad/press` | `{"buttons"?, "hat"?: 0..7, "hold_ms": 1..5000 = 100}` | Adds buttons/hat for `hold_ms`, then restores the state |
 | `POST /gamepad/release` | `{}` | Neutral (no buttons, hat 8, sticks 0) |
 | `POST /usb/enable` | `{"enabled": bool}` | Software attach/detach of the USB device; returns `usb_enabled` and `dropped` (queued USB events removed) |
+| `GET /led` | — | Returns `{"ok": true, "mode": "auto"\|"off"\|"on", "led_on": bool}` |
+| `POST /led` | `{"mode": "auto"\|"off"\|"on"}` | Sets and flash-persists onboard LED mode; returns `{"ok": true, "mode", "led_on"}` |
 | `POST /keepawake` | `{"enabled": bool, "interval_s"?: 5..3600, "transport"?}` | Keep-awake nudges; returns the `keepawake_*` fields |
 | `GET /ble/slots` | — | `{"ok", "enabled", "active_slot", "connected", "pairing", "pairing_remaining_s", "state", "error", "adv_mode", "last_connected_ms", "last_disconnect_reason", "connect_count", "slots": [{"slot", "name", "paired", "active", "addr"}]}`; `addr` is the slot's own BLE address, never the host's |
-| `POST /ble/pair` | `{"slot": 0..5, "name"?: str, "timeout_s": 1..300 = 60}` | Starts pairing on the slot (see [BLE host slots](#ble-host-slots)); returns the slot, `timeout_s`, and `advertising_as` |
-| `POST /ble/select` | `{"slot": 0..5}` or `{"name": str}` | Switches to a paired slot; 404 for an unknown name, 409 if unpaired |
+| `POST /ble/pair` | `{"slot": 0..15, "name"?: str, "timeout_s": 1..300 = 60}` | Starts pairing on the slot (see [BLE host slots](#ble-host-slots)); returns the slot, `timeout_s`, and `advertising_as` |
+| `POST /ble/select` | `{"slot": 0..15}` or `{"name": str}` | Switches to a paired slot; 404 for an unknown name, 409 if unpaired |
 | `POST /ble/disconnect` | `{}` | Drops the BLE link and stops advertising |
-| `POST /ble/forget` | `{"slot": 0..5}` or `{"name": str}` | Deletes the slot's bond and name |
+| `POST /ble/forget` | `{"slot": 0..15}` or `{"name": str}` | Deletes the slot's bond and name |
 | `POST /reboot/bootsel` | `{}` | Reboots into the RP2350 USB bootloader after 200 ms |
 | `POST /reboot` | `{}` | Watchdog reboot after 200 ms |
 | `GET /ota/status` | — | A/B partition discovery, trial status, expected image size and SHA-256, received and written bytes, and transfer state |
@@ -886,13 +911,20 @@ The touch and gamepad endpoints run the same validation as their batch ops
 
 ## LED patterns
 
+By default (`led auto`), the onboard green LED shows status:
+
 | Pattern | Meaning |
 | --- | --- |
 | Rapid double-blink, once per second | BLE pairing mode (takes precedence over the others) |
 | Fast blink (150 ms) | Searching for or connecting to a configured Wi-Fi network |
 | Slow blink (900 ms) | Wi-Fi connected; neither a USB host nor a BLE host is connected |
 | Solid on, 40 ms dip on input | Wi-Fi connected and a USB host or a verified BLE host connected — ready |
-| Off | BOOTSEL mode, unpowered, or firmware not running |
+| Off | BOOTSEL mode, unpowered, `led off` stealth mode, or firmware not running |
+
+With firmware 0.8.0+, `hid led off` keeps the LED always off (stealth mode,
+useful on a wall charger), `hid led on` keeps it solid on, and `hid led auto`
+restores the patterns above. The preference is stored in the slot flash sector
+and survives reboots and wireless OTA updates.
 
 ## OS quirks
 

@@ -29,7 +29,7 @@
 #define MAX_NR_HCI_CONNECTIONS 1
 #define MAX_NR_SM_LOOKUP_ENTRIES 3
 #define MAX_NR_WHITELIST_ENTRIES 4
-#define MAX_NR_LE_DEVICE_DB_ENTRIES 8
+#define MAX_NR_LE_DEVICE_DB_ENTRIES 16
 
 // Limit ACL buffers to avoid overrunning the shared CYW43 bus.
 #define MAX_NR_CONTROLLER_ACL_BUFFERS 3
@@ -42,9 +42,10 @@
 #define HCI_HOST_SCO_PACKET_LEN 120
 #define HCI_HOST_SCO_PACKET_NUM 3
 
-// LE Device DB (bonds) in the BTstack TLV flash bank. Six host slots plus
-// headroom; each host bond is keyed by the host's identity address.
-#define NVM_NUM_DEVICE_DB_ENTRIES 8
+// LE Device DB (bonds) in the BTstack TLV flash bank. Sixteen host slots;
+// each host bond is keyed by the host's identity address (16 entries x ~68 B
+// fits well within one 4 KB BTstack TLV bank).
+#define NVM_NUM_DEVICE_DB_ENTRIES 16
 #define NVM_NUM_LINK_KEYS 8
 
 // No malloc for BTstack; the static GATT DB comes from ble_hid.gatt.

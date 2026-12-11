@@ -86,6 +86,11 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_ble_directed_step.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
     lib.t_run.argtypes = [ctypes.c_uint32]
     lib.t_advance_ms.argtypes = [ctypes.c_uint32]
+    lib.t_set_now_ms.argtypes = [ctypes.c_uint32]
+    lib.t_set_wifi_connected.argtypes = [ctypes.c_int]
+    lib.t_set_ble_pairing.argtypes = [ctypes.c_int]
+    lib.t_set_last_hid_activity_ms.argtypes = [ctypes.c_uint32]
+    lib.t_set_slots_json.argtypes = [ctypes.c_char_p]
     lib.t_get_report.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     lib.t_desc.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.t_pack_touch.argtypes = [ctypes.c_int] * 5 + [ctypes.c_char_p]
@@ -858,13 +863,15 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.7.0")
+        self.assertEqual(st["version"], "0.8.0")
         self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
                            ("keepawake_enabled", False), ("keepawake_interval_s", 60),
-                           ("keepawake_transport", "auto"), ("keepawake_nudges", 0)):
+                           ("keepawake_transport", "auto"), ("keepawake_nudges", 0),
+                           ("led_mode", "auto")):
             self.assertEqual(st[key], value, key)
+        self.assertIsInstance(st["led_on"], bool)
         self.assertFalse(st["usb_mounted"])
 
     def test_unknown_path_still_404(self) -> None:
@@ -2470,18 +2477,184 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
         src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
-        self.assertIn("#define HID_FW_VERSION_BCD 0x0700", src)
-        self.assertIn('#define HID_FW_VERSION_STRING "0.7.0"', src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0800", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.8.0"', src)
         self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
-        store = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_t;", 1)[0]
-        self.assertEqual(store, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"
-                                "} slot_rec_t;\n\ntypedef struct {\n    uint32_t magic;\n    uint16_t version;\n"
-                                "    uint16_t length;\n    uint8_t active_slot;\n    uint8_t reserved[3];\n"
-                                "    slot_rec_t slots[BLE_SLOT_COUNT];\n    uint32_t crc32;\n")
-        self.assertIn("#define SLOT_STORE_MAGIC   0x534C4248u", src)
-        self.assertIn("#define SLOT_STORE_VERSION 1u", src)
-        for fn in ("ble_hid_send_touch", "ble_hid_send_gamepad", "ble_hid_touch_held", "ble_hid_gamepad_active"):
+        v1 = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_v1_t;", 1)[0]
+        self.assertEqual(v1, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"
+                             "} slot_rec_t;\n\ntypedef struct {\n    uint32_t magic;\n    uint16_t version;\n"
+                             "    uint16_t length;\n    uint8_t active_slot;\n    uint8_t reserved[3];\n"
+                             "    slot_rec_t slots[SLOT_STORE_V1_SLOT_COUNT];\n    uint32_t crc32;\n")
+        v2 = src.split("} slot_store_v1_t;\n\ntypedef struct {", 1)[1].split("} slot_store_t;", 1)[0]
+        self.assertEqual(v2, "\n    uint32_t magic;\n    uint16_t version;\n    uint16_t length;\n"
+                             "    uint8_t active_slot;\n    uint8_t led_mode;\n    uint8_t reserved[2];\n"
+                             "    slot_rec_t slots[BLE_SLOT_COUNT];\n    uint32_t crc32;\n")
+        self.assertIn("#define SLOT_STORE_MAGIC         0x534C4248u", src)
+        self.assertIn("#define SLOT_STORE_V1_VERSION    1u", src)
+        self.assertIn("#define SLOT_STORE_VERSION       2u", src)
+        for fn in ("ble_hid_send_touch", "ble_hid_send_gamepad", "ble_hid_touch_held", "ble_hid_gamepad_active",
+                   "ble_hid_get_led_mode", "ble_hid_set_led_mode"):
             self.assertIn(fn, (FIRMWARE / "ble_hid.h").read_text(encoding="utf-8"))
+
+
+class LedModeTests(unittest.TestCase):
+    def test_get_and_post_led_modes_and_status(self) -> None:
+        fw = Firmware()
+        fw.lib.t_set_wifi_connected(1)
+        fw.usb_up()
+        fw.lib.t_set_now_ms(5000)
+
+        code, res = fw.call("GET", "/led")
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "auto", "led_on": True}))
+
+        code, res = fw.post("/led", {"mode": "off"})
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "off", "led_on": False}))
+        st = fw.status()
+        self.assertEqual((st["led_mode"], st["led_on"]), ("off", False))
+
+        code, res = fw.post("/led", {"mode": "on"})
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "on", "led_on": True}))
+        code, res = fw.call("GET", "/led")
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "on", "led_on": True}))
+        st = fw.status()
+        self.assertEqual((st["led_mode"], st["led_on"]), ("on", True))
+
+        code, res = fw.post("/led", {"mode": "auto"})
+        self.assertEqual((code, res), (200, {"ok": True, "mode": "auto", "led_on": True}))
+
+    def test_led_requires_authentication(self) -> None:
+        fw = Firmware()
+        for method, body in (("GET", b""), ("POST", b'{"mode":"off"}')):
+            req = http_request(method, "/led", body).replace(TOKEN.encode(), b"wrong-token")
+            code, res = fw.http(req)
+            self.assertEqual((code, res["error"]), (401, "unauthorized"))
+
+    def test_post_led_strict_json_validation(self) -> None:
+        fw = Firmware()
+        for raw, err in (
+            ("", "invalid JSON"),
+            ("[]", "invalid JSON"),
+            ("{", "invalid JSON"),
+            ('{"mode":"off"} trailing', "invalid JSON"),
+            ("{}", "missing mode"),
+            ('{"mode":"blink"}', "invalid mode"),
+            ('{"mode":"auto_extra"}', "invalid mode"),
+            ('{"mode":1}', "invalid mode"),
+            ('{"mode":true}', "invalid mode"),
+            ('{"mode":"off","extra":1}', "unknown field: extra"),
+            ('{"mode":"off","mode":"on"}', "invalid JSON"),
+            ('{"mode":"off","m\\u006fde":"on"}', "invalid JSON"),
+        ):
+            with self.subTest(body=raw):
+                code, res = fw.post("/led", raw)
+                self.assertEqual(code, 400, (raw, res))
+                self.assertIn(err, res["error"])
+        # Default mode unchanged after all rejected requests.
+        self.assertEqual(fw.call("GET", "/led")[1]["mode"], "auto")
+
+    def test_led_task_auto_off_on_patterns(self) -> None:
+        fw = Firmware()
+        # Mode off: always 0 across pairing, wifi-connecting, disconnected, and ready.
+        fw.post("/led", {"mode": "off"})
+        for pairing, wifi, usb, now_ms in (
+            (1, 0, 0, 20), (0, 0, 0, 50), (0, 1, 0, 100), (0, 1, 1, 5000),
+        ):
+            fw.lib.t_set_ble_pairing(pairing)
+            fw.lib.t_set_wifi_connected(wifi)
+            if usb:
+                fw.usb_up()
+            else:
+                fw.lib.t_usb_unplug()
+            fw.lib.t_set_now_ms(now_ms)
+            fw.lib.t_led_task()
+            self.assertEqual(fw.lib.t_led_gpio(), 0)
+
+        # Mode on: always 1 even during HID activity dip and off-phases.
+        fw.post("/led", {"mode": "on"})
+        fw.lib.t_set_ble_pairing(0)
+        fw.lib.t_set_wifi_connected(1)
+        fw.usb_up()
+        fw.lib.t_set_now_ms(5010)
+        fw.lib.t_set_last_hid_activity_ms(5000)  # inside 40 ms dip window
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 1)
+        fw.lib.t_set_wifi_connected(0)
+        fw.lib.t_set_now_ms(200)  # off phase of 150 ms wifi fast blink
+        fw.lib.t_led_task()
+        self.assertEqual(fw.lib.t_led_gpio(), 1)
+
+        # Mode auto: pairing double-blink, Wi-Fi fast blink, disconnected slow blink, ready + 40 ms dip.
+        fw.post("/led", {"mode": "auto"})
+        # Pairing double-blink (on 0..79, off 80..159, on 160..239, off 240..999).
+        fw.lib.t_set_ble_pairing(1)
+        for t, expected in ((10, 1), (100, 0), (200, 1), (400, 0)):
+            fw.lib.t_set_now_ms(t)
+            fw.lib.t_led_task()
+            self.assertEqual(fw.lib.t_led_gpio(), expected, f"pairing t={t}")
+
+        # Wi-Fi connecting fast blink (150 ms).
+        fw.lib.t_set_ble_pairing(0)
+        fw.lib.t_set_wifi_connected(0)
+        for t, expected in ((0, 1), (150, 0), (300, 1)):
+            fw.lib.t_set_now_ms(t)
+            fw.lib.t_led_task()
+            self.assertEqual(fw.lib.t_led_gpio(), expected, f"wifi t={t}")
+
+        # Wi-Fi connected, no USB/BLE: slow blink (900 ms).
+        fw.lib.t_set_wifi_connected(1)
+        fw.lib.t_usb_unplug()
+        fw.lib.t_set_ble(0)
+        for t, expected in ((100, 1), (950, 0), (1850, 1)):
+            fw.lib.t_set_now_ms(t)
+            fw.lib.t_led_task()
+            self.assertEqual(fw.lib.t_led_gpio(), expected, f"idle t={t}")
+
+        # Ready (Wi-Fi + USB): solid ON with 40 ms activity dip.
+        fw.usb_up()
+        fw.lib.t_set_last_hid_activity_ms(5000)
+        for t, expected in ((5010, 0), (5039, 0), (5040, 1), (6000, 1)):
+            fw.lib.t_set_now_ms(t)
+            fw.lib.t_led_task()
+            self.assertEqual(fw.lib.t_led_gpio(), expected, f"ready t={t}")
+
+
+class BleSlots16Tests(unittest.TestCase):
+    def test_ble_endpoints_accept_slots_0_through_15_and_reject_16(self) -> None:
+        fw = Firmware()
+        for slot in (0, 6, 15):
+            code, res = fw.post("/ble/pair", {"slot": slot, "name": f"host-{slot}"})
+            self.assertEqual((code, res["ok"], res["slot"]), (200, True, slot))
+            code, res = fw.post("/ble/select", {"slot": slot})
+            self.assertEqual((code, res["ok"], res["slot"]), (200, True, slot))
+            code, res = fw.post("/ble/forget", {"slot": slot})
+            self.assertEqual((code, res["ok"], res["slot"]), (200, True, slot))
+        for bad in (-1, 16, 99):
+            for path in ("/ble/pair", "/ble/select", "/ble/forget"):
+                code, res = fw.post(path, {"slot": bad})
+                self.assertEqual(code, 400, (path, bad, res))
+                self.assertIn("0-15", res["error"])
+
+    def test_16_max_length_slots_fit_lan_http_response_without_truncation(self) -> None:
+        fw = Firmware()
+        slots = [
+            {"slot": i, "name": f"slot-{i:02d}-" + ("x" * 23), "paired": True, "active": i == 15,
+             "addr": f"c{i % 10}:11:22:33:44:{i:02x}"}
+            for i in range(16)
+        ]
+        self.assertTrue(all(len(s["name"]) == 31 for s in slots))
+        payload = json.dumps({
+            "ok": True, "enabled": True, "active_slot": 15, "connected": False,
+            "pairing": True, "pairing_remaining_s": 300, "state": "advertising",
+            "error": "firmware image overlaps slot flash sector",
+            "adv_mode": "undirected", "last_connected_ms": 4294967295,
+            "last_disconnect_reason": 255, "connect_count": 4294967295, "slots": slots,
+        }, separators=(",", ":"))
+        self.assertGreater(len(payload), 1536)  # would have overflowed pre-0.8.0 buffer
+        fw.lib.t_set_slots_json(payload.encode())
+        code, body = fw.http(http_request("GET", "/ble/slots"))
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["slots"]), 16)
+        self.assertEqual(body["slots"][15]["name"], slots[15]["name"])
 
 
 

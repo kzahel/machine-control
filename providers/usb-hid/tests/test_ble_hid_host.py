@@ -1,0 +1,415 @@
+"""Host-side tests for firmware/ble_hid.c.
+
+Compiles the real ble_hid.c with the host C compiler against ble_stubs/ and
+drives it through ctypes to verify:
+- v1 (6-slot, 256 B) -> v2 (16-slot, 656 B, 3 flash pages) migration
+  preserving active_slot, slots 0..5, and deterministic Random Static MACs
+- 16-slot JSON serialization with max-length (31-char) names fitting LAN and
+  relay response buffers (3072 B)
+- Onboard LED mode persistence across flash writes and simulated reboots
+- Stale unpaired BLE connection timeout (8000 ms) during pairing mode,
+  disconnecting the stale peer and cleanly resuming ADV_PAIRING with the
+  remaining pairing window, plus timer cancellation on pairing success,
+  normal disconnect, or pairing cancellation
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROVIDER = HERE.parent
+HARNESS = HERE / "firmware_host"
+FIRMWARE = PROVIDER / "firmware"
+CC = shutil.which(os.environ.get("CC", "cc")) or shutil.which("gcc") or shutil.which("clang")
+
+SLOT_STORE_MAGIC = 0x534C4248
+SLOT_STORE_V1_VERSION = 1
+SLOT_STORE_VERSION = 2
+SLOT_REC_SIZE = 40
+BLE_SLOT_COUNT = 16
+BLE_PAIR_STALE_CONN_TIMEOUT_MS = 8000
+
+_build_dir: tempfile.TemporaryDirectory | None = None
+_lib_path: Path | None = None
+_lib_counter = 0
+
+
+def setUpModule() -> None:
+    global _build_dir, _lib_path
+    if os.name == "nt":
+        raise unittest.SkipTest("host harness builds a POSIX shared library")
+    if CC is None:
+        raise unittest.SkipTest("no host C compiler")
+    _build_dir = tempfile.TemporaryDirectory()
+    _lib_path = Path(_build_dir.name) / "ble_harness.so"
+    cmd = [
+        CC, "-shared", "-fPIC", "-O1", "-g", "-std=gnu11", "-Wall", "-Wextra",
+        "-Wno-unused-parameter", "-Wno-unused-function",
+        f"-I{HARNESS / 'ble_stubs'}", f"-I{FIRMWARE}",
+        "-o", str(_lib_path), str(HARNESS / "ble_harness.c"),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise AssertionError(f"ble_harness build failed:\n{res.stderr}")
+    own = [line for line in res.stderr.splitlines() if re.search(r"firmware/ble_hid\.c:.*warning", line)]
+    if own:
+        raise AssertionError("ble_hid.c warnings:\n" + "\n".join(own))
+
+
+def tearDownModule() -> None:
+    if _build_dir is not None:
+        _build_dir.cleanup()
+
+
+def load_fresh_lib() -> ctypes.CDLL:
+    global _lib_counter
+    _lib_counter += 1
+    copy = _lib_path.with_name(f"ble_harness_{_lib_counter}.so")
+    shutil.copyfile(_lib_path, copy)
+    lib = ctypes.CDLL(str(copy))
+    for name in ("t_state_name", "t_adv_mode_name", "t_slots_json_str"):
+        getattr(lib, name).restype = ctypes.c_char_p
+    lib.t_flash_write_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.t_flash_read_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.t_flash_read_raw.restype = ctypes.c_size_t
+    lib.t_crc32.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.t_crc32.restype = ctypes.c_uint32
+    lib.t_flash_last_program_len.restype = ctypes.c_size_t
+    lib.t_set_uid.argtypes = [ctypes.c_char_p]
+    lib.t_advance_ms.argtypes = [ctypes.c_uint32]
+    lib.t_start_pairing.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    lib.t_select_slot.argtypes = [ctypes.c_int]
+    lib.t_forget_slot.argtypes = [ctypes.c_int]
+    lib.t_set_led_mode.argtypes = [ctypes.c_int]
+    lib.t_slots_json.argtypes = [ctypes.c_int]
+    lib.t_populate_slot_for_test.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    lib.t_set_le_db_identity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+    lib.t_inject_le_connect.argtypes = [ctypes.c_uint16]
+    lib.t_inject_disconnect.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
+    lib.t_inject_just_works_req.argtypes = [ctypes.c_uint16]
+    lib.t_inject_pairing_complete.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
+    lib.t_flash_erase_all()
+    return lib
+
+
+def fnv1a_slot_addr(uid: bytes, slot: int) -> str:
+    """Reference v1 deterministic Random Static address derivation (must stay byte-identical)."""
+    h = 0xCBF29CE484222325
+    mask = (1 << 64) - 1
+    for b in b"mc-usb-hid/ble-slot/v1" + uid:
+        h = ((h ^ b) * 0x100000001B3) & mask
+    salt = 0
+    while True:
+        x = ((h ^ (slot & 0xFF)) * 0x100000001B3) & mask
+        x = ((x ^ (salt & 0xFF)) * 0x100000001B3) & mask
+        out = bytearray((x >> (8 * i)) & 0xFF for i in range(6))
+        out[0] |= 0xC0
+        all_one = (out[0] & 0x3F) == 0x3F and all(b == 0xFF for b in out[1:])
+        all_zero = (out[0] & 0x3F) == 0 and all(b == 0x00 for b in out[1:])
+        if not all_one and not all_zero:
+            return ":".join(f"{b:02x}" for b in out)
+        salt += 1
+
+
+def build_v1_store(active_slot: int, slots: list[tuple[str, bool, int, bytes]]) -> bytes:
+    """Pack a valid v0.4.0-v0.7.0 6-slot slot_store_v1_t (256 bytes)."""
+    assert len(slots) == 6
+    buf = bytearray()
+    buf += struct.pack("<IHHBBBB", SLOT_STORE_MAGIC, SLOT_STORE_V1_VERSION, 256, active_slot, 0, 0, 0)
+    for name, paired, addr_type, peer_addr in slots:
+        raw_name = name.encode("ascii")[:31].ljust(32, b"\x00")
+        assert len(peer_addr) == 6
+        buf += raw_name + struct.pack("<BB", 1 if paired else 0, addr_type) + peer_addr
+    crc = zlib.crc32(buf) & 0xFFFFFFFF
+    buf += struct.pack("<I", crc)
+    assert len(buf) == 256
+    return bytes(buf)
+
+
+class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
+    def test_struct_and_flash_sizes(self) -> None:
+        lib = load_fresh_lib()
+        self.assertEqual(lib.t_sizeof_slot_store_v1(), 256)
+        self.assertEqual(lib.t_sizeof_slot_store_v2(), 656)
+        self.assertEqual(lib.t_slot_store_flash_size(), 768)  # 3 * FLASH_PAGE_SIZE
+
+    def test_v1_to_v2_migration_preserves_slots_and_macs(self) -> None:
+        lib = load_fresh_lib()
+        uid = bytes([0xE6, 0x61, 0x41, 0x03, 0xE7, 0x12, 0x34, 0x56])
+        lib.t_set_uid(uid)
+
+        v1_slots = [
+            ("living-room-tv", True, 0, bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x01])),
+            ("work-laptop", True, 1, bytes([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02])),
+            ("", False, 0, bytes(6)),
+            ("tablet-main", True, 0, bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x03])),
+            ("phone-test", True, 1, bytes([0x99, 0x88, 0x77, 0x66, 0x55, 0x04])),
+            ("spare-slot", False, 0, bytes(6)),
+        ]
+        v1_raw = build_v1_store(active_slot=3, slots=v1_slots)
+        lib.t_flash_write_raw(v1_raw, len(v1_raw))
+
+        self.assertEqual(lib.t_init(), 1)
+        # Migration loaded slots 0..5, set active_slot=3, led_mode=auto (0), and dirtied store.
+        self.assertEqual(lib.t_active_slot(), 3)
+        self.assertEqual(lib.t_get_led_mode(), 0)
+        self.assertEqual(lib.t_store_dirty(), 1)
+
+        n = lib.t_slots_json(3072)
+        self.assertGreater(n, 0)
+        data = json.loads(lib.t_slots_json_str().decode())
+        self.assertEqual(data["active_slot"], 3)
+        self.assertEqual(len(data["slots"]), 16)
+
+        # Slots 0..5 match v1 data AND deterministic v1 Random Static MACs byte-for-byte.
+        seen_addrs = set()
+        for i in range(6):
+            slot = data["slots"][i]
+            self.assertEqual(slot["slot"], i)
+            self.assertEqual(slot["name"], v1_slots[i][0])
+            self.assertEqual(slot["paired"], v1_slots[i][1])
+            self.assertEqual(slot["active"], i == 3)
+            self.assertEqual(slot["addr"], fnv1a_slot_addr(uid, i))
+            seen_addrs.add(slot["addr"])
+
+        # Slots 6..15 start empty/unpaired with unique deterministic Random Static MACs.
+        for i in range(6, 16):
+            slot = data["slots"][i]
+            self.assertEqual(slot["slot"], i)
+            self.assertEqual(slot["name"], "")
+            self.assertFalse(slot["paired"])
+            self.assertFalse(slot["active"])
+            self.assertEqual(slot["addr"], fnv1a_slot_addr(uid, i))
+            self.assertGreaterEqual(int(slot["addr"][:2], 16) & 0xC0, 0xC0)
+            seen_addrs.add(slot["addr"])
+        self.assertEqual(len(seen_addrs), 16)
+
+        # Main loop persists v2 across 3 flash pages (768 bytes).
+        lib.t_task()
+        self.assertEqual(lib.t_store_dirty(), 0)
+        self.assertEqual(lib.t_flash_erase_count(), 1)
+        self.assertEqual(lib.t_flash_program_count(), 1)
+        self.assertEqual(lib.t_flash_last_program_len(), 768)
+
+        # Verify persisted raw v2 header and CRC in flash.
+        flash_buf = ctypes.create_string_buffer(768)
+        lib.t_flash_read_raw(flash_buf, 768)
+        magic, ver, length, active, led_mode = struct.unpack_from("<IHHBB", flash_buf.raw, 0)
+        self.assertEqual((magic, ver, length, active, led_mode), (SLOT_STORE_MAGIC, SLOT_STORE_VERSION, 656, 3, 0))
+        stored_crc, = struct.unpack_from("<I", flash_buf.raw, 652)
+        self.assertEqual(stored_crc, zlib.crc32(flash_buf.raw[:652]) & 0xFFFFFFFF)
+
+        # Reboot reload from flash loads v2 cleanly without marking dirty or re-writing flash.
+        lib.t_reset_ram_for_reboot()
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
+        self.assertEqual(lib.t_active_slot(), 3)
+        self.assertEqual(lib.t_get_led_mode(), 0)
+        lib.t_task()
+        self.assertEqual(lib.t_flash_erase_count(), 0)
+        self.assertGreater(lib.t_slots_json(3072), 0)
+        reloaded = json.loads(lib.t_slots_json_str().decode())
+        self.assertEqual(reloaded["slots"][0]["name"], "living-room-tv")
+        self.assertTrue(reloaded["slots"][3]["paired"])
+        self.assertEqual(reloaded["slots"][3]["name"], "tablet-main")
+        self.assertEqual(lib.t_lock_depth(), 0)
+
+    def test_corrupted_v1_falls_back_to_defaults(self) -> None:
+        lib = load_fresh_lib()
+        v1_slots = [("tv", True, 0, bytes(6))] + [("", False, 0, bytes(6))] * 5
+        bad = bytearray(build_v1_store(active_slot=0, slots=v1_slots))
+        bad[20] ^= 0xFF  # break CRC
+        lib.t_flash_write_raw(bytes(bad), len(bad))
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
+        self.assertGreater(lib.t_slots_json(3072), 0)
+        data = json.loads(lib.t_slots_json_str().decode())
+        self.assertTrue(all(not s["paired"] and s["name"] == "" for s in data["slots"]))
+        self.assertEqual(lib.t_get_led_mode(), 0)
+
+    def test_16_slots_max_length_names_fit_in_3072_buffer(self) -> None:
+        lib = load_fresh_lib()
+        self.assertEqual(lib.t_init(), 1)
+        for i in range(16):
+            name = f"slot-{i:02d}-" + ("A" * 23)
+            self.assertEqual(len(name), 31)
+            lib.t_populate_slot_for_test(i, name.encode(), 1, 0, bytes([1, 2, 3, 4, 5, i]))
+        # Old 1536 buffer would fail; new 3072 buffer fits comfortably.
+        self.assertLess(lib.t_slots_json(1536), 0)
+        n = lib.t_slots_json(3072)
+        self.assertGreater(n, 1536)
+        self.assertLess(n, 3072 - 1)  # room for trailing '\n' and '\0'
+        parsed = json.loads(lib.t_slots_json_str().decode())
+        self.assertEqual(len(parsed["slots"]), 16)
+        for i in range(16):
+            self.assertEqual(parsed["slots"][i]["name"], f"slot-{i:02d}-" + ("A" * 23))
+            self.assertTrue(parsed["slots"][i]["paired"])
+
+    def test_led_mode_persists_across_reboot_when_ble_disconnected(self) -> None:
+        lib = load_fresh_lib()
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_is_connected(), 0)
+        self.assertEqual(lib.t_get_led_mode(), 0)
+
+        # Invalid modes rejected without dirtying flash.
+        self.assertEqual(lib.t_set_led_mode(3), 0)
+        self.assertEqual(lib.t_set_led_mode(255), 0)
+        self.assertEqual(lib.t_store_dirty(), 0)
+
+        # Setting off persists via ble_hid_task() even with no BLE link.
+        self.assertEqual(lib.t_set_led_mode(1), 1)
+        self.assertEqual(lib.t_store_dirty(), 1)
+        lib.t_task()
+        self.assertEqual(lib.t_flash_erase_count(), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
+
+        # Re-setting the same mode does not dirty or re-erase flash.
+        self.assertEqual(lib.t_set_led_mode(1), 1)
+        self.assertEqual(lib.t_store_dirty(), 0)
+        lib.t_task()
+        self.assertEqual(lib.t_flash_erase_count(), 1)
+
+        # Reboot reload restores led_mode == 1 ("off").
+        lib.t_reset_ram_for_reboot()
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_get_led_mode(), 1)
+
+        # Switch to "on" (2), persist, and reboot reload.
+        self.assertEqual(lib.t_set_led_mode(2), 1)
+        lib.t_task()
+        lib.t_reset_ram_for_reboot()
+        self.assertEqual(lib.t_init(), 1)
+        self.assertEqual(lib.t_get_led_mode(), 2)
+        self.assertEqual(lib.t_lock_depth(), 0)
+
+
+class BlePairingStaleConnectionTests(unittest.TestCase):
+    def boot_hci(self) -> ctypes.CDLL:
+        lib = load_fresh_lib()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+        return lib
+
+    def test_stale_unpaired_connection_auto_dropped_and_pairing_resumes(self) -> None:
+        lib = self.boot_hci()
+        self.assertEqual(lib.t_start_pairing(10, b"new-device", 60), 0)
+        self.assertEqual(lib.t_state_name().decode(), "pairing")
+        self.assertEqual(lib.t_adv_mode_name().decode(), "pairing")
+        self.assertEqual(lib.t_last_adv_flags(), 0x05)  # LE Limited Discoverable
+        self.assertEqual(lib.t_pairing_timer_active(), 1)
+        adv_before = lib.t_adv_enable_calls()
+
+        # Stale previously-bonded host connects during pairing mode and sits unencrypted.
+        lib.t_inject_le_connect(0x0041)
+        self.assertEqual(lib.t_state_name().decode(), "connected")
+        self.assertEqual(lib.t_adv_mode_name().decode(), "off")
+        self.assertEqual(lib.t_is_pairing(), 1)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+        self.assertEqual(lib.t_verify_timer_active(), 0)
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+
+        # Just before timeout (7999 ms): still connected.
+        lib.t_advance_ms(BLE_PAIR_STALE_CONN_TIMEOUT_MS - 1)
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+
+        # At 8000 ms: stale peer is automatically disconnected.
+        lib.t_advance_ms(1)
+        self.assertEqual(lib.t_disconnect_calls(), 1)
+        self.assertEqual(lib.t_last_disconnect_handle(), 0x0041)
+
+        # Disconnection completes: ADV_PAIRING resumes with remaining pairing window!
+        lib.t_inject_disconnect(0x0041, 0x16)
+        self.assertEqual(lib.t_is_pairing(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "pairing")
+        self.assertEqual(lib.t_adv_mode_name().decode(), "pairing")
+        self.assertEqual(lib.t_adv_enabled(), 1)
+        self.assertGreater(lib.t_adv_enable_calls(), adv_before)
+        self.assertEqual(lib.t_last_adv_flags(), 0x05)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_pairing_timer_active(), 1)
+
+        # Remaining pairing timeout still works (~52 s left): advance 52 s -> pairing ends.
+        lib.t_advance_ms(52000)
+        self.assertEqual(lib.t_is_pairing(), 0)
+        self.assertEqual(lib.t_state_name().decode(), "idle")
+        self.assertEqual(lib.t_adv_mode_name().decode(), "off")
+
+    def test_successful_pairing_cancels_stale_timer(self) -> None:
+        lib = self.boot_hci()
+        self.assertEqual(lib.t_start_pairing(12, b"real-host", 60), 0)
+        lib.t_inject_le_connect(0x0042)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+
+        # Real host completes Just Works pairing at +2 s.
+        lib.t_advance_ms(2000)
+        lib.t_inject_just_works_req(0x0042)
+        self.assertEqual(lib.t_sm_jw_confirm_calls(), 1)
+        lib.t_set_le_db_identity(0, 0, bytes([0xAA, 0x11, 0x22, 0x33, 0x44, 0x55]))
+        lib.t_inject_pairing_complete(0x0042, 0x00)
+
+        self.assertEqual(lib.t_is_pairing(), 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "ready")
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_pairing_timer_active(), 0)
+
+        # Advancing well past 8000 ms must NOT disconnect the verified paired host.
+        lib.t_advance_ms(20000)
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+
+    def test_normal_disconnect_and_cancel_paths_clear_stale_timer(self) -> None:
+        # 1) Peer disconnects early before 8 s -> timer cleared, ADV_PAIRING resumes.
+        lib = self.boot_hci()
+        self.assertEqual(lib.t_start_pairing(7, b"host-7", 60), 0)
+        lib.t_inject_le_connect(0x0050)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+        lib.t_advance_ms(1000)
+        lib.t_inject_disconnect(0x0050, 0x13)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_adv_mode_name().decode(), "pairing")
+        self.assertEqual(lib.t_disconnect_calls(), 0)
+
+        # 2) ble_hid_disconnect() while stale peer is connected clears timer and stops pairing.
+        lib.t_inject_le_connect(0x0051)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+        self.assertEqual(lib.t_disconnect(), 0)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_is_pairing(), 0)
+        self.assertEqual(lib.t_disconnect_calls(), 1)
+
+        # 3) Pairing window expires while a stale peer is connected -> clears timer and disconnects.
+        lib.t_inject_disconnect(0x0051, 0x16)
+        self.assertEqual(lib.t_start_pairing(8, b"host-8", 5), 0)
+        lib.t_inject_le_connect(0x0052)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+        # Pairing window (5 s) expires before stale timeout (8 s).
+        lib.t_advance_ms(5000)
+        self.assertEqual(lib.t_is_pairing(), 0)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_disconnect_calls(), 2)
+        self.assertEqual(lib.t_last_disconnect_handle(), 0x0052)
+
+        # 4) ble_hid_forget_slot() on active pairing slot clears stale timer.
+        lib.t_inject_disconnect(0x0052, 0x16)
+        self.assertEqual(lib.t_start_pairing(9, b"host-9", 60), 0)
+        lib.t_inject_le_connect(0x0053)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 1)
+        self.assertEqual(lib.t_forget_slot(9), 0)
+        self.assertEqual(lib.t_pair_stale_timer_active(), 0)
+        self.assertEqual(lib.t_is_pairing(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

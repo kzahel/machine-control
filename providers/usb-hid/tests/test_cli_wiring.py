@@ -149,7 +149,7 @@ class CliWiringTests(unittest.TestCase):
         res = self.run_cli("hid", "--help")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Pico Hands", res.stdout)
-        for cmd in ("usb", "batch", "keepawake", "touch", "gamepad"):
+        for cmd in ("usb", "led", "batch", "keepawake", "touch", "gamepad"):
             self.assertIn(cmd, res.stdout)
         res = self.run_cli("hid", "touch", "--help")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -205,6 +205,24 @@ class CliWiringTests(unittest.TestCase):
         ])
         self.assertEqual(self.server.auth, [f"Bearer {FAKE_TOKEN_A}"] * 3)
         self.assertNotIn(FAKE_TOKEN_A, res.stdout + res.stderr)
+
+    def test_led_forwarded(self) -> None:
+        base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")
+        res = self.run_cli(*base, "led")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["path"], "/led")
+        for mode in ("off", "on", "auto"):
+            res = self.run_cli(*base, "led", mode)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.server.posts, [
+            ("/led", {"mode": "off"}),
+            ("/led", {"mode": "on"}),
+            ("/led", {"mode": "auto"}),
+        ])
+        self.assertEqual(self.server.auth, [f"Bearer {FAKE_TOKEN_A}"] * 4)
+        bad = self.run_cli(*base, "led", "blink")
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(len(self.server.auth), 4)
 
     def test_batch_dry_run_and_invalid_batch_send_nothing(self) -> None:
         res = self.run_cli("hid", "batch", "--dry-run", "--json", '{"steps": [{"op": "consumer", "key": "mute"}]}')

@@ -25,7 +25,7 @@
 #include "hid_report_desc.h"
 #include "ota.h"
 
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -1134,8 +1134,8 @@ static bool check_auth_header(const char *headers) {
 //--------------------------------------------------------------------+
 // Requests carry POST /batch bodies of at least 8 KB plus headers.
 #define HTTP_REQ_BUF_SIZE 10240
-#define HTTP_RESP_BUF_SIZE 1792
-#define API_RESP_BUF_SIZE 1536
+#define HTTP_RESP_BUF_SIZE 3328
+#define API_RESP_BUF_SIZE 3072
 
 typedef struct {
     struct tcp_pcb *pcb;
@@ -2355,6 +2355,84 @@ static int handle_keepawake(const char *body, char *resp_buf, size_t resp_cap) {
 }
 
 //--------------------------------------------------------------------+
+// Onboard LED mode (GET /led, POST /led; persisted in BLE slot store)
+//--------------------------------------------------------------------+
+static const char *led_mode_name(uint8_t mode) {
+    if (mode == BLE_LED_MODE_OFF) return "off";
+    if (mode == BLE_LED_MODE_ON) return "on";
+    return "auto";
+}
+
+static bool led_mode_from_value(const char *v, uint8_t *out) {
+    char m[8];
+    int f = json_string_at(v, m, sizeof(m));
+    if (f < 0 || (f & JSTR_TRUNCATED)) return false;
+    if (strcmp(m, "auto") == 0) *out = BLE_LED_MODE_AUTO;
+    else if (strcmp(m, "off") == 0) *out = BLE_LED_MODE_OFF;
+    else if (strcmp(m, "on") == 0) *out = BLE_LED_MODE_ON;
+    else return false;
+    return true;
+}
+
+static bool led_desired_state(uint32_t now_ms) {
+    uint8_t mode = ble_hid_get_led_mode();
+    if (mode == BLE_LED_MODE_OFF) return false;
+    if (mode == BLE_LED_MODE_ON) return true;
+
+    if (ble_hid_is_pairing()) {
+        // BLE pairing mode: rapid double-blink once per second
+        uint32_t phase = now_ms % 1000;
+        return phase < 80 || (phase >= 160 && phase < 240);
+    }
+    if (wifi_state != WIFI_STATE_CONNECTED) {
+        // Fast blink while connecting / searching Wi-Fi
+        return ((now_ms / 150) % 2) == 0;
+    }
+    if (!usb_ready() && !ble_hid_is_connected()) {
+        // Slow blink: Wi-Fi connected, neither USB host nor BLE host connected
+        return ((now_ms / 900) % 2) == 0;
+    }
+    // Ready (Wi-Fi + USB or BLE): solid ON, brief dip off during HID activity
+    return (now_ms - last_hid_activity_ms) >= 40;
+}
+
+static int led_reply(char *resp_buf, size_t resp_cap) {
+    uint8_t mode = ble_hid_get_led_mode();
+    bool on = led_desired_state(to_ms_since_boot(get_absolute_time()));
+    snprintf(resp_buf, resp_cap, "{\"ok\":true,\"mode\":\"%s\",\"led_on\":%s}\n",
+             led_mode_name(mode), on ? "true" : "false");
+    return 200;
+}
+
+static int handle_led(const char *method, const char *body, char *resp_buf, size_t resp_cap) {
+    if (strcmp(method, "GET") == 0) {
+        return led_reply(resp_buf, resp_cap);
+    }
+    if (strcmp(method, "POST") != 0) {
+        return api_reply(resp_buf, resp_cap, 404, "{\"ok\":false,\"error\":\"not found\"}\n");
+    }
+    static const char *const fields[] = {"mode", NULL};
+    if (!json_root_object(body)) {
+        return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid JSON body\"}\n");
+    }
+    char bad[24];
+    if (!json_only_members(body, fields, NULL, NULL, bad, sizeof(bad))) {
+        snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"unknown field: %s\"}\n", bad);
+        return 400;
+    }
+    const char *mv = json_member(body, "mode");
+    uint8_t mode = BLE_LED_MODE_AUTO;
+    if (!mv) {
+        return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"missing mode (auto|off|on)\"}\n");
+    }
+    if (!led_mode_from_value(mv, &mode)) {
+        return api_reply(resp_buf, resp_cap, 400, "{\"ok\":false,\"error\":\"invalid mode (auto|off|on)\"}\n");
+    }
+    ble_hid_set_led_mode(mode);
+    return led_reply(resp_buf, resp_cap);
+}
+
+//--------------------------------------------------------------------+
 // POST /kbd/release
 //--------------------------------------------------------------------+
 // Queues (commit) or counts the all-released reports for transport t: the
@@ -2546,7 +2624,8 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  "\"keepawake_transport\":\"%s\",\"keepawake_nudges\":%lu,"
                  "\"touch_down\":%s,\"gamepad_active\":%s,"
                  "\"ota_partition_table\":%s,\"ota_active_partition\":%d,"
-                 "\"ota_pending_buy\":%s,\"ota_ready\":%s}\n",
+                 "\"ota_pending_buy\":%s,\"ota_ready\":%s,"
+                 "\"led_mode\":\"%s\",\"led_on\":%s}\n",
                  HID_HOSTNAME, FW_VERSION,
                  uid_str, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  wifi_connected_ssid, ip_str, (long)rssi,
@@ -2577,8 +2656,14 @@ int dispatch_api_request(const char *method, const char *path, const char *body,
                  touch_live() ? "true" : "false",
                  gamepad_live() ? "true" : "false",
                  ota->partition_table ? "true" : "false", ota->active_partition,
-                 ota->pending_buy ? "true" : "false", ota_available() ? "true" : "false");
+                 ota->pending_buy ? "true" : "false", ota_available() ? "true" : "false",
+                 led_mode_name(ble_hid_get_led_mode()),
+                 led_desired_state(to_ms_since_boot(get_absolute_time())) ? "true" : "false");
         return 200;
+    }
+
+    if (strcmp(path, "/led") == 0) {
+        return handle_led(method, body, resp_buf, resp_cap);
     }
 
     if (strncmp(path, "/ble/", 5) == 0) {
@@ -3664,29 +3749,15 @@ static void keepawake_task(void) {
     cyw43_arch_lwip_end();
 }
 
+static bool led_gpio_initialized = false;
+static bool led_gpio_state = false;
+
 static void led_task(void) {
-    static bool last_led = false;
-    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-    bool desired = false;
-
-    if (ble_hid_is_pairing()) {
-        // BLE pairing mode: rapid double-blink once per second
-        uint32_t phase = now_ms % 1000;
-        desired = phase < 80 || (phase >= 160 && phase < 240);
-    } else if (wifi_state != WIFI_STATE_CONNECTED) {
-        // Fast blink while connecting / searching Wi-Fi
-        desired = ((now_ms / 150) % 2) == 0;
-    } else if (!usb_ready() && !ble_hid_is_connected()) {
-        // Slow blink: Wi-Fi connected, neither USB host nor BLE host connected
-        desired = ((now_ms / 900) % 2) == 0;
-    } else {
-        // Ready (Wi-Fi + USB or BLE): solid ON, brief dip off during HID activity
-        desired = (now_ms - last_hid_activity_ms) >= 40;
-    }
-
-    if (desired != last_led) {
+    bool desired = led_desired_state(to_ms_since_boot(get_absolute_time()));
+    if (!led_gpio_initialized || desired != led_gpio_state) {
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, desired ? 1 : 0);
-        last_led = desired;
+        led_gpio_state = desired;
+        led_gpio_initialized = true;
     }
 }
 

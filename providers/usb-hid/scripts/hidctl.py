@@ -28,7 +28,8 @@ Transports (``--transport``): ``auto`` (firmware default) sends to USB when
 the dongle is mounted on a USB host, otherwise to the BLE host connected on
 the active slot; ``usb`` or ``ble`` force one. Absolute pointer commands
 (``abs``, ``drag``, ``click --x/--y``) exist only on USB. ``ble`` subcommands
-manage the six named BLE host slots (pair, select, disconnect, forget).
+manage the sixteen named BLE host slots (pair, select, disconnect, forget).
+``led`` queries or sets the onboard LED mode (``auto``, ``off``, ``on``).
 ``usb on|off`` attaches or software-detaches the USB HID device (``auto``
 then routes to BLE). ``batch`` sends an ordered, atomically validated
 sequence of steps in one request; ``keepawake`` enables a subtle idle nudge.
@@ -77,7 +78,8 @@ DEFAULT_RELAY_DEVICE_ID = "pico-hid-1"
 LAN_CONNECT_TIMEOUT = 2.5
 VIA_CHOICES = ("auto", "lan", "relay")
 TRANSPORT_CHOICES = ("auto", "usb", "ble")
-BLE_SLOT_COUNT = 6
+LED_MODES = ("auto", "off", "on")
+BLE_SLOT_COUNT = 16
 BLE_PAIR_TIMEOUT_DEFAULT = 60
 BLE_PAIR_TIMEOUT_MAX = 300
 # Must match the firmware: 1-31 of A-Z a-z 0-9 space . _ -, not all digits.
@@ -249,7 +251,7 @@ def parse_consumer(value: str) -> int:
 
 
 def parse_ble_slot(value: str | int) -> int:
-    """Return a BLE slot index 0..5 or raise ValueError."""
+    """Return a BLE slot index 0..15 or raise ValueError."""
     try:
         slot = int(str(value).strip(), 10)
     except ValueError:
@@ -1411,7 +1413,7 @@ STATUS_FIELDS = ("version", "usb_mounted", "usb_suspended", "usb_enabled", "rssi
                  "ble_last_disconnect_reason",
                  "keepawake_enabled", "keepawake_interval_s", "keepawake_transport", "keepawake_nudges",
                  "touch_down", "gamepad_active", "ota_partition_table", "ota_active_partition",
-                 "ota_pending_buy", "ota_ready")
+                 "ota_pending_buy", "ota_ready", "led_mode", "led_on")
 
 # Common HCI disconnect reasons (Bluetooth Core Vol 1 Part F).
 HCI_REASONS = {
@@ -1613,6 +1615,8 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         "transports": transports,
         "ble_slot": st.get("ble_slot"),
         "usb_enabled": st.get("usb_enabled"),
+        "led_mode": st.get("led_mode"),
+        "led_on": st.get("led_on"),
         "keepawake": ({"enabled": st.get("keepawake_enabled"), "interval_s": st.get("keepawake_interval_s"),
                        "transport": st.get("keepawake_transport")}
                       if "keepawake_enabled" in st else None),
@@ -1712,7 +1716,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ble = sub.add_parser("ble", help="BLE host slots: slots, pair, select, disconnect, forget")
     ble_sub = p_ble.add_subparsers(dest="ble_cmd", required=True)
-    ble_sub.add_parser("slots", help="List the six BLE host slots and the connection state")
+    ble_sub.add_parser("slots", help="List the sixteen BLE host slots and the connection state")
     p_pair = ble_sub.add_parser("pair", help="Clear a slot's bond and advertise for pairing")
     p_pair.add_argument("slot", help=f"Slot 0-{BLE_SLOT_COUNT - 1}")
     p_pair.add_argument("--name", default=None, help="Label for the host, e.g. office-tv")
@@ -1727,6 +1731,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_usb = sub.add_parser("usb", help="Attach (on) or software-detach (off) the USB HID device")
     p_usb.add_argument("state", choices=("on", "off"))
+
+    p_led = sub.add_parser("led", help="Query or set onboard LED mode (auto, off, on; persisted in flash)")
+    p_led.add_argument("mode", nargs="?", choices=LED_MODES, default=None,
+                       help="LED mode: auto (status blink), off (stealth), or on (solid); omit to query")
 
     p_batch = sub.add_parser(
         "batch", parents=[hid_parent],
@@ -1964,6 +1972,10 @@ def dispatch(args: argparse.Namespace, call: Caller) -> dict:
         return call("POST", "/mouse/scroll", _with_transport(args, {"wheel": args.wheel, "pan": args.pan}))
     if cmd == "usb":
         return call("POST", "/usb/enable", {"enabled": args.state == "on"})
+    if cmd == "led":
+        if args.mode is None:
+            return call("GET", "/led", None)
+        return call("POST", "/led", {"mode": args.mode})
     if cmd == "batch":
         body = normalize_batch(load_batch_source(args.batch_json, args.batch_file), _transport(args))
         if args.dry_run:

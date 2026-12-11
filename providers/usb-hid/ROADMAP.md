@@ -21,6 +21,7 @@ build exist; live hardware verification is tracked separately.
 | 6 | **Expanded consumer/remote keys + HID gamepad** | M6 (keys) + M7 (gamepad) | Verified (v0.5.0 keys; v0.6.0 gamepad) | Full Consumer Control usages (`power`, `sleep`, `search`, `captions`, `play_pause`, `next`, `prev`, `stop`, `menu`, `mute`, brightness) plus a standard HID Gamepad report (D-pad, 16 buttons, dual analog sticks). |
 | 7 | **GPIO hardware add-ons (IR blaster, optocoupler power/reset, LAN WoL)** | Deferred (future) | Deferred | Not scheduled for the software-only Pico Hands milestones; kept as a future hardware extension when external GPIO wiring (IR LED / optocouplers) is desired. |
 | 8 | **BLE/USB resilience, keep-awake, health telemetry, & Pico Hands branding** | M6 (v0.5.0) | Verified (v0.5.0) | Optional subtle keep-awake jiggler (`hid keepawake`), richer BLE diagnostics in `/status` + `hid doctor` (`ble_adv_mode`, `ble_last_connected_ms`, `ble_last_disconnect_reason`, `ble_connect_count`), and consistent **Pico Hands** naming across docs and CLI help. |
+| 9 | **16 BLE host slots (v1→v2 migration), LED mode API/CLI, & pairing stale-connection drop** | M9 (v0.8.0) | Implemented (v0.8.0) | Expand BLE slots from 6 to 16 (`0..15`) with automatic v1→v2 flash migration preserving slots `0..5` and bonds, flash-persisted onboard LED mode (`GET`/`POST /led`, `hid led [auto\|off\|on]`), and 8 s timeout dropping stale unpaired BLE connections during pairing mode so `ADV_PAIRING` resumes cleanly. |
 
 ## Milestone Plan
 
@@ -139,3 +140,38 @@ live A/B OTA + rollback verification on `pico-hid-1`:
 - `hid ota status|flash|abort` works over the LAN and relay APIs.
   `build-and-flash.py --provision-ota` builds the table and installs the
   initial Slot A image from USB BOOTSEL. [Provisioning and update guide](README.md#firmware-updates-over-wi-fi-or-relay)
+
+### M9 (v0.8.0) — 16 BLE Host Slots, LED Mode Persistence, & Stale Pairing-Connection Drop
+
+Status: **Implemented (v0.8.0)** — host unit tests, relay tests, and warning-free
+`pico2_w` build (`-Wall -Wextra` clean); live OTA/hardware verification pending.
+
+- **16 BLE host slots (`0..15`) with automatic v1→v2 flash migration:**
+  - `BLE_SLOT_COUNT` raised from `6` to `16` alongside `MAX_NR_LE_DEVICE_DB_ENTRIES`
+    and `NVM_NUM_DEVICE_DB_ENTRIES` (`16` entries fit in ~1.1 KB of the existing
+    4 KB BTstack TLV flash bank, keeping `0x3FC000` / `0x3FD000` and
+    `partition_table.json` unchanged).
+  - `slot_store_t` bumped to version `2` (656 bytes, written across three
+    256-byte flash pages = 768 bytes within the 4 KB sector at `0x3FC000`).
+    On boot from v1 flash (256-byte, 6-slot record), `store_load()` copies
+    `active_slot` and slots `0..5`, initializes slots `6..15` empty with
+    `led_mode = auto`, preserves deterministic Random Static MAC addresses for
+    slots `0..5` byte-for-byte so existing bonds survive OTA untouched, and
+    persists v2 on the main loop.
+  - Response buffers raised (`API_RESP_BUF_SIZE` / `RELAY_RESP_CAP` = `3072`,
+    `HTTP_RESP_BUF_SIZE` = `3328`) so `GET /ble/slots` with 16 max-length
+    (31-char) names never truncates over LAN or relay.
+- **Onboard LED mode (`auto | off | on`) with flash persistence:**
+  - Stored in the v2 `slot_store_t` (`led_mode` byte) so preference survives
+    reboots and OTA updates without another flash sector.
+  - Authenticated `GET /led` and `POST /led` (`{"mode": "auto"|"off"|"on"}`)
+    with strict JSON validation, exposed in `GET /status` and `hid doctor`
+    (`led_mode`, `led_on`), and driven by `hid led [auto|off|on]`.
+- **Auto-drop stale unpaired BLE connections during pairing mode:**
+  - While `pairing == true`, a peer that connects without completing
+    `SM_EVENT_PAIRING_COMPLETE` within `BLE_PAIR_STALE_CONN_TIMEOUT_MS` (8000 ms)
+    is disconnected via `gap_disconnect()`, cleanly resuming `ADV_PAIRING`
+    advertising for the rest of the pairing window.
+- **Versioning:** `FW_VERSION` = `"0.8.0"`, BLE Device Info PnP version =
+  `0x0800`; USB `bcdDevice` remains `0x0100` so hosts never re-trigger setup
+  prompts.
