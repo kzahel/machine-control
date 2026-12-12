@@ -104,6 +104,7 @@ status [--json]               Query SteamOS and the active session
 doctor [--json]               Check local tools, SSH, Devkit, Steam, and panel
 power-status                  Report AC, suspend timers, Gamescope, and panel
 screen-off | screen-on        Sleep or wake only the built-in panel
+screenshot OUTPUT.png         Capture the Gaming Mode compositor to a local PNG
 screen-shortcut install       Register a Gaming Mode screen-off shortcut
 screensaver install           Install the native Steam Quiet Ball screensaver
 screensaver configure         Change black/ball mode, diameter, gray level, speed
@@ -122,6 +123,32 @@ shell                         Open an interactive Deck SSH session
 forcing the internal connector to sleep. The next mapped Deck button restores
 the panel. `screen-on` over SSH remains the recovery path. These commands do
 not suspend the Deck and do not affect a docked external display.
+
+## Pico Hands over Bluetooth
+
+Start with the Deck awake in Gaming Mode and choose an unpaired Pico Hands
+slot. Use the `desktop` profile for keyboard, relative mouse, and consumer
+controls. Select the advertised name in Steam's Bluetooth settings. On an
+SSH-connected testbed, you can also use `bluetoothctl` on the Deck to scan
+for the matching name and pair its exact address.
+
+```bash
+bin/machine-control --target steamdeck testbed -- doctor
+bin/machine-control --target DONGLE hid ble slots
+bin/machine-control --target DONGLE hid ble pair SLOT --name steamdeck --profile desktop
+bin/machine-control --target DONGLE hid doctor
+bin/machine-control --target steamdeck testbed -- screenshot before.png
+bin/machine-control --target DONGLE hid --transport ble key escape
+bin/machine-control --target steamdeck testbed -- screenshot after.png
+```
+
+Verify that the Deck reports the device paired and connected, and that the
+Pico reports the chosen slot active and ready before sending input. For a
+paired Deck, use `hid ble select steamdeck` to bring it back onto the active
+slot. The example Escape key dismisses the screensaver when one is visible.
+The screenshots capture Gaming Mode at the compositor. Use a new output
+filename for each shot. The Steam Deck target exposes these operations through
+its Devkit SSH testbed interface.
 
 ## Automatic OLED screensaver
 

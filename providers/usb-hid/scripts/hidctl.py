@@ -1203,9 +1203,15 @@ class Router:
         self.route_used: str | None = None
         self.lan_error: str | None = None
 
+    @property
+    def prefers_relay(self) -> bool:
+        return self.via == "relay" or (
+            self.via == "auto" and not self.dongle.token and self.dongle.relay_configured
+        )
+
     def __call__(self, method: str, path: str, payload: dict | None, *, timeout: float | None = None) -> dict:
         timeout = self.timeout if timeout is None else min(timeout, self.timeout)
-        if self.via == "relay":
+        if self.prefers_relay:
             return self._relay(method, path, payload, timeout)
         if self.via == "lan" or not self.dongle.relay_configured:
             self.route_used = "lan"
@@ -1589,7 +1595,7 @@ def check_relay(dongle: Dongle, probe: RelayProbe | None) -> dict:
     return result
 
 
-def check_secrets_file(path: Path) -> dict:
+def check_secrets_file(path: Path, *, via_relay: bool = False) -> dict:
     """Inspect the secrets file's presence, permissions and shape without returning any value."""
     result: dict = {"path": str(path), "exists": path.is_file()}
     if not result["exists"]:
@@ -1611,9 +1617,12 @@ def check_secrets_file(path: Path) -> dict:
     if cfg is not None:
         token = cfg.get("token")
         result["token_configured"] = isinstance(token, str) and bool(token)
+        result["relay_token_configured"] = bool(relay_client_token_from(cfg))
         networks = cfg.get("networks") if isinstance(cfg.get("networks"), list) else []
         result["networks"] = sum(1 for n in networks if isinstance(n, dict) and n.get("ssid"))
-        if not result["token_configured"]:
+        if via_relay and not result["relay_token_configured"]:
+            problems.append("no relay client token")
+        if not via_relay and not result["token_configured"]:
             problems.append("no token")
     if result.get("private") is False:
         problems.append("readable by group/other; chmod 600")
@@ -1632,7 +1641,8 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         checks["registry"] = {"ok": True, "path": str(dongle.registry), "id": dongle.id}
     else:
         checks["registry"] = {"ok": True, "path": None, "note": "no usb-hid registry entry; using local defaults"}
-    checks["secrets_file"] = check_secrets_file(dongle.secrets_file)
+    via_relay = isinstance(call, Router) and call.prefers_relay
+    checks["secrets_file"] = check_secrets_file(dongle.secrets_file, via_relay=via_relay)
 
     try:
         health = call("GET", "/health", None)
@@ -1644,10 +1654,13 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         }
     except HidctlError as exc:
         checks["health"] = {"ok": False, "reachable": False, "error": str(exc)}
+    route = getattr(call, "route_used", None)
+    if route:
+        checks["health"]["route"] = route
 
     if not checks["health"]["reachable"]:
         checks["status"] = {"ok": False, "skipped": "dongle unreachable"}
-    elif not dongle.token:
+    elif not (dongle.relay_configured if via_relay else dongle.token):
         checks["status"] = {"ok": False, "skipped": "no token configured"}
     else:
         try:
@@ -1658,9 +1671,6 @@ def run_doctor(dongle: Dongle, call: Caller, relay_probe: RelayProbe | None = No
         except HidctlError as exc:
             checks["status"] = {"ok": False, "authenticated": False, "error": str(exc)}
 
-    route = getattr(call, "route_used", None)
-    if route:
-        checks["health"]["route"] = route
     checks["relay"] = check_relay(dongle, relay_probe)
 
     st = checks["status"]
@@ -1727,8 +1737,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("health", help="Unauthenticated liveness check")
     sub.add_parser("status", help="Authenticated device status")
 
-    p_type = sub.add_parser("type", help="Type US-ASCII text", parents=[hid_parent])
-    p_type.add_argument("text")
+    p_type = sub.add_parser(
+        "type",
+        help="Send ASCII as US QWERTY keystrokes",
+        description="Send ASCII as US QWERTY keystrokes. The target's active keyboard layout interprets them.",
+        parents=[hid_parent],
+    )
+    p_type.add_argument("text", help="ASCII text to map to US QWERTY key positions")
     p_type.add_argument("--delay-ms", type=int, default=12)
 
     p_key = sub.add_parser("key", help="Send a key combo such as cmd+space", parents=[hid_parent])
@@ -2122,7 +2137,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.via == "relay" and not dongle.relay_configured:
             raise HidctlError("--via relay needs relay_url, device_id and a relay client token")
-        if args.via != "relay" and args.cmd != "health" and not dongle.token:
+        if not call.prefers_relay and args.cmd != "health" and not dongle.token:
             print(f"warning: no token in {dongle.secrets_file}; authenticated calls will fail",
                   file=sys.stderr)
 

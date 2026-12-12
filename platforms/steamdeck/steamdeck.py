@@ -23,6 +23,49 @@ SCREEN_WAKE = ROOT / "scripts" / "screen-wake.py"
 SCREENSAVER_FILES = ROOT / "scripts" / "screensaver-files.py"
 MANIFEST_SCHEMA = "steamdeck-testbed.game.v1"
 GAME_ID_PATTERN = re.compile(r"^[a-z0-9_]+$")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"IEND\xaeB\x60\x82"
+
+ACTIVE_SESSION_SCRIPT = r"""
+session=$(loginctl show-seat seat0 -p ActiveSession --value) || exit
+test -n "$session" || exit 1
+loginctl show-session "$session" -p Name -p Active -p Desktop -p Type
+"""
+
+SCREENSHOT_SCRIPT = r"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+displays = [path.name for path in runtime.glob("gamescope-*")
+            if re.fullmatch(r"gamescope-[0-9]+", path.name) and path.is_socket()]
+display = os.environ.get("GAMESCOPE_WAYLAND_DISPLAY")
+if display not in displays:
+    if len(displays) != 1:
+        sys.exit("steamdeck: expected one Gaming Mode Gamescope socket")
+    display = displays[0]
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), GAMESCOPE_WAYLAND_DISPLAY=display)
+with tempfile.TemporaryDirectory(prefix="steamdeck-screenshot-") as directory:
+    image = Path(directory) / "screen.png"
+    # The arguments are the path, full-composition capture type, and flags.
+    subprocess.run(["gamescopectl", "screenshot", str(image), "0", "0"],
+                   env=env, stdout=sys.stderr, check=True, timeout=5)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if image.is_file():
+            data = image.read_bytes()
+            if data.endswith(b"IEND\xaeB\x60\x82"):
+                sys.stdout.buffer.write(data)
+                break
+        time.sleep(0.05)
+    else:
+        sys.exit("steamdeck: Gamescope did not finish writing the PNG")
+"""
 
 
 class TestbedError(RuntimeError):
@@ -213,9 +256,41 @@ class SteamDeck:
             capture=True,
         )
         try:
-            return _object(json.loads(result.stdout), "SteamOS status")
+            status = _object(json.loads(result.stdout), "SteamOS status")
         except json.JSONDecodeError as error:
             raise TestbedError(f"SteamOS returned invalid status JSON: {error}") from error
+        if status.get("session_status") in (None, "unknown", "error"):
+            session = self.remote(ACTIVE_SESSION_SCRIPT, check=False, capture=True)
+            if session.returncode == 0:
+                properties = dict(line.split("=", 1) for line in session.stdout.splitlines()
+                                  if "=" in line)
+                if properties.get("Active") == "yes" and properties.get("Name") == self.remote_user:
+                    desktop = properties.get("Desktop")
+                    session_type = properties.get("Type")
+                    if desktop == "gamescope" and session_type == "wayland":
+                        status["session_status"] = "gamescope"
+                    elif desktop in {"KDE", "plasma"} and session_type in {"x11", "wayland"}:
+                        status["session_status"] = f"plasma-{session_type}"
+        return status
+
+    def screenshot(self, output: Path) -> None:
+        if output.exists():
+            raise TestbedError(f"screenshot output already exists: {output}")
+        try:
+            result = subprocess.run(
+                [*self.ssh_argv, self.target, shlex.join(["python3", "-c", SCREENSHOT_SCRIPT])],
+                stdout=subprocess.PIPE, check=True, timeout=int(self.connect_timeout) + 12,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise TestbedError("timed out reading the Gamescope screenshot over SSH") from error
+        if not result.stdout.startswith(PNG_SIGNATURE) or not result.stdout.endswith(PNG_END):
+            raise TestbedError("Steam Deck returned an incomplete or invalid PNG")
+        try:
+            descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError as error:
+            raise TestbedError(f"cannot create screenshot output: {error}") from error
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(result.stdout)
 
     def prepare_upload(self, game_id: str) -> str:
         validate_game_id(game_id)
@@ -462,6 +537,8 @@ def parser() -> argparse.ArgumentParser:
     subcommands.add_parser("power-status", help="report power and panel state")
     subcommands.add_parser("screen-off", help="sleep only the internal panel")
     subcommands.add_parser("screen-on", help="wake the internal panel")
+    screenshot = subcommands.add_parser("screenshot", help="capture a Gaming Mode PNG")
+    screenshot.add_argument("output", type=Path)
     screen_shortcut = subcommands.add_parser(
         "screen-shortcut", help="manage the Gaming Mode screen shortcut"
     )
@@ -525,6 +602,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "screen-on":
         deck.set_screen("on")
+        return 0
+    if args.command == "screenshot":
+        output = args.output.expanduser()
+        deck.screenshot(output)
+        print(output)
         return 0
     if args.command == "screen-shortcut":
         print(install_screen_shortcut(deck, args.game_id))

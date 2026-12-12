@@ -1208,6 +1208,18 @@ class RelayRoutingTests(TempWorld):
         self.assertEqual(json.loads(out)["via"], "lan")
         self.assertEqual(relay.requests, [])
 
+    def test_auto_uses_relay_directly_with_only_relay_credentials(self) -> None:
+        lan = self.server(default=(401, {"error": "unauthorized"}))
+        relay = self.server(default=(200, {"ok": True, "chars": 2}))
+        secrets = self.relay_secrets(relay, token="")
+        rc, out, err = self.run_cli("--secrets", str(secrets), "--host", "127.0.0.1",
+                                    "--port", str(lan.port), "type", "hi")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"ok": True, "chars": 2})
+        self.assertEqual(err, "")
+        self.assertEqual(lan.requests, [])
+        self.assertEqual(relay.requests[0]["auth"], f"Bearer {FAKE_RELAY_CLIENT_TOKEN}")
+
     def test_post_dropped_after_connect_is_not_retried(self) -> None:
         lan = self.server(routes={("POST", "/kbd/type"): "drop", ("GET", "/status"): "drop"})
         relay = self.server(default=(200, {"ok": True}))
@@ -1360,6 +1372,29 @@ class RelayRoutingTests(TempWorld):
         self.assertIsNone(relay.requests[0]["auth"])  # /health is unauthenticated
         self.assertEqual(relay.requests[1]["auth"], f"Bearer {FAKE_RELAY_CLIENT_TOKEN}")
         self.assert_no_tokens(out + err)
+
+    def test_doctor_authenticates_with_only_relay_credentials(self) -> None:
+        relay = self.server(routes={
+            ("GET", "/d/pico-test-1/health"): (200, {"ok": True, "version": "0.9.2"}),
+            ("GET", "/d/pico-test-1/status"): (200, {
+                **DoctorTests.STATUS, "usb_mounted": False, "ble_connected": True, "ble_slot": 2,
+            }),
+            ("GET", "/devices"): (200, {"devices": [{"id": "pico-test-1", "connected": True}]}),
+        })
+        secrets = self.relay_secrets(relay, token="")
+        os.chmod(secrets, 0o600)
+        for via in ("auto", "relay"):
+            with self.subTest(via=via):
+                rc, out, err = self.run_cli("--secrets", str(secrets), "--via", via, "doctor")
+                report = json.loads(out)
+                self.assertEqual(rc, 0, out + err)
+                self.assertTrue(report["ready"])
+                self.assertEqual(report["transports"], ["ble"])
+                self.assertEqual(report["checks"]["health"]["route"], "relay")
+                self.assertTrue(report["checks"]["status"]["authenticated"])
+                self.assertFalse(report["checks"]["secrets_file"]["token_configured"])
+                self.assertTrue(report["checks"]["secrets_file"]["relay_token_configured"])
+                self.assert_no_tokens(out + err)
 
     def test_doctor_relay_unreachable_or_device_offline(self) -> None:
         secrets = self.write_secrets(relay_url="https://relay.example.invalid", device_id="pico-test-1",

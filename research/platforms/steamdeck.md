@@ -1,8 +1,22 @@
 # Steam Deck Control Research
 
-Status: physical SteamOS Devkit administration and panel control are adopted;
-native Steam custom-screensaver selection, idle activation, and keyboard
-dismissal are live-tested.
+Status: physical SteamOS Devkit administration and panel control are adopted.
+Gaming Mode compositor capture, Pico Hands BLE input, and native Steam
+screensaver selection, idle activation, and dismissal are live-tested.
+
+## Gamescope capture and Bluetooth HID
+
+**Current — live-tested:** the Steam Deck testbed captures the Gaming Mode
+compositor using `gamescopectl` over Devkit SSH. On SteamOS 3.9.5, Devkit's
+session probe returned an error while logind identified the active Gamescope
+seat. The platform CLI now checks that seat when Devkit cannot classify the
+session.
+
+**Current — live-tested:** BlueZ 5.87 paired Pico Hands firmware 0.9.2 with its
+`desktop` profile. The Deck recorded BLE keyboard reports and relative mouse
+motion in evdev. A Pico Escape key dismissed the Steam screensaver, confirmed
+in a compositor PNG. After disconnecting and reselecting the Pico slot, the
+Deck reconnected with the existing bond.
 
 ## Panel power and idle presentation
 

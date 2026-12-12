@@ -604,6 +604,9 @@ def load_registry(
                 "Every target must have a nonempty alias and object value",
             )
         platform = value.get("platform")
+        if source == "inventory-provider" and platform == "usb-hid":
+            # The inventory also lists dongles consumed by the dedicated hid route.
+            continue
         profile = value.get("profile")
         command = value.get("command")
         interface = value.get("interface", "machine-control-v0")

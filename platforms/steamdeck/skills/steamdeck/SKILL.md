@@ -61,6 +61,7 @@ steamdeck power-status
 steamdeck screen-on
 steamdeck screen-off
 steamdeck screen-shortcut install
+steamdeck screenshot OUTPUT.png
 steamdeck push LOCAL REMOTE
 steamdeck pull REMOTE [LOCAL]
 steamdeck shell
@@ -70,6 +71,9 @@ Turn the internal panel on before interactive play, compositor screenshots, or
 presentation measurements. `screen-off` leaves SteamOS and SSH running and
 arms the next mapped Deck button to restore the panel. `screen-on` over SSH is
 the fallback recovery path.
+
+In Gaming Mode, use `screenshot` to observe input effects. For Pico Hands
+pairing and verification, see the [Bluetooth workflow](../../README.md#pico-hands-over-bluetooth).
 
 ## Diagnose failures
 

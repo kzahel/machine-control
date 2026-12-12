@@ -547,8 +547,9 @@ the dongle as follows:
   secrets file. The device ID and client token come from the secrets file
   (see above).
 - **Route:** `--via auto|lan|relay`, then `$USB_HID_VIA`, default `auto`.
-  `auto` tries the LAN with a 2.5 s connect timeout (name resolution
-  included). It falls back to `<relay_url>/d/<device_id>/<path>` with the
+  A controller configured with only a relay client token uses the relay
+  directly. Otherwise `auto` tries the LAN with a 2.5 s connect timeout
+  (name resolution included). It falls back to `<relay_url>/d/<device_id>/<path>` with the
   client token only when the LAN request was certainly not delivered: name
   resolution failure, connection refused or unreachable, connect timeout, or
   any network failure of a `GET`. A `POST` that fails after connecting is
@@ -600,7 +601,7 @@ bin/hidctl devices                                # GET <relay_url>/devices; nev
 bin/hidctl --via relay status                     # any command, forced through the relay (or --via lan)
 bin/hidctl health                                 # unauthenticated liveness
 bin/hidctl status                                 # Wi-Fi, USB mount/suspend, queue, firmware version
-bin/hidctl type 'hello world\n'                   # US-ASCII; \n => Enter
+bin/hidctl type 'hello world\n'                   # US QWERTY key positions; \n => Enter
 bin/hidctl key cmd+space                          # combos: ctrl+alt+del, shift+tab, f12, 0x65 ...
 bin/hidctl key shift --action down                # hold; pair with --action up or `release`
 bin/hidctl consumer vol_up                        # or 0xE9; see names below
@@ -638,6 +639,52 @@ bin/hidctl --transport ble consumer home          # force BLE even while USB is 
 bin/hidctl ble disconnect                         # drop the link and stop advertising
 bin/hidctl ble forget 1                           # delete the bond, name, and profile
 ```
+
+### Keyboard layout and text entry
+
+Pico Hands behaves like a hardware keyboard over both USB and Bluetooth.
+`hid type` and the batch `type` step turn ASCII into USB HID key usages and
+modifiers using a fixed **US QWERTY** table. For example, `P` sends Shift and
+the key at the US `P` position. That produces `P` in US QWERTY and `L` in US
+Dvorak. `hid key p` likewise selects that physical key position.
+
+The target's active input source interprets the reports. Check the source in
+the focused app or at the sign-in screen, especially if the OS remembers a
+layout per window or per keyboard. Caps Lock, dead keys, Compose, input
+methods, and app shortcuts can also affect the result. Enter, Escape, arrows,
+and mouse input work independently of the letter layout, though the current
+app still decides what those inputs do.
+
+For exact text, select US QWERTY on the target or translate the desired text
+to physical keys and modifiers for its active layout, then use `hid key` or a
+batch of `key` steps. For example, `hid key shift+r` sends the position that
+produces `P` in US Dvorak. `type` always uses its built-in US QWERTY table.
+For Unicode, use a target-native text API where available.
+
+A successful `type` response reports the number of characters queued in
+`chars`. Observe the target to confirm the received text. Batch `type` rejects
+unsupported characters before queuing any input.
+
+To diagnose a mismatch, focus an empty, disposable text field and send a
+short sample such as `Pico Hands 824 Yz @[] -_ +?` with no trailing Enter.
+Compare the visible characters and record the target input source, transport,
+and firmware version. A raw key event confirms key delivery; visible text
+also checks the layout and input method.
+
+| Target | Active input source | Observed over BLE, firmware 0.9.2 |
+| --- | --- | --- |
+| Windows 11 | US Dvorak | The `Pico Hands` prefix appeared as `Lcjr Dabeo`. All 18 keystrokes arrived. |
+| ChromeOS R150 | US QWERTY | `calculator` appeared as entered in Launcher. Pico key presses entered `6*7` in Calculator. |
+
+Direct layout-library checks on Ubuntu 26.04 (`libxkbcommon`) and macOS 26.6.2
+(`UCKeyTranslate`) used the same US QWERTY key positions and Shift modifiers
+for `Pico Hands 824 Yz @[] -_ +?`. Both mapped US QWERTY to the original sample
+and US Dvorak to `Lcjr Dabeo 824 F; @/= [{ }Z`. Both German maps produced `Zy`
+for `Yz` and `"ü+` for `@[]`. The German XKB map returned a dead-grave keysym
+for the US `+` keystroke. The input method and following key affect what a
+dead key inserts in an app.
+
+### Consumer keys
 
 Consumer names (firmware and `hidctl` share one table; case-insensitive,
 `-` equals `_`): `vol_up` 0x00E9, `vol_down` 0x00EA, `mute` 0x00E2,
@@ -833,8 +880,9 @@ bin/machine-control --target dongle-1 hid gamepad press a
   used.
 - `checks.secrets_file`: whether the file exists, its octal mode, whether
   group/other have no access (`private`), whether the current user owns it,
-  whether it contains a token, and how many networks it lists. No value from
-  the file is printed.
+  whether it contains LAN and relay client tokens, and how many networks it
+  lists. The token for the selected route is sufficient. No value from the
+  file is printed.
 - `checks.health`: whether `GET /health` answered, plus the firmware version
   and `usb_mounted`.
 - `checks.status`: an authenticated `GET /status`, reduced to version, USB
@@ -992,8 +1040,7 @@ and survives reboots and wireless OTA updates.
   reports. The absolute mouse and consumer interfaces are usually ignored
   until an OS driver loads. Use `key`/`type` and relative `move`; some
   firmware scans keys slowly, so raise `--hold-ms` or `--delay-ms`.
-- **Keyboard layout.** `type` assumes a US layout on the target. Other layouts
-  remap symbols. Use `key` with explicit usages for layout-sensitive input.
+- **Keyboard layout.** See [keyboard layout and text entry](#keyboard-layout-and-text-entry).
 - **TVs and media devices.** Consumer Control (volume, play/pause, Home/Back,
   menu navigation) is the most widely supported input. Pointer support
   varies by device.

@@ -104,7 +104,8 @@ connected USB or BLE host is refused with HTTP 409 (`no hid transport`,
 When the secrets file or registry entry has a `relay_url`, every command
 accepts `--via auto|lan|relay` (default `auto`, or `$USB_HID_VIA`):
 
-- `auto` tries the dongle on the LAN with a 2.5 s connect timeout and falls
+- `auto` uses the relay directly on controllers provisioned with only a relay
+  client token. Otherwise it tries the LAN with a 2.5 s connect timeout and falls
   back to the relay only when the LAN request was certainly not delivered
   (name resolution or connect failure, or any network failure of a GET).
   It prints a one-line note on stderr when it falls back. HTTP errors such
@@ -133,7 +134,7 @@ with the common CLI, replace `hidctl` with `bin/machine-control --target ID hid`
 hidctl doctor                           # readiness summary (exit 1 if any check fails)
 hidctl devices                          # relay's connected devices (when relay_url is configured)
 hidctl --via relay type 'text'          # any command: --via auto (default) | lan | relay
-hidctl type 'text\n'                    # US-ASCII only; \n = Enter; --delay-ms 4..200
+hidctl type 'text\n'                    # US QWERTY key positions; \n = Enter; --delay-ms 4..200
 hidctl key cmd+space                    # modifiers: ctrl alt/opt shift cmd/gui/win (+ r* variants)
 hidctl key ctrl+alt+del
 hidctl key f2 --hold-ms 200             # longer hold for slow firmware key scanning
@@ -379,8 +380,13 @@ or changed setting as done without evidence.
 - **BIOS/UEFI** uses only the boot keyboard and boot relative mouse. Use
   `key`, `type`, and `move`, not `abs`, `click --x`, or `consumer`. Firmware
   key scanning can be slow; raise `--hold-ms`/`--delay-ms`.
-- **Layout:** `type` assumes a US layout on the target. On other layouts,
-  use `key` with explicit keys and observe the result.
+- **Layout:** `type` uses US QWERTY key positions on USB and BLE. The target's
+  active input source determines the text. Verify a disposable sample before
+  relying on literal text entry. On other layouts, use `key` steps translated
+  for that layout. See [keyboard layout and text entry](../../providers/usb-hid/README.md#keyboard-layout-and-text-entry).
+- **Steam Deck:** pair with the BLE `desktop` profile for keyboard and relative
+  mouse in Gaming Mode. Use the [Steam Deck guide](../../platforms/steamdeck/README.md#pico-hands-over-bluetooth)
+  to verify the bond and observe input with Gamescope screenshots.
 - **TVs/media players:** use `consumer` (Home, Back, menu navigation,
   volume). Pointer support varies; over BLE the mouse works on Android/Google
   TV, webOS, and Tizen, and Apple TV ignores it.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -100,6 +101,58 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(deck.target, "steamdeck")
         self.assertEqual(deck.remote_user, "deck")
         self.assertIn("StrictHostKeyChecking=yes", deck.ssh_options)
+
+
+class SessionStatusTests(unittest.TestCase):
+    def test_active_local_gamescope_when_devkit_cannot_detect_the_session(self) -> None:
+        deck = steamdeck.SteamDeck()
+        status = subprocess.CompletedProcess([], 0, '{"session_status":"error"}')
+        for active, name, expected in (
+            ("yes", deck.remote_user, "gamescope"),
+            ("no", deck.remote_user, "error"),
+            ("yes", "another-user", "error"),
+        ):
+            with self.subTest(active=active, name=name):
+                session = subprocess.CompletedProcess(
+                    [], 0, f"Name={name}\nActive={active}\nDesktop=gamescope\nType=wayland\n",
+                )
+                with mock.patch.object(deck, "remote", side_effect=[status, session]):
+                    self.assertEqual(deck.status()["session_status"], expected)
+
+    def test_recognized_devkit_session_does_not_request_logind(self) -> None:
+        deck = steamdeck.SteamDeck()
+        status = subprocess.CompletedProcess([], 0, '{"session_status":"gamescope"}')
+        with mock.patch.object(deck, "remote", return_value=status) as remote:
+            self.assertEqual(deck.status()["session_status"], "gamescope")
+        remote.assert_called_once()
+
+
+class ScreenshotTests(unittest.TestCase):
+    def test_capture_writes_binary_output_and_preserves_an_existing_file(self) -> None:
+        deck = steamdeck.SteamDeck()
+        data = steamdeck.PNG_SIGNATURE + b"image data" + steamdeck.PNG_END
+        result = subprocess.CompletedProcess([], 0, data)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "screen.png"
+            with mock.patch.object(steamdeck.subprocess, "run", return_value=result) as remote:
+                deck.screenshot(output)
+                with self.assertRaisesRegex(steamdeck.TestbedError, "already exists"):
+                    deck.screenshot(output)
+            self.assertEqual(output.read_bytes(), data)
+            remote.assert_called_once()
+            args = remote.call_args.args[0]
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn("gamescopectl", args[-1])
+
+    def test_incomplete_capture_leaves_no_output(self) -> None:
+        deck = steamdeck.SteamDeck()
+        result = subprocess.CompletedProcess([], 0, steamdeck.PNG_SIGNATURE)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "screen.png"
+            with mock.patch.object(steamdeck.subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(steamdeck.TestbedError, "incomplete or invalid PNG"):
+                    deck.screenshot(output)
+            self.assertFalse(output.exists())
 
 
 class RegistrationResponseTests(unittest.TestCase):

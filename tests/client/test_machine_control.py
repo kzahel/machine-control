@@ -1927,6 +1927,21 @@ class RegistryResolutionTests(unittest.TestCase):
             (self.config_directory / "providers" / "inventory.py").resolve(),
         )
 
+    def test_inventory_dongle_does_not_block_native_targets(self):
+        self.write_config(inventoryProvider="inventory.py")
+        deck = {"platform": "steamdeck", "profile": "fixture", "interface": "native",
+                "controllerPlatforms": ["darwin"], "command": ["steamdeck"]}
+        dongle = {"platform": "usb-hid", "profile": "fixture", "interface": "native",
+                  "controllerPlatforms": ["darwin"], "command": ["hidctl"]}
+        with mock.patch.object(machine_control, "provider_registry", return_value={
+            "schema": machine_control.TARGET_SCHEMA,
+            "targets": {"dongle": dongle, "deck": deck},
+        }):
+            targets, source = machine_control.load_registry(None)
+        self.assertEqual(source, "inventory-provider")
+        self.assertEqual(sorted(targets), ["deck", "host"])
+        self.assertEqual(targets["deck"]["platform"], "steamdeck")
+
     def test_explicit_provider_precedes_controller_config(self):
         self.write_config(inventoryProvider=None)
         explicit = self.directory / "explicit.py"
