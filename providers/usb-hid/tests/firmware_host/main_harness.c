@@ -187,9 +187,15 @@ uint32_t ble_hid_last_connected_ms(void) { return 1234; }
 uint8_t ble_hid_last_disconnect_reason(void) { return 0x13; }
 uint32_t ble_hid_connect_count(void) { return fake_ble_connects; }
 const char *ble_hid_profile_name(ble_hid_profile_t profile) {
-    return profile == BLE_HID_PROFILE_FULL ? "full" : "standard";
+    switch (profile) {
+        case BLE_HID_PROFILE_FULL:    return "full";
+        case BLE_HID_PROFILE_DESKTOP: return "desktop";
+        case BLE_HID_PROFILE_STANDARD:
+        default:                      return "standard";
+    }
 }
 const char *ble_hid_active_profile_name(void) { return ble_hid_profile_name(fake_ble_profile); }
+bool ble_hid_has_touch(void) { return fake_ble_profile != BLE_HID_PROFILE_DESKTOP; }
 bool ble_hid_has_gamepad(void) { return fake_ble_profile == BLE_HID_PROFILE_FULL; }
 uint16_t ble_hid_cccd_mask(void) { return fake_ble ? fake_ble_cccd_mask : 0; }
 uint8_t ble_hid_last_send_status(void) { return fake_ble_last_send_status; }
@@ -214,7 +220,8 @@ ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t t
 }
 ble_hid_result_t ble_hid_set_slot_profile(int slot, ble_hid_profile_t profile) {
     (void)slot;
-    if (profile != BLE_HID_PROFILE_STANDARD && profile != BLE_HID_PROFILE_FULL) return BLE_HID_ERR_BAD_PROFILE;
+    if (profile != BLE_HID_PROFILE_STANDARD && profile != BLE_HID_PROFILE_FULL &&
+        profile != BLE_HID_PROFILE_DESKTOP) return BLE_HID_ERR_BAD_PROFILE;
     if (fake_ble_pairing) return BLE_HID_ERR_BUSY;
     fake_ble_profile = profile;
     return BLE_HID_OK;
@@ -235,7 +242,7 @@ int ble_hid_slots_json(char *buf, size_t cap) {
 const char *ble_hid_result_message(ble_hid_result_t r) {
     switch (r) {
         case BLE_HID_ERR_BAD_SLOT: return "slot out of range (0-15)";
-        case BLE_HID_ERR_BAD_PROFILE: return "profile must be 'standard' or 'full'";
+        case BLE_HID_ERR_BAD_PROFILE: return "profile must be 'standard', 'desktop', or 'full'";
         case BLE_HID_ERR_BUSY: return "cannot change profile while slot is pairing";
         default: return "error";
     }
@@ -459,7 +466,10 @@ void t_set_now_ms(uint32_t ms) { test_now_us = (uint64_t)ms * 1000u; }
 void t_set_wifi_connected(int c) { wifi_state = c ? WIFI_STATE_CONNECTED : WIFI_STATE_CONNECTING; }
 void t_set_ble_pairing(int p) { fake_ble_pairing = p != 0; }
 void t_set_ble_paired(int p) { fake_ble_paired = p != 0; }
-void t_set_ble_profile(int full) { fake_ble_profile = full ? BLE_HID_PROFILE_FULL : BLE_HID_PROFILE_STANDARD; }
+void t_set_ble_profile(int profile) {
+    if (profile == 2) fake_ble_profile = BLE_HID_PROFILE_DESKTOP;
+    else fake_ble_profile = profile ? BLE_HID_PROFILE_FULL : BLE_HID_PROFILE_STANDARD;
+}
 void t_set_ble_cccd_mask(int mask) { fake_ble_cccd_mask = (uint16_t)mask; }
 void t_set_last_hid_activity_ms(uint32_t ms) { last_hid_activity_ms = ms; }
 void t_set_slots_json(const char *s) { snprintf(fake_slots_json, sizeof(fake_slots_json), "%s", s ? s : "{}"); }

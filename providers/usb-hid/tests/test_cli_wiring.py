@@ -224,6 +224,18 @@ class CliWiringTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertEqual(len(self.server.auth), 4)
 
+    def test_ble_desktop_profile_forwarded(self) -> None:
+        base = ("--registry", str(self.registry), "--target", "dongle-a", "hid")
+        res = self.run_cli(*base, "ble", "pair", "3", "--name", "chromebook", "--profile", "desktop")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self.run_cli(*base, "ble", "profile", "chromebook", "desktop")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.server.posts, [
+            ("/ble/pair", {"slot": 3, "timeout_s": 60, "name": "chromebook", "profile": "desktop"}),
+            ("/ble/profile", {"name": "chromebook", "profile": "desktop"}),
+        ])
+        self.assertEqual(self.server.auth, [f"Bearer {FAKE_TOKEN_A}"] * 2)
+
     def test_batch_dry_run_and_invalid_batch_send_nothing(self) -> None:
         res = self.run_cli("hid", "batch", "--dry-run", "--json", '{"steps": [{"op": "consumer", "key": "mute"}]}')
         self.assertEqual(res.returncode, 0, res.stderr)

@@ -267,25 +267,32 @@ Slot commands work over the LAN and through the relay.
 ```sh
 hidctl ble slots                                    # active slot, link state, profiles, names, paired flags
 hidctl ble pair 0 --name office-tv [--timeout-s 60] # clears slot 0's bond; default 'standard' profile (iOS-safe)
+hidctl ble pair 3 --name chromebook --profile desktop # opt in to 'desktop' profile (161 B, ChromeOS relative mouse)
 hidctl ble pair 5 --name phone --profile full       # opt in to 'full' profile (adds BLE gamepad; non-iOS)
-hidctl ble profile phone full                       # switch an existing slot's profile (standard|full)
+hidctl ble profile phone full                       # switch an existing slot's profile (standard|desktop|full)
 hidctl ble select office-tv                         # or `select 1`; drops the link and switches
 hidctl --transport ble consumer home                # send to the BLE host even if USB is mounted
 hidctl ble disconnect                               # drop the link; stop advertising
 hidctl ble forget 1                                 # delete the bond, name, and profile
 ```
 
-- **Per-slot BLE HID profiles (`v0.9.0+`):** Slots default to `standard`
-  (keyboard + mouse + consumer + touch, 249 B report map — required for fresh
-  iOS/iPadOS pairing because iOS suppresses Hardware Keyboard attachment if
-  `Usage (Game Pad)` is present in the same BLE HID service). Pass
-  `--profile full` when pairing Android/Linux/Windows/macOS hosts that need
-  BLE gamepad input (USB gamepad always works regardless of BLE profile).
-  `hidctl ble profile <slot> <standard|full>` updates the stored profile (409
-  if that slot is currently pairing) and returns `re_pair_required: true` on
-  already-paired slots because hosts cache the HID Report Map until forgotten
-  and re-paired. Existing pre-`0.9.0` bonds automatically retain `full` across
-  OTA upgrades.
+- **Per-slot BLE HID profiles (`v0.9.0+` / `desktop` in `v0.9.2+`):** Slots
+  default to `standard` (keyboard + mouse + consumer + touch, 249 B report map
+  — required for fresh iOS/iPadOS pairing because iOS suppresses Hardware
+  Keyboard attachment if `Usage (Game Pad)` is present in the same BLE HID
+  service). Pass `--profile desktop` (161 B prefix: keyboard + relative mouse +
+  consumer, omitting touch and gamepad) for ChromeOS / older Linux kernels
+  where `hid-multitouch` claims the 249 B map and hides `REL_X`/`REL_Y`; over
+  BLE, `touch/*` and `gamepad/*` (including `/batch` steps) return `409` on
+  `desktop` slots. Pass `--profile full` (317 B) when pairing
+  Android/Linux/Windows/macOS hosts that need BLE gamepad input (USB touch and
+  gamepad always work regardless of BLE profile).
+  `hidctl ble profile <slot> <standard|desktop|full>` updates the stored
+  profile (`409` while that slot is actively pairing or during unconfirmed OTA
+  trial boots) and returns `re_pair_required: true` on already-paired slots
+  because hosts cache the HID Report Map until forgotten on the host and
+  re-paired. Existing pre-`0.9.0` bonds automatically retain `full` across OTA
+  upgrades, and `0.9.0`/`0.9.1` bonds keep their stored profile.
 - Pairing needs one acceptance on the host: open its Bluetooth settings
   (Android/Google TV: Remotes & Accessories → Pair; Apple TV: Remotes and
   Devices → Bluetooth; iPhone/iPad/macOS: Bluetooth), choose

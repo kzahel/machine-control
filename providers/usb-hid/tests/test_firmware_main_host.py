@@ -483,6 +483,8 @@ class OtaTests(unittest.TestCase):
         self.assertEqual((code, res), (409, {"ok": False, "error": expected_err}))
         code, res = self.fw.post("/ble/forget", {"slot": 0})
         self.assertEqual((code, res), (409, {"ok": False, "error": expected_err}))
+        code, res = self.fw.post("/ble/profile", {"slot": 0, "profile": "desktop"})
+        self.assertEqual((code, res), (409, {"ok": False, "error": "BLE slot changes are blocked until OTA trial is confirmed"}))
 
         # Non-bond-mutating BLE endpoints remain allowed during trial boot.
         code, res = self.fw.post("/ble/select", {"slot": 0})
@@ -490,9 +492,11 @@ class OtaTests(unittest.TestCase):
         code, res = self.fw.post("/ble/disconnect", {})
         self.assertEqual((code, res["ok"]), (200, True))
 
-        # Once the trial partition is bought, /ble/pair and /ble/forget are unblocked.
+        # Once the trial partition is bought, /ble/pair, /ble/profile, and /ble/forget are unblocked.
         self.lib.t_ota_task(True)
         self.assertFalse(self.status()["pending_buy"])
+        code, res = self.fw.post("/ble/profile", {"slot": 0, "profile": "desktop"})
+        self.assertEqual((code, res["ok"], res["profile"]), (200, True, "desktop"))
         code, res = self.fw.post("/ble/pair", {"slot": 0, "name": "trial-host"})
         self.assertEqual((code, res["ok"]), (200, True))
         code, res = self.fw.post("/ble/forget", {"slot": 0})
@@ -895,7 +899,7 @@ class StatusTests(unittest.TestCase):
     def test_status_has_m6_fields(self) -> None:
         fw = Firmware()
         st = fw.status()
-        self.assertEqual(st["version"], "0.9.1")
+        self.assertEqual(st["version"], "0.9.2")
         self.assertEqual((st["touch_down"], st["gamepad_active"]), (False, False))
         for key, value in (("usb_enabled", True), ("ble_adv_mode", "undirected"), ("ble_connect_count", 2),
                            ("ble_last_connected_ms", 1234), ("ble_last_disconnect_reason", 0x13),
@@ -2509,8 +2513,8 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertLess(gatt.index("HID_CONTROL_POINT"), gatt.index("REPORT_REFERENCE, READ, 4, 1"))
         src = (FIRMWARE / "ble_hid.c").read_text(encoding="utf-8")
         self.assertIn("#define HID_REPORT_COUNT 7", src)
-        self.assertIn("#define HID_FW_VERSION_BCD 0x0901", src)
-        self.assertIn('#define HID_FW_VERSION_STRING "0.9.1"', src)
+        self.assertIn("#define HID_FW_VERSION_BCD 0x0902", src)
+        self.assertIn('#define HID_FW_VERSION_STRING "0.9.2"', src)
         self.assertIn("hids_device_register_get_report_callback(get_report_callback);", src)
         v1 = src.split("typedef struct {\n    char name[BLE_SLOT_NAME_MAX];", 1)[1].split("} slot_store_v1_t;", 1)[0]
         self.assertEqual(v1, "\n    uint8_t paired;\n    uint8_t peer_addr_type;\n    uint8_t peer_addr[6];\n"
@@ -2525,7 +2529,10 @@ class HidDescriptorTests(unittest.TestCase):
         self.assertIn("#define SLOT_STORE_MAGIC         0x534C4248u", src)
         self.assertIn("#define SLOT_STORE_V1_VERSION    1u", src)
         self.assertIn("#define SLOT_STORE_VERSION       2u", src)
+        self.assertIn("#define SLOT_STORE_EXT_MAGIC     0x584C4248u", src)
+        self.assertIn("#define SLOT_STORE_EXT_VERSION   1u", src)
         for fn in ("ble_hid_send_touch", "ble_hid_send_gamepad", "ble_hid_touch_held", "ble_hid_gamepad_active",
+                   "ble_hid_has_touch", "ble_hid_has_gamepad",
                    "ble_hid_get_led_mode", "ble_hid_set_led_mode", "ble_hid_store_init", "ble_hid_store_writable"):
             self.assertIn(fn, (FIRMWARE / "ble_hid.h").read_text(encoding="utf-8"))
 
@@ -2783,11 +2790,100 @@ class BleSlots16Tests(unittest.TestCase):
         code, res = fw.post("/ble/pair", {"slot": 1, "name": "iphone", "profile": "turbo"})
         self.assertEqual(code, 400)
 
-        # POST /ble/pair defaults to 'standard' and accepts explicit 'full'.
+        # POST /ble/pair defaults to 'standard' and accepts explicit 'desktop' and 'full'.
         code, res = fw.post("/ble/pair", {"slot": 1, "name": "iphone"})
         self.assertEqual((code, res["ok"], res["profile"]), (200, True, "standard"))
+        code, res = fw.post("/ble/pair", {"slot": 3, "name": "chromebook", "profile": "desktop"})
+        self.assertEqual((code, res["ok"], res["profile"]), (200, True, "desktop"))
         code, res = fw.post("/ble/pair", {"slot": 5, "name": "pixel9", "profile": "full"})
         self.assertEqual((code, res["ok"], res["profile"]), (200, True, "full"))
+
+    def test_desktop_profile_blocks_ble_touch_and_gamepad_single_and_atomic_batch(self) -> None:
+        fw = Firmware()
+        fw.lib.t_set_ble(1)
+        fw.lib.t_set_ble_profile(2)  # BLE_HID_PROFILE_DESKTOP
+        st = fw.status()
+        self.assertEqual(st["ble_profile"], "desktop")
+
+        # Single BLE touch endpoints (explicit transport=ble AND auto when USB unmounted) return 409.
+        for path, body in (
+            ("/touch/tap", {"x": 1000, "y": 2000, "transport": "ble"}),
+            ("/touch/tap", {"x": 1000, "y": 2000}),  # auto resolves to BLE
+            ("/touch/down", {"x": 1000, "y": 2000, "transport": "ble"}),
+            ("/touch/up", {"transport": "ble"}),
+            ("/touch/swipe", {"x1": 100, "y1": 100, "x2": 500, "y2": 500, "transport": "ble"}),
+        ):
+            code, res = fw.post(path, body)
+            self.assertEqual(code, 409, (path, body, res))
+            self.assertIn("profile", res["error"])
+            self.assertIn("touch", res["error"])
+
+        # Single BLE gamepad endpoints also return 409 on 'desktop'.
+        for path, body in (
+            ("/gamepad/press", {"buttons": 1, "transport": "ble"}),
+            ("/gamepad/state", {"buttons": 1}),
+            ("/gamepad/release", {"transport": "ble"}),
+        ):
+            code, res = fw.post(path, body)
+            self.assertEqual(code, 409, (path, body, res))
+            self.assertIn("profile", res["error"])
+            self.assertIn("gamepad", res["error"])
+
+        # Atomic /batch rejection: a valid mouse_move/key step before an unsupported touch/gamepad
+        # step must fail whole with 409 and enqueue ZERO events.
+        for steps in (
+            [{"op": "mouse_move", "dx": 10, "dy": -5}, {"op": "touch_tap", "x": 100, "y": 200}],
+            [{"op": "key", "key": 0x04}, {"op": "gamepad_press", "buttons": 1}],
+        ):
+            fw.lib.t_clear_reports()
+            code, res = fw.post("/batch", {"transport": "ble", "steps": steps})
+            self.assertEqual((code, res["ok"], res["step"]), (409, False, 1), (steps, res))
+            self.assertIn("profile", res["error"])
+            self.assertEqual(fw.lib.t_queue_count(), 0)
+            fw.run(100)
+            self.assertEqual(fw.reports(), [])
+
+        # BLE relative mouse, keyboard, and consumer still work cleanly on 'desktop'.
+        fw.lib.t_clear_reports()
+        code, res = fw.post("/batch", {
+            "transport": "ble",
+            "steps": [
+                {"op": "mouse_move", "dx": 12, "dy": -8},
+                {"op": "key", "key": 0x04},
+                {"op": "consumer", "usage": 0x00E2},
+            ],
+        })
+        self.assertEqual((code, res["ok"], res["ble"]), (200, True, True))
+        fw.run(200)
+        kinds = [r["kind"] for r in fw.reports()]
+        self.assertIn("rel", kinds)
+        self.assertIn("kbd", kinds)
+        self.assertIn("consumer", kinds)
+
+        # USB touch and gamepad remain completely unaffected while BLE slot is 'desktop'.
+        fw.usb_up()
+        code, res = fw.post("/touch/tap", {"x": 1000, "y": 2000, "transport": "usb"})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "usb"))
+        code, res = fw.post("/gamepad/press", {"buttons": 1, "transport": "usb"})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "usb"))
+        # Auto transport prefers mounted USB, so touch also works over auto when USB is mounted.
+        code, res = fw.post("/touch/tap", {"x": 2000, "y": 3000})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "usb"))
+
+        # Switching paired slot between standard <-> desktop reports re_pair_required accurately.
+        fw.lib.t_set_ble_paired(1)
+        code, res = fw.post("/ble/profile", {"slot": 3, "profile": "desktop"})
+        self.assertEqual((code, res["ok"], res["profile"], res["re_pair_required"]), (200, True, "desktop", False))
+        code, res = fw.post("/ble/profile", {"slot": 3, "profile": "standard"})
+        self.assertEqual((code, res["ok"], res["profile"], res["re_pair_required"]), (200, True, "standard", True))
+        # On 'standard', BLE touch is now allowed while BLE gamepad stays blocked.
+        code, res = fw.post("/touch/tap", {"x": 500, "y": 500, "transport": "ble"})
+        self.assertEqual((code, res["ok"], res["transport"]), (200, True, "ble"))
+        code, res = fw.post("/gamepad/press", {"buttons": 1, "transport": "ble"})
+        self.assertEqual(code, 409)
+        code, res = fw.post("/ble/profile", {"slot": 3, "profile": "desktop"})
+        self.assertEqual((code, res["ok"], res["profile"], res["re_pair_required"]), (200, True, "desktop", True))
+        fw.lib.t_set_ble_paired(0)
 
 
 if __name__ == "__main__":

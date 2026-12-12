@@ -1746,7 +1746,7 @@ class FirmwareBleConfigTests(unittest.TestCase):
                          hidctl.BLE_PAIR_TIMEOUT_MAX)
         self.assertEqual(int(re.search(r"#define BLE_SLOT_NAME_MAX (\d+)", header).group(1)) - 1, 31)
         main_c = (self.FIRMWARE / "main.c").read_text(encoding="utf-8")
-        self.assertIn('#define FW_VERSION "0.9.1"', main_c)
+        self.assertIn('#define FW_VERSION "0.9.2"', main_c)
         self.assertEqual(hidctl.BLE_SLOT_COUNT, 16)
         btstack = (self.FIRMWARE / "btstack_config.h").read_text(encoding="utf-8")
         self.assertIn("#define MAX_NR_LE_DEVICE_DB_ENTRIES 16", btstack)
@@ -2208,12 +2208,18 @@ class DoctorM6Tests(TempWorld):
         call = mock.Mock(return_value={"ok": True})
         hidctl.dispatch(parser.parse_args(["ble", "pair", "5", "--name", "pixel9", "--profile", "full"]), call)
         call.assert_called_with("POST", "/ble/pair", {"slot": 5, "timeout_s": 60, "name": "pixel9", "profile": "full"})
+        hidctl.dispatch(parser.parse_args(["ble", "pair", "3", "--name", "chromebook", "--profile", "desktop"]), call)
+        call.assert_called_with("POST", "/ble/pair", {"slot": 3, "timeout_s": 60, "name": "chromebook", "profile": "desktop"})
         hidctl.dispatch(parser.parse_args(["ble", "pair", "1", "--name", "iphone"]), call)
         call.assert_called_with("POST", "/ble/pair", {"slot": 1, "timeout_s": 60, "name": "iphone"})
         hidctl.dispatch(parser.parse_args(["ble", "profile", "pixel9", "full"]), call)
         call.assert_called_with("POST", "/ble/profile", {"name": "pixel9", "profile": "full"})
+        hidctl.dispatch(parser.parse_args(["ble", "profile", "chromebook", "desktop"]), call)
+        call.assert_called_with("POST", "/ble/profile", {"name": "chromebook", "profile": "desktop"})
         hidctl.dispatch(parser.parse_args(["ble", "profile", "1", "standard"]), call)
         call.assert_called_with("POST", "/ble/profile", {"slot": 1, "profile": "standard"})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["ble", "profile", "1", "turbo"])
 
         # Cached-CCCD reconnects (ble_cccd_mask=0, ble_last_send_status=0) must not false-alarm;
         # nonzero ble_last_send_status surfaces a diagnostic note.

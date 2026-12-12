@@ -56,9 +56,9 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.9.1"
+#define HID_FW_VERSION_STRING "0.9.2"
 #endif
-#define HID_FW_VERSION_BCD 0x0901
+#define HID_FW_VERSION_BCD 0x0902
 
 //--------------------------------------------------------------------+
 // HID report map (Report IDs 1..5)
@@ -158,25 +158,36 @@ static const uint8_t hid_report_map[] = {
 
     // Touchscreen (Report ID 4): single contact, 0..32767, plus the
     // Contact Count Maximum feature report, also Report ID 4 (ble_hid.gatt
-    // REPORT_REFERENCE 4, 3; hid_report_desc.h).
+    // REPORT_REFERENCE 4, 3; hid_report_desc.h). Omitted in the desktop
+    // profile (prefix length HID_REPORT_MAP_DESKTOP_LEN = 161) so Linux /
+    // ChromeOS kernels bind hid-generic instead of hid-multitouch and expose
+    // relative mouse REL_X/REL_Y.
     PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(REPORT_ID_TOUCH), ),
 
     // Gamepad (Report ID 5): 16 buttons, hat, two sticks (hid_report_desc.h).
-    // Omitted in the standard profile (prefix length HID_REPORT_MAP_STANDARD_LEN)
-    // because iOS suppresses keyboard attachment when a BLE HID device includes
-    // a Game Pad (0x01/0x05) top-level collection in the same HID service.
+    // Omitted in the standard (249 B) and desktop (161 B) profiles because iOS
+    // suppresses keyboard attachment when a BLE HID device includes a Game Pad
+    // (0x01/0x05) top-level collection in the same HID service.
     PH_HID_REPORT_DESC_GAMEPAD(PH_HID_REPORT_ID(REPORT_ID_GAMEPAD)),
 };
 
+#define HID_REPORT_MAP_TOUCH_LEN \
+    sizeof((const uint8_t[]){PH_HID_REPORT_DESC_TOUCH(PH_HID_REPORT_ID(REPORT_ID_TOUCH), )})
 #define HID_REPORT_MAP_GAMEPAD_LEN \
     sizeof((const uint8_t[]){PH_HID_REPORT_DESC_GAMEPAD(PH_HID_REPORT_ID(REPORT_ID_GAMEPAD))})
 #define HID_REPORT_MAP_STANDARD_LEN (sizeof(hid_report_map) - HID_REPORT_MAP_GAMEPAD_LEN)
+#define HID_REPORT_MAP_DESKTOP_LEN  (HID_REPORT_MAP_STANDARD_LEN - HID_REPORT_MAP_TOUCH_LEN)
+
+_Static_assert(HID_REPORT_MAP_DESKTOP_LEN == 161, "desktop report map must be the 161-byte kbd+mouse+consumer prefix");
+_Static_assert(HID_REPORT_MAP_STANDARD_LEN == 249, "standard report map must be 249 bytes");
+_Static_assert(sizeof(hid_report_map) == 317, "full report map must be 317 bytes");
 
 // Keyboard input, keyboard LED output, mouse input, consumer input,
 // touch input, touch Contact Count Maximum feature, gamepad input
 // (one per Report characteristic in ble_hid.gatt). All 7 characteristics are
-// always registered with hids_device so Report ID 5's CCCD remains ATT-readable
-// in 'standard' mode while its descriptor size is 0 and sends are gated.
+// always registered with hids_device so Report IDs 4 and 5 remain ATT-readable
+// in 'standard'/'desktop' mode while omitted reports have size 0 and sends are
+// gated.
 #define HID_REPORT_COUNT 7
 static hids_device_report_t hid_report_storage[HID_REPORT_COUNT];
 
@@ -187,6 +198,8 @@ static hids_device_report_t hid_report_storage[HID_REPORT_COUNT];
 #define SLOT_STORE_V1_VERSION    1u
 #define SLOT_STORE_V1_SLOT_COUNT 6
 #define SLOT_STORE_VERSION       2u
+#define SLOT_STORE_EXT_MAGIC     0x584C4248u /* "HBLX" little-endian */
+#define SLOT_STORE_EXT_VERSION   1u
 
 #ifndef SLOT_STORE_READ_BASE
 #if PICO_RP2040
@@ -224,11 +237,31 @@ typedef struct {
     uint32_t crc32;
 } slot_store_t;
 
-#define SLOT_STORE_FLASH_SIZE (((sizeof(slot_store_t) + FLASH_PAGE_SIZE - 1u) / FLASH_PAGE_SIZE) * FLASH_PAGE_SIZE)
+// Optional CRC-protected extension stored immediately after slot_store_t inside
+// the existing 3-page (768 B) flash write (bytes 656..675). Older v0.8.0-v0.9.1
+// firmware reads bytes 0..655 unchanged and ignores the trailing padding; each
+// desktop slot also sets its bit in slot_standard_mask so a rollback to v0.9.0/
+// v0.9.1 preserves all 16 slots/bonds and safely degrades desktop -> standard.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t length;
+    uint16_t slot_desktop_mask; // bit N = 1 -> desktop (161 B, no touch/gamepad); 0 -> standard/full per slot_standard_mask
+    uint16_t reserved;
+    uint32_t base_crc32;        // must match slot_store_t.crc32
+    uint32_t crc32;
+} slot_store_ext_t;
+
+#define SLOT_STORE_RECORD_SIZE (sizeof(slot_store_t) + sizeof(slot_store_ext_t))
+#define SLOT_STORE_FLASH_SIZE  (((SLOT_STORE_RECORD_SIZE + FLASH_PAGE_SIZE - 1u) / FLASH_PAGE_SIZE) * FLASH_PAGE_SIZE)
 
 _Static_assert(sizeof(slot_rec_t) == 40, "slot record layout");
 _Static_assert(sizeof(slot_store_v1_t) == 256, "v1 slot store layout");
 _Static_assert(sizeof(slot_store_t) == 656, "v2 slot store layout unchanged");
+_Static_assert(sizeof(slot_store_ext_t) == 20, "v2 slot store extension layout");
+_Static_assert(SLOT_STORE_RECORD_SIZE == 676, "v2 base + extension record size");
+_Static_assert(SLOT_STORE_FLASH_SIZE == 768, "v2 base + extension must stay within existing 3 flash pages");
+_Static_assert(SLOT_STORE_RECORD_SIZE <= SLOT_STORE_FLASH_SIZE, "record must fit flash program size");
 _Static_assert(sizeof(slot_store_t) <= FLASH_SECTOR_SIZE, "slot store must fit one flash sector");
 _Static_assert(SLOT_STORE_FLASH_SIZE <= FLASH_SECTOR_SIZE, "slot store flash program size must fit one sector");
 _Static_assert(SLOT_STORE_FLASH_SIZE % FLASH_PAGE_SIZE == 0, "slot store flash program size must be page aligned");
@@ -252,6 +285,7 @@ static bool hci_working = false;
 static bool store_loaded = false;
 static bool store_writable = false;
 static slot_store_t store;
+static uint16_t slot_desktop_mask = 0;
 static volatile bool store_dirty = false;
 static absolute_time_t store_retry_at;
 static const char *last_error = "";
@@ -320,7 +354,7 @@ static uint32_t directed_end_ms = 0;
 static uint32_t last_connected_ms = 0;
 static uint8_t last_disconnect_reason = 0;
 static uint32_t connect_count = 0;
-static bool active_profile_full = false;
+static ble_hid_profile_t active_profile = BLE_HID_PROFILE_STANDARD;
 static bool profile_initialized = false;
 static uint16_t cccd_enabled_mask = 0;
 static uint8_t last_send_status = 0;
@@ -404,6 +438,20 @@ static uint32_t store_crc(const slot_store_t *s) {
     return crc32_calc((const uint8_t *)s, offsetof(slot_store_t, crc32));
 }
 
+static uint32_t store_ext_crc(const slot_store_ext_t *ext) {
+    return crc32_calc((const uint8_t *)ext, offsetof(slot_store_ext_t, crc32));
+}
+
+static void store_ext_build(slot_store_ext_t *out, uint16_t desktop_mask, uint32_t base_crc) {
+    memset(out, 0, sizeof(*out));
+    out->magic = SLOT_STORE_EXT_MAGIC;
+    out->version = SLOT_STORE_EXT_VERSION;
+    out->length = (uint16_t)sizeof(*out);
+    out->slot_desktop_mask = desktop_mask;
+    out->base_crc32 = base_crc;
+    out->crc32 = store_ext_crc(out);
+}
+
 static bool valid_name(const char *name) {
     size_t n = strlen(name);
     if (n == 0 || n >= BLE_SLOT_NAME_MAX) return false;
@@ -478,11 +526,15 @@ static void store_defaults(void) {
     store.length = (uint16_t)sizeof(slot_store_t);
     store.led_mode = BLE_LED_MODE_AUTO;
     store.slot_standard_mask = 0xFFFFu;
+    slot_desktop_mask = 0u;
 }
 
 static void store_sanitize_slots(void) {
     if (store.active_slot >= BLE_SLOT_COUNT) store.active_slot = 0;
     if (store.led_mode > BLE_LED_MODE_ON) store.led_mode = BLE_LED_MODE_AUTO;
+    // Desktop slots always keep their slot_standard_mask bit set so downgrades
+    // to v0.9.0/v0.9.1 safely see 'standard' rather than 'full'.
+    store.slot_standard_mask |= slot_desktop_mask;
     for (int i = 0; i < BLE_SLOT_COUNT; i++) {
         slot_rec_t *s = &store.slots[i];
         s->name[BLE_SLOT_NAME_MAX - 1] = '\0';
@@ -498,6 +550,14 @@ static void store_load(void) {
     if (tmp.magic == SLOT_STORE_MAGIC && tmp.version == SLOT_STORE_VERSION &&
         tmp.length == sizeof(slot_store_t) && tmp.crc32 == store_crc(&tmp)) {
         store = tmp;
+        slot_desktop_mask = 0u;
+        slot_store_ext_t ext;
+        memcpy(&ext, flash + sizeof(slot_store_t), sizeof(ext));
+        if (ext.magic == SLOT_STORE_EXT_MAGIC && ext.version == SLOT_STORE_EXT_VERSION &&
+            ext.length == sizeof(slot_store_ext_t) && ext.base_crc32 == tmp.crc32 &&
+            ext.crc32 == store_ext_crc(&ext)) {
+            slot_desktop_mask = ext.slot_desktop_mask;
+        }
         store_sanitize_slots();
         return;
     }
@@ -569,19 +629,23 @@ void ble_hid_task(bool persist_allowed) {
     store.magic = SLOT_STORE_MAGIC;
     store.version = SLOT_STORE_VERSION;
     store.length = (uint16_t)sizeof(slot_store_t);
+    store.slot_standard_mask |= slot_desktop_mask;
     store.crc32 = store_crc(&store);
+    slot_store_ext_t ext;
+    store_ext_build(&ext, slot_desktop_mask, store.crc32);
     memcpy(pages, &store, sizeof(store));
+    memcpy(pages + sizeof(store), &ext, sizeof(ext));
     store_dirty = false;
     ctx_try_unlock(ctx);
 
     const uint8_t *flash = (const uint8_t *)((uintptr_t)SLOT_STORE_READ_BASE + (uintptr_t)SLOT_STORE_OFFSET);
-    if (memcmp(flash, pages, sizeof(slot_store_t)) == 0) {
+    if (memcmp(flash, pages, SLOT_STORE_RECORD_SIZE) == 0) {
         return; // unchanged
     }
 
     flash_write_op_t op = {.pages = pages};
     int rc = flash_safe_execute(flash_write_slot_sector, &op, 1000);
-    if (rc != PICO_OK || memcmp(flash, pages, sizeof(slot_store_t)) != 0) {
+    if (rc != PICO_OK || memcmp(flash, pages, SLOT_STORE_RECORD_SIZE) != 0) {
         last_error = (rc != PICO_OK) ? "slot flash write not permitted" : "slot flash verify failed";
         // Retry later unless a newer change already re-marked the store.
         ctx = ctx_try_lock();
@@ -661,27 +725,54 @@ static void directed_finish(dir_end_t why) {
     stop_directed_timer();
 }
 
-static bool slot_has_gamepad(int slot) {
-    if (slot < 0 || slot >= BLE_SLOT_COUNT) return false;
-    return (store.slot_standard_mask & (uint16_t)(1u << slot)) == 0;
+static bool valid_profile(ble_hid_profile_t profile) {
+    return profile == BLE_HID_PROFILE_STANDARD || profile == BLE_HID_PROFILE_FULL ||
+           profile == BLE_HID_PROFILE_DESKTOP;
 }
 
 static ble_hid_profile_t slot_profile(int slot) {
-    return slot_has_gamepad(slot) ? BLE_HID_PROFILE_FULL : BLE_HID_PROFILE_STANDARD;
+    if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_PROFILE_STANDARD;
+    uint16_t bit = (uint16_t)(1u << slot);
+    if ((slot_desktop_mask & bit) != 0) return BLE_HID_PROFILE_DESKTOP;
+    return (store.slot_standard_mask & bit) == 0 ? BLE_HID_PROFILE_FULL : BLE_HID_PROFILE_STANDARD;
+}
+
+static void set_slot_profile_bits(int slot, ble_hid_profile_t profile) {
+    if (slot < 0 || slot >= BLE_SLOT_COUNT) return;
+    uint16_t bit = (uint16_t)(1u << slot);
+    if (profile == BLE_HID_PROFILE_FULL) {
+        store.slot_standard_mask &= (uint16_t)~bit;
+        slot_desktop_mask &= (uint16_t)~bit;
+    } else if (profile == BLE_HID_PROFILE_DESKTOP) {
+        store.slot_standard_mask |= bit;
+        slot_desktop_mask |= bit;
+    } else {
+        store.slot_standard_mask |= bit;
+        slot_desktop_mask &= (uint16_t)~bit;
+    }
+}
+
+static uint16_t profile_report_map_len(ble_hid_profile_t profile) {
+    switch (profile) {
+        case BLE_HID_PROFILE_FULL:    return (uint16_t)sizeof(hid_report_map);
+        case BLE_HID_PROFILE_DESKTOP: return (uint16_t)HID_REPORT_MAP_DESKTOP_LEN;
+        case BLE_HID_PROFILE_STANDARD:
+        default:                      return (uint16_t)HID_REPORT_MAP_STANDARD_LEN;
+    }
 }
 
 // Switch the active HID report map length for `slot` while keeping the single
 // GATT database (ble_hid.gatt) and its GATT_DATABASE_HASH constant across all
 // slots and OTA trials, so BTstack never clears persisted CCCDs on profile
 // changes or rollbacks. All HID_REPORT_COUNT (7) Report characteristics remain
-// registered so Report ID 5's CCCD stays valid on ATT Read/Write even when
-// Report ID 5 is omitted from the 249-byte standard Report Map.
+// registered so Report IDs 4 and 5 stay valid on ATT Read/Write even when
+// omitted from the 249-byte standard or 161-byte desktop Report Map.
 static void apply_slot_profile(int slot) {
-    bool full = slot_has_gamepad(slot);
-    if (profile_initialized && active_profile_full == full) return;
-    uint16_t map_len = full ? (uint16_t)sizeof(hid_report_map) : (uint16_t)HID_REPORT_MAP_STANDARD_LEN;
+    ble_hid_profile_t prof = slot_profile(slot);
+    if (profile_initialized && active_profile == prof) return;
+    uint16_t map_len = profile_report_map_len(prof);
     hids_device_init_with_storage(0, hid_report_map, map_len, HID_REPORT_COUNT, hid_report_storage);
-    active_profile_full = full;
+    active_profile = prof;
     profile_initialized = true;
 }
 
@@ -1332,21 +1423,34 @@ uint32_t ble_hid_connect_count(void) {
 }
 
 const char *ble_hid_profile_name(ble_hid_profile_t profile) {
-    return profile == BLE_HID_PROFILE_FULL ? "full" : "standard";
+    switch (profile) {
+        case BLE_HID_PROFILE_FULL:    return "full";
+        case BLE_HID_PROFILE_DESKTOP: return "desktop";
+        case BLE_HID_PROFILE_STANDARD:
+        default:                      return "standard";
+    }
 }
 
 const char *ble_hid_active_profile_name(void) {
     if (!ble_up) return "off";
     ctx_lock();
-    const char *name = active_profile_full ? "full" : "standard";
+    const char *name = ble_hid_profile_name(active_profile);
     ctx_unlock();
     return name;
+}
+
+bool ble_hid_has_touch(void) {
+    if (!ble_up) return false;
+    ctx_lock();
+    bool has = active_profile != BLE_HID_PROFILE_DESKTOP;
+    ctx_unlock();
+    return has;
 }
 
 bool ble_hid_has_gamepad(void) {
     if (!ble_up) return false;
     ctx_lock();
-    bool has = active_profile_full;
+    bool has = active_profile == BLE_HID_PROFILE_FULL;
     ctx_unlock();
     return has;
 }
@@ -1426,7 +1530,7 @@ ble_hid_result_t ble_hid_start_pairing(int slot, const char *name, uint32_t time
 ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t timeout_s, ble_hid_profile_t profile) {
     if (!ble_up) return BLE_HID_ERR_DISABLED;
     if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_ERR_BAD_SLOT;
-    if (profile != BLE_HID_PROFILE_STANDARD && profile != BLE_HID_PROFILE_FULL) return BLE_HID_ERR_BAD_PROFILE;
+    if (!valid_profile(profile)) return BLE_HID_ERR_BAD_PROFILE;
     if (name && name[0] && !valid_name(name)) return BLE_HID_ERR_BAD_NAME;
     if (timeout_s == 0) timeout_s = BLE_PAIR_TIMEOUT_DEFAULT_S;
     if (timeout_s > BLE_PAIR_TIMEOUT_MAX_S) timeout_s = BLE_PAIR_TIMEOUT_MAX_S;
@@ -1451,11 +1555,7 @@ ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t t
         s->peer_addr_type = 0;
         memset(s->peer_addr, 0, sizeof(s->peer_addr));
         if (name && name[0]) snprintf(s->name, sizeof(s->name), "%s", name);
-        if (profile == BLE_HID_PROFILE_FULL) {
-            store.slot_standard_mask &= (uint16_t)~(1u << slot);
-        } else {
-            store.slot_standard_mask |= (uint16_t)(1u << slot);
-        }
+        set_slot_profile_bits(slot, profile);
         store.active_slot = (uint8_t)slot;
         store_mark_dirty();
 
@@ -1481,28 +1581,23 @@ ble_hid_result_t ble_hid_start_pairing_ex(int slot, const char *name, uint32_t t
 ble_hid_result_t ble_hid_set_slot_profile(int slot, ble_hid_profile_t profile) {
     if (!ble_up) return BLE_HID_ERR_DISABLED;
     if (slot < 0 || slot >= BLE_SLOT_COUNT) return BLE_HID_ERR_BAD_SLOT;
-    if (profile != BLE_HID_PROFILE_STANDARD && profile != BLE_HID_PROFILE_FULL) return BLE_HID_ERR_BAD_PROFILE;
+    if (!valid_profile(profile)) return BLE_HID_ERR_BAD_PROFILE;
 
     ble_hid_result_t r = BLE_HID_OK;
     ctx_lock();
     if (pairing && slot == store.active_slot) {
         r = BLE_HID_ERR_BUSY;
-    } else {
-        uint16_t bit = (uint16_t)(1u << slot);
-        uint16_t next = (profile == BLE_HID_PROFILE_FULL) ? (uint16_t)(store.slot_standard_mask & (uint16_t)~bit)
-                                                          : (uint16_t)(store.slot_standard_mask | bit);
-        if (next != store.slot_standard_mask) {
-            store.slot_standard_mask = next;
-            store_mark_dirty();
-            if (slot == store.active_slot) {
-                if (con_handle != HCI_CON_HANDLE_INVALID) {
-                    if (store.slots[slot].paired) want_directed_reconnect();
-                    restart_link();
-                } else if (hci_working) {
-                    apply_advertising();
-                } else {
-                    apply_slot_profile(slot);
-                }
+    } else if (slot_profile(slot) != profile) {
+        set_slot_profile_bits(slot, profile);
+        store_mark_dirty();
+        if (slot == store.active_slot) {
+            if (con_handle != HCI_CON_HANDLE_INVALID) {
+                if (store.slots[slot].paired) want_directed_reconnect();
+                restart_link();
+            } else if (hci_working) {
+                apply_advertising();
+            } else {
+                apply_slot_profile(slot);
             }
         }
     }
@@ -1544,7 +1639,7 @@ ble_hid_result_t ble_hid_forget_slot(int slot) {
     }
     remove_bond(s);
     memset(s, 0, sizeof(*s));
-    store.slot_standard_mask |= (uint16_t)(1u << slot);
+    set_slot_profile_bits(slot, BLE_HID_PROFILE_STANDARD);
     if (slot == store.active_slot && con_handle == HCI_CON_HANDLE_INVALID) {
         apply_slot_profile(slot);
     }
@@ -1553,12 +1648,18 @@ ble_hid_result_t ble_hid_forget_slot(int slot) {
     return BLE_HID_OK;
 }
 
+static bool active_profile_supports_report(uint8_t report_id) {
+    if (report_id == REPORT_ID_GAMEPAD) return active_profile == BLE_HID_PROFILE_FULL;
+    if (report_id == REPORT_ID_TOUCH) return active_profile != BLE_HID_PROFILE_DESKTOP;
+    return true;
+}
+
 static bool submit_report(uint8_t report_id, const uint8_t *data, uint8_t len) {
     if (!ble_up) return false;
     bool ok = false;
     ctx_lock();
     if (con_handle != HCI_CON_HANDLE_INVALID && con_verified && conn_epoch != 0 &&
-        (report_id != REPORT_ID_GAMEPAD || active_profile_full)) {
+        active_profile_supports_report(report_id)) {
         if (report_pending && absolute_time_diff_us(pending_since, get_absolute_time()) > REPORT_STALE_MS * 1000) {
             report_pending = false; // can-send-now never arrived; drop the stale report
         }
@@ -1682,7 +1783,7 @@ int ble_hid_slots_json(char *buf, size_t cap) {
     // The lock is recursive, so the state name is taken from the same snapshot.
     const char *state = ble_hid_state_name();
     const char *adv = ble_hid_adv_mode_name();
-    const char *active_prof = active_profile_full ? "full" : "standard";
+    const char *active_prof = ble_hid_profile_name(active_profile);
     bool connected = con_handle != HCI_CON_HANDLE_INVALID && con_verified;
     uint32_t remaining_s = 0;
     if (pairing) {
@@ -1734,7 +1835,7 @@ const char *ble_hid_result_message(ble_hid_result_t r) {
         case BLE_HID_ERR_BAD_NAME:    return "invalid name (1-31 of A-Z a-z 0-9 space . _ -, not all digits)";
         case BLE_HID_ERR_NOT_PAIRED:  return "slot not paired";
         case BLE_HID_ERR_NAME_IN_USE: return "name already used by another slot";
-        case BLE_HID_ERR_BAD_PROFILE: return "profile must be 'standard' or 'full'";
+        case BLE_HID_ERR_BAD_PROFILE: return "profile must be 'standard', 'desktop', or 'full'";
         case BLE_HID_ERR_BUSY:        return "cannot change profile while slot is pairing";
         default:                      return "error";
     }

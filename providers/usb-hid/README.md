@@ -409,11 +409,31 @@ BTstack's LE Device DB (16 entries); the slot table maps each bond to its slot.
 
 | Operation | Behavior |
 | --- | --- |
-| `pair <slot> [--name N] [--timeout-s 60] [--profile standard\|full]` | Drops any BLE link, deletes the slot's previous bond, makes it the active slot, sets its BLE HID profile (default `standard`: keyboard + mouse + consumer + touch, 249 B report map, iOS/iPadOS-safe; opt-in `full`: adds Report ID 5 gamepad, 317 B, for non-iOS hosts), and advertises discoverably for 1-300 s. The first host to complete pairing is bound to the slot; pairing then ends. On timeout the dongle stops advertising (the slot is unpaired). |
-| `profile <slot\|name> <standard\|full>` | Updates a slot's persisted BLE HID profile without clearing its bond (rejected with `409` while the slot is actively pairing). Returns `"re_pair_required": true` if the slot is already paired and the profile changed: hosts cache the HID Report Map at pairing time, so forget and re-pair on the host for a profile change to take effect. Existing pre-`0.9.0` bonds automatically retain `full` on OTA upgrade, while fresh pairings default to `standard`. Both profiles share one GATT database (`ble_hid.gatt`), keeping `GATT_DATABASE_HASH` and persisted CCCDs intact across slots and OTA updates. |
+| `pair <slot> [--name N] [--timeout-s 60] [--profile standard\|desktop\|full]` | Drops any BLE link, deletes the slot's previous bond, makes it the active slot, sets its BLE HID profile (default `standard`: keyboard + mouse + consumer + touch, 249 B report map, iOS/iPadOS-safe; opt-in `desktop`: keyboard + relative mouse + consumer only, 161 B prefix omitting touch and gamepad so ChromeOS / older Linux kernels bind `hid-generic` instead of `hid-multitouch` and expose `REL_X`/`REL_Y`; opt-in `full`: adds Report ID 5 gamepad, 317 B, for non-iOS hosts), and advertises discoverably for 1-300 s. The first host to complete pairing is bound to the slot; pairing then ends. On timeout the dongle stops advertising (the slot is unpaired). |
+| `profile <slot\|name> <standard\|desktop\|full>` | Updates a slot's persisted BLE HID profile without clearing its bond (rejected with `409` while the slot is actively pairing or while an OTA trial is `pending_buy`). Returns `"re_pair_required": true` if the slot is already paired and the profile changed: hosts cache the HID Report Map at pairing time, so forget and re-pair on the host for a profile change to take effect. BLE requests for reports omitted by the active slot's profile (touch on `desktop`; gamepad on `standard` or `desktop`) are rejected with `409` on both single endpoints and atomic `/batch` requests (USB HID interfaces are unaffected). Existing pre-`0.9.0` bonds automatically retain `full` on OTA upgrade, existing `0.9.0`/`0.9.1` bonds keep their stored `standard`/`full` choice, and fresh pairings default to `standard`. All profiles share one GATT database (`ble_hid.gatt`), keeping `GATT_DATABASE_HASH` and persisted CCCDs intact across slots and OTA updates. |
 | `select <slot\|name>` | Requires a paired slot (`409 slot not paired` otherwise). Drops the current link, switches to the slot's address and profile, and advertises for reconnection; only that slot's bonded host can complete a connection. Persists the active slot. Selecting the slot that is already connected does nothing. |
 | `disconnect` | Drops the link and stops advertising until the next `select` or `pair`. After a reboot the active slot advertises again. |
 | `forget <slot\|name>` | Deletes the slot's bond, clears its name, and resets its profile to `standard`. If it is the active slot, the link drops and advertising stops. |
+
+**ChromeOS relative mouse (`desktop` profile, v0.9.2+):** On ChromeOS devices
+whose kernel binds composite BLE HID descriptors containing a Digitizer /
+Touch Screen collection to `hid-multitouch` (observed on ChromeOS Linux 5.4),
+the 249-byte `standard` map does not expose relative pointer axes
+(`REL_X`/`REL_Y`). Pair ChromeOS slots with `--profile desktop` (the 161-byte
+keyboard + relative mouse + consumer prefix, omitting touch and gamepad) so the
+kernel binds `hid-generic` and exposes both pointer axes:
+
+```sh
+bin/machine-control --target <dongle> hid ble pair <slot> --name <label> --profile desktop
+```
+
+If a Chromebook was previously paired on `standard`, forget the old
+`Pico-HID-<slot>` entry in ChromeOS Bluetooth settings and re-pair with
+`--profile desktop` (or update with `hid ble profile <slot> desktop` and then
+forget/re-pair) because ChromeOS caches the HID Report Map at pairing time.
+Over BLE, `touch/*` and `gamepad/*` (and matching `/batch` steps) return `409`
+while a `desktop` slot is active; USB touchscreen and gamepad remain available
+whenever USB is attached.
 
 Outside pairing mode, the dongle rejects new pairing requests and
 disconnects any connection that does not encrypt with the active slot's
@@ -454,15 +474,36 @@ bound to another slot moves it: the other slot is marked unpaired.
 | `0x3FD000`-`0x3FEFFF` | BTstack TLV flash bank (bonds), the SDK default `PICO_FLASH_BANK_STORAGE_OFFSET` |
 | `0x3FF000`-`0x3FFFFF` | Left free by the SDK for RP2350 erratum E10 |
 
-The slot table (v2, v0.8.0+) is a 656-byte record (written across three
-256-byte flash pages, 768 bytes total) with a magic number, version, length,
-active slot, persisted LED mode (`auto`/`off`/`on`), sixteen slot entries, and
-CRC-32; a record that fails any check loads as sixteen empty slots with LED
-mode `auto`. On upgrade from v0.4.0–v0.7.0 (v1 6-slot, 256-byte record), the
-firmware automatically migrates slots `0`..`5` and `active_slot` into v2,
-leaves slots `6`..`15` empty with LED mode `auto`, preserves the deterministic
-Random Static addresses for slots `0`..`5` byte-for-byte so existing bonds
-survive OTA untouched, and writes v2 on the main loop.
+The slot table (v2, v0.8.0+) is a 656-byte base record (`magic = "HBLS"`,
+version `2`, length `656`, active slot, persisted LED mode `auto`/`off`/`on`,
+`slot_standard_mask`, sixteen slot entries, and CRC-32) written across three
+256-byte flash pages (768 bytes total). From v0.9.2, an optional 20-byte
+CRC-protected extension trailer (`magic = "HBLX"`, version `1`,
+`slot_desktop_mask`, bound `base_crc32`, and its own CRC-32) is stored in bytes
+`656..675` of the existing page-2 padding (still 768 bytes / 3 flash pages,
+zero sector or partition layout change). Each `desktop` slot also keeps its
+`slot_standard_mask` bit set, so:
+
+- **Upgrade from v0.4.0–v0.7.0 (v1 6-slot, 256 B):** automatically migrates
+  slots `0`..`5` (paired slots retain `full`, unpaired default to `standard`),
+  leaves slots `6`..`15` empty with LED mode `auto`, preserves deterministic
+  Random Static addresses byte-for-byte, and defers writing flash until an OTA
+  trial boot is confirmed (`!pending_buy`).
+- **Upgrade from v0.8.0 / v0.9.0 / v0.9.1 (v2, no `HBLX` trailer):** loads the
+  656-byte v2 record with `slot_desktop_mask = 0` and zero boot-time flash
+  writes; pre-`0.9.0` bonds (`slot_standard_mask == 0`) remain `full` and
+  `0.9.0`/`0.9.1` `standard`/`full` slots stay unchanged.
+- **OTA trial rollback & manual downgrade to v0.8.0–v0.9.1:** while an OTA
+  trial boot is `pending_buy`, flash writes are deferred and `ble pair`,
+  `ble profile`, and `ble forget` return `409`, so a watchdog rollback always
+  sees the untouched pre-OTA sector. Even after confirmation, bytes `0..655`
+  remain a valid v2 `slot_store_t` with a valid CRC-32, so downgrading to
+  v0.8.0–v0.9.1 preserves all 16 slots, names, LED mode, and bonds (`desktop`
+  slots degrade cleanly to `standard` on v0.9.0/v0.9.1).
+
+A base record that fails any check loads as sixteen empty `standard` slots with
+LED mode `auto`; a corrupted or mismatched `HBLX` trailer is ignored without
+discarding the valid v2 slots.
 Compile-time asserts keep the sector below the TLV bank, and at boot the
 firmware refuses to write it if the image would reach it. Writes are
 deferred to the main loop and run through `flash_safe_execute()`, never

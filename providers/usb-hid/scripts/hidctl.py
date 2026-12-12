@@ -80,7 +80,7 @@ LAN_CONNECT_TIMEOUT = 2.5
 VIA_CHOICES = ("auto", "lan", "relay")
 TRANSPORT_CHOICES = ("auto", "usb", "ble")
 LED_MODES = ("auto", "off", "on")
-BLE_PROFILE_CHOICES = ("standard", "full")
+BLE_PROFILE_CHOICES = ("standard", "desktop", "full")
 BLE_SLOT_COUNT = 16
 BLE_PAIR_TIMEOUT_DEFAULT = 60
 BLE_PAIR_TIMEOUT_MAX = 300
@@ -1782,11 +1782,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Pairing window in seconds (1-{BLE_PAIR_TIMEOUT_MAX}, default "
                              f"{BLE_PAIR_TIMEOUT_DEFAULT})")
     p_pair.add_argument("--profile", choices=BLE_PROFILE_CHOICES, default=None,
-                        help="BLE HID profile: standard (default, iOS-safe: kbd+mouse+consumer+touch) "
-                             "or full (adds gamepad; non-iOS hosts)")
+                        help="BLE HID profile: standard (default, iOS-safe: kbd+mouse+consumer+touch, 249 B), "
+                             "desktop (kbd+mouse+consumer only, 161 B; ChromeOS/Linux hid-generic relative mouse), "
+                             "or full (adds gamepad, 317 B; non-iOS hosts)")
     p_select = ble_sub.add_parser("select", help="Switch BLE output to a paired slot")
     p_select.add_argument("slot_or_name")
-    p_prof = ble_sub.add_parser("profile", help="Set a slot's BLE HID profile (standard or full); "
+    p_prof = ble_sub.add_parser("profile", help="Set a slot's BLE HID profile (standard, desktop, or full); "
                                                 "paired hosts cache the report map until re-paired")
     p_prof.add_argument("slot_or_name")
     p_prof.add_argument("profile", choices=BLE_PROFILE_CHOICES)

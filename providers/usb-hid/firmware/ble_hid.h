@@ -45,8 +45,9 @@ typedef enum {
 } ble_led_mode_t;
 
 typedef enum {
-    BLE_HID_PROFILE_STANDARD = 0, /* Keyboard + Mouse + Consumer + Touchscreen (iOS/iPadOS-safe) */
-    BLE_HID_PROFILE_FULL = 1,     /* Standard + Gamepad (Report ID 5; Android/Windows/Linux/macOS) */
+    BLE_HID_PROFILE_STANDARD = 0, /* Keyboard + Mouse + Consumer + Touchscreen (249 B; iOS/iPadOS-safe) */
+    BLE_HID_PROFILE_FULL = 1,     /* Standard + Gamepad (317 B; Android/Windows/Linux/macOS) */
+    BLE_HID_PROFILE_DESKTOP = 2,  /* Keyboard + Mouse + Consumer (161 B; no touch/gamepad, ChromeOS hid-generic) */
 } ble_hid_profile_t;
 
 typedef enum {
@@ -56,7 +57,7 @@ typedef enum {
     BLE_HID_ERR_BAD_NAME,
     BLE_HID_ERR_NOT_PAIRED,    /* select of a slot with no bonded host */
     BLE_HID_ERR_NAME_IN_USE,   /* another slot already has this name */
-    BLE_HID_ERR_BAD_PROFILE,   /* profile not standard|full */
+    BLE_HID_ERR_BAD_PROFILE,   /* profile not standard|desktop|full */
     BLE_HID_ERR_BUSY,          /* cannot change profile while slot is pairing */
 } ble_hid_result_t;
 
@@ -120,10 +121,12 @@ uint32_t ble_hid_last_connected_ms(void);
 uint8_t ble_hid_last_disconnect_reason(void);
 /* Verified connections (bonded reconnect or completed pairing) since boot. */
 uint32_t ble_hid_connect_count(void);
-/* Active BLE HID profile: "standard", "full", or "off" when BLE is disabled. */
+/* Active BLE HID profile: "standard", "desktop", "full", or "off" when BLE is disabled. */
 const char *ble_hid_active_profile_name(void);
 const char *ble_hid_profile_name(ble_hid_profile_t profile);
-/* True when the active GATT database includes Gamepad (Report ID 5). */
+/* True when the active Report Map includes Touchscreen (Report ID 4). */
+bool ble_hid_has_touch(void);
+/* True when the active Report Map includes Gamepad (Report ID 5). */
 bool ble_hid_has_gamepad(void);
 /* Bitmask of HID input report IDs (bit N = Report ID N) with CCCD enabled. */
 uint16_t ble_hid_cccd_mask(void);

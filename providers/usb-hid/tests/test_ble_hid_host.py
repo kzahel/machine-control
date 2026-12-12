@@ -16,18 +16,24 @@ drives it through ctypes to verify:
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import hid_desc_util  # noqa: E402
+
 PROVIDER = HERE.parent
 HARNESS = HERE / "firmware_host"
 FIRMWARE = PROVIDER / "firmware"
@@ -36,9 +42,14 @@ CC = shutil.which(os.environ.get("CC", "cc")) or shutil.which("gcc") or shutil.w
 SLOT_STORE_MAGIC = 0x534C4248
 SLOT_STORE_V1_VERSION = 1
 SLOT_STORE_VERSION = 2
+SLOT_STORE_EXT_MAGIC = 0x584C4248
+SLOT_STORE_EXT_VERSION = 1
 SLOT_REC_SIZE = 40
 BLE_SLOT_COUNT = 16
 BLE_PAIR_STALE_CONN_TIMEOUT_MS = 8000
+BLE_PROFILE_STANDARD = 0
+BLE_PROFILE_FULL = 1
+BLE_PROFILE_DESKTOP = 2
 
 _build_dir: tempfile.TemporaryDirectory | None = None
 _lib_path: Path | None = None
@@ -82,7 +93,13 @@ def load_fresh_lib() -> ctypes.CDLL:
         getattr(lib, name).restype = ctypes.c_char_p
     lib.t_start_pairing_ex.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int]
     lib.t_set_slot_profile.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.t_last_hids_desc_bytes.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.t_send_keyboard.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+    lib.t_send_mouse.argtypes = [ctypes.c_uint8, ctypes.c_int8, ctypes.c_int8]
+    lib.t_send_consumer.argtypes = [ctypes.c_uint16]
+    lib.t_send_touch.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint16, ctypes.c_uint16]
     lib.t_send_gamepad.argtypes = [ctypes.c_uint16]
+    lib.t_inject_can_send_now.argtypes = [ctypes.c_uint16]
     lib.t_inject_cccd_enable.argtypes = [ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint8]
     lib.t_flash_write_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.t_flash_read_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -148,7 +165,9 @@ class BleSlotMigrationAndPersistenceTests(unittest.TestCase):
         lib = load_fresh_lib()
         self.assertEqual(lib.t_sizeof_slot_store_v1(), 256)
         self.assertEqual(lib.t_sizeof_slot_store_v2(), 656)
-        self.assertEqual(lib.t_slot_store_flash_size(), 768)  # 3 * FLASH_PAGE_SIZE
+        self.assertEqual(lib.t_sizeof_slot_store_ext(), 20)
+        self.assertEqual(lib.t_slot_store_record_size(), 676)
+        self.assertEqual(lib.t_slot_store_flash_size(), 768)  # 3 * FLASH_PAGE_SIZE (unchanged)
 
     def test_v1_to_v2_migration_preserves_slots_and_macs(self) -> None:
         lib = load_fresh_lib()
@@ -759,6 +778,247 @@ class BleSlotProfileAndCccdTests(unittest.TestCase):
         lib.t_inject_disconnect(0x0092, 0x13)
         lib.t_task(1)
         self.assertEqual(lib.t_flash_program_count(), flash_writes_before + 1)
+
+    def test_desktop_profile_161b_prefix_gating_and_persistence(self) -> None:
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        # Default slot 0 is 'standard' (249 B: touch enabled, gamepad disabled).
+        self.assertEqual(lib.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib.t_has_touch(), 1)
+        self.assertEqual(lib.t_has_gamepad(), 0)
+        self.assertEqual(lib.t_last_hids_desc_len(), 249)
+
+        # Pair slot 3 with 'desktop' (161 B prefix: kbd + relative mouse + consumer only).
+        self.assertEqual(lib.t_start_pairing_ex(3, b"chromebook", 60, BLE_PROFILE_DESKTOP), 0)
+        self.assertEqual(lib.t_active_profile_name().decode(), "desktop")
+        self.assertEqual(lib.t_has_touch(), 0)
+        self.assertEqual(lib.t_has_gamepad(), 0)
+        self.assertEqual(lib.t_last_att_db_tag(), 1)
+        self.assertEqual(lib.t_last_hids_desc_len(), 161)
+        self.assertEqual(lib.t_last_hids_report_count(), 7)
+
+        # Verify the exact 161-byte prefix passed to BTstack matches the v0.5.0 map
+        # and omits Digitizer/Touch Screen (0x0D/0x04) and Game Pad (0x01/0x05).
+        desc_buf = ctypes.create_string_buffer(512)
+        nbytes = lib.t_last_hids_desc_bytes(desc_buf, 512)
+        self.assertEqual(nbytes, 161)
+        desktop_bytes = desc_buf.raw[:nbytes]
+        self.assertEqual(hashlib.sha256(desktop_bytes).hexdigest(), hid_desc_util.LEGACY_BLE_MAP_SHA256)
+        parsed = hid_desc_util.parse_descriptor(list(desktop_bytes))
+        self.assertEqual(parsed["app_usages"], [(0x01, 0x06), (0x01, 0x02), (0x0C, 0x01)])
+        self.assertEqual(parsed["bits"], {("in", 1): 64, ("out", 1): 8, ("in", 2): 40, ("in", 3): 16})
+
+        # Complete pairing on slot 3: keyboard, mouse, and consumer succeed;
+        # touch and gamepad are rejected at the BLE report-submission layer.
+        peer_cb = b"\xaa\xbb\xcc\xdd\xee\x03"
+        lib.t_set_le_db_identity(0, 1, peer_cb)
+        lib.t_inject_le_connect(0x00A1)
+        lib.t_inject_just_works_req(0x00A1)
+        lib.t_inject_pairing_complete(0x00A1, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+
+        req_before = lib.t_can_send_now_req_calls()
+        self.assertEqual(lib.t_send_touch(1, 1, 1000, 2000), 0)
+        self.assertEqual(lib.t_send_gamepad(0x0001), 0)
+        self.assertEqual(lib.t_can_send_now_req_calls(), req_before)
+
+        self.assertEqual(lib.t_send_mouse(0, 12, -5), 1)
+        lib.t_inject_can_send_now(0x00A1)
+        self.assertEqual(lib.t_last_sent_report_id(), 2)
+        self.assertEqual(lib.t_send_keyboard(0, 0x04), 1)
+        lib.t_inject_can_send_now(0x00A1)
+        self.assertEqual(lib.t_last_sent_report_id(), 1)
+        self.assertEqual(lib.t_send_consumer(0x00E2), 1)
+        lib.t_inject_can_send_now(0x00A1)
+        self.assertEqual(lib.t_last_sent_report_id(), 3)
+
+        # Persist after post-pairing flash defer window, reboot, and confirm 'desktop' survives.
+        lib.t_advance_ms(2000)
+        lib.t_task(1)
+        flash_buf = ctypes.create_string_buffer(768)
+        lib.t_flash_read_raw(flash_buf, 768)
+
+        lib2 = load_fresh_lib()
+        lib2.t_flash_write_raw(flash_buf.raw, 768)
+        self.assertEqual(lib2.t_init(), 1)
+        lib2.t_hci_working()
+        self.assertEqual(lib2.t_active_slot(), 3)
+        self.assertEqual(lib2.t_active_profile_name().decode(), "desktop")
+        self.assertEqual(lib2.t_has_touch(), 0)
+        self.assertEqual(lib2.t_has_gamepad(), 0)
+        self.assertEqual(lib2.t_last_hids_desc_len(), 161)
+        self.assertEqual(lib2.t_store_dirty(), 0)
+        self.assertGreater(lib2.t_slots_json(3072), 0)
+        doc = json.loads(lib2.t_slots_json_str().decode())
+        self.assertEqual(doc["profile"], "desktop")
+        self.assertEqual(doc["slots"][3]["profile"], "desktop")
+        self.assertEqual(doc["slots"][0]["profile"], "standard")
+
+        # Switching desktop -> standard must dirty and flush flash (only HBLX trailer changes!).
+        self.assertEqual(lib2.t_set_slot_profile(3, BLE_PROFILE_STANDARD), 0)
+        self.assertEqual(lib2.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib2.t_has_touch(), 1)
+        self.assertEqual(lib2.t_has_gamepad(), 0)
+        self.assertEqual(lib2.t_last_hids_desc_len(), 249)
+        self.assertEqual(lib2.t_store_dirty(), 1)
+        lib2.t_task(1)
+        self.assertEqual(lib2.t_flash_program_count(), 1)
+
+        # Reboot confirms standard stuck (not reverted to desktop).
+        flash_buf2 = ctypes.create_string_buffer(768)
+        lib2.t_flash_read_raw(flash_buf2, 768)
+        lib3 = load_fresh_lib()
+        lib3.t_flash_write_raw(flash_buf2.raw, 768)
+        self.assertEqual(lib3.t_init(), 1)
+        lib3.t_hci_working()
+        self.assertEqual(lib3.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib3.t_last_hids_desc_len(), 249)
+
+        # Switching standard -> desktop and forgetting resets back to standard.
+        self.assertEqual(lib3.t_set_slot_profile(3, BLE_PROFILE_DESKTOP), 0)
+        self.assertEqual(lib3.t_active_profile_name().decode(), "desktop")
+        self.assertEqual(lib3.t_forget_slot(3), 0)
+        self.assertEqual(lib3.t_active_profile_name().decode(), "standard")
+        self.assertEqual(lib3.t_last_hids_desc_len(), 249)
+        self.assertGreater(lib3.t_slots_json(3072), 0)
+        self.assertEqual(json.loads(lib3.t_slots_json_str().decode())["slots"][3]["profile"], "standard")
+
+    def test_connected_slot_profile_switch_disconnects_and_reloads_report_map(self) -> None:
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        # Pair slot 2 as 'standard' (249 B) and verify touch report works while connected.
+        self.assertEqual(lib.t_start_pairing_ex(2, b"chromebook", 60, BLE_PROFILE_STANDARD), 0)
+        self.assertEqual(lib.t_last_hids_desc_len(), 249)
+        lib.t_set_le_db_identity(0, 1, b"\xaa\xbb\xcc\xdd\xee\x02")
+        lib.t_inject_le_connect(0x00B1)
+        lib.t_inject_just_works_req(0x00B1)
+        lib.t_inject_pairing_complete(0x00B1, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_send_touch(1, 1, 500, 500), 1)
+        lib.t_inject_can_send_now(0x00B1)
+
+        # Switch connected slot 2 to 'desktop': drops link immediately (ending epoch so no more
+        # reports send on the old link), and reloads the 161 B map on disconnection complete.
+        disc_before = lib.t_disconnect_calls()
+        self.assertEqual(lib.t_set_slot_profile(2, BLE_PROFILE_DESKTOP), 0)
+        self.assertEqual(lib.t_disconnect_calls(), disc_before + 1)
+        self.assertEqual(lib.t_is_connected(), 0)
+        self.assertEqual(lib.t_send_touch(1, 1, 500, 500), 0)
+
+        lib.t_inject_disconnect(0x00B1, 0x16)
+        self.assertEqual(lib.t_active_profile_name().decode(), "desktop")
+        self.assertEqual(lib.t_has_touch(), 0)
+        self.assertEqual(lib.t_has_gamepad(), 0)
+        self.assertEqual(lib.t_last_hids_desc_len(), 161)
+        self.assertEqual(lib.t_last_hids_report_count(), 7)
+        self.assertEqual(lib.t_last_att_db_tag(), 1)
+
+    def test_v091_rollback_and_forward_backward_flash_compatibility(self) -> None:
+        uid = bytes([0xE6, 0x61, 0x41, 0x03, 0xE7, 0x12, 0x34, 0x56])
+        lib = load_fresh_lib()
+        lib.t_set_uid(uid)
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        # Populate a mixed 0.9.2 flash sector: desktop (slot 3), standard (slot 1), full (slot 5), LED off.
+        peer_cb = bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x03])
+        peer_ios = bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x01])
+        peer_and = bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x05])
+        lib.t_populate_slot_for_test(3, b"chromebook", 1, 0, peer_cb)
+        lib.t_populate_slot_for_test(1, b"iphone", 1, 1, peer_ios)
+        lib.t_populate_slot_for_test(5, b"pixel9", 1, 1, peer_and)
+        self.assertEqual(lib.t_set_slot_profile(3, BLE_PROFILE_DESKTOP), 0)
+        self.assertEqual(lib.t_set_slot_profile(1, BLE_PROFILE_STANDARD), 0)
+        self.assertEqual(lib.t_set_slot_profile(5, BLE_PROFILE_FULL), 0)
+        self.assertEqual(lib.t_set_led_mode(1), 1)
+        self.assertEqual(lib.t_select_slot(3), 0)
+
+        # Pending OTA buy (persist_allowed=0) writes nothing to flash.
+        lib.t_task(0)
+        self.assertEqual(lib.t_flash_erase_count(), 0)
+        self.assertEqual(lib.t_flash_program_count(), 0)
+
+        # Confirming OTA (persist_allowed=1) writes the 768-byte 3-page image (656 B v2 + 20 B HBLX).
+        lib.t_task(1)
+        self.assertEqual(lib.t_flash_program_count(), 1)
+        self.assertEqual(lib.t_flash_last_program_len(), 768)
+
+        raw_buf = ctypes.create_string_buffer(768)
+        lib.t_flash_read_raw(raw_buf, 768)
+        raw = raw_buf.raw
+
+        # Verify v0.9.1 rollback compatibility: bytes 0..655 are an exact valid v2 slot_store_t
+        # with valid CRC-32, preserving all 16 slots, names, bonds, active_slot, and led_mode.
+        magic, ver, length, active, led_mode, std_mask = struct.unpack_from("<IHHBBH", raw, 0)
+        self.assertEqual((magic, ver, length, active, led_mode), (SLOT_STORE_MAGIC, SLOT_STORE_VERSION, 656, 3, 1))
+        base_crc, = struct.unpack_from("<I", raw, 652)
+        self.assertEqual(base_crc, zlib.crc32(raw[:652]) & 0xFFFFFFFF)
+        # Slot 5 ('full') has standard bit = 0; slot 1 ('standard') and slot 3 ('desktop') have bit = 1
+        # so rolling back to v0.9.0/v0.9.1 preserves 'full' and safely degrades 'desktop' -> 'standard'.
+        self.assertEqual((std_mask >> 5) & 1, 0)
+        self.assertEqual((std_mask >> 1) & 1, 1)
+        self.assertEqual((std_mask >> 3) & 1, 1)
+
+        def decode_v091_slot(buf: bytes, slot_idx: int) -> tuple[str, int, int, bytes]:
+            off = 12 + slot_idx * SLOT_REC_SIZE
+            name = buf[off:off + 32].split(b"\x00", 1)[0].decode("ascii")
+            paired, addr_type = struct.unpack_from("<BB", buf, off + 32)
+            peer = buf[off + 34:off + 40]
+            return name, paired, addr_type, peer
+
+        self.assertEqual(decode_v091_slot(raw, 3), ("chromebook", 1, 0, peer_cb))
+        self.assertEqual(decode_v091_slot(raw, 1), ("iphone", 1, 1, peer_ios))
+        self.assertEqual(decode_v091_slot(raw, 5), ("pixel9", 1, 1, peer_and))
+
+        # Verify HBLX trailer sits in bytes 656..675 with bound base_crc32 and 0xFF padding in 676..767.
+        ext_magic, ext_ver, ext_len, desk_mask, ext_res, ext_base_crc, ext_crc = struct.unpack_from("<IHHHHII", raw, 656)
+        self.assertEqual((ext_magic, ext_ver, ext_len, desk_mask, ext_res, ext_base_crc),
+                         (SLOT_STORE_EXT_MAGIC, SLOT_STORE_EXT_VERSION, 20, 1 << 3, 0, base_crc))
+        self.assertEqual(ext_crc, zlib.crc32(raw[656:672]) & 0xFFFFFFFF)
+        self.assertEqual(raw[676:768], b"\xff" * 92)
+
+        # Simulate upgrading from v0.9.1 (bytes 0..655 intact, bytes 656..767 erased to 0xFF):
+        # all bonds, names, MACs, and standard/full profiles load cleanly with zero boot flash write.
+        v091_sector = raw[:656] + b"\xff" * (768 - 656)
+        lib_from_091 = load_fresh_lib()
+        lib_from_091.t_set_uid(uid)
+        lib_from_091.t_flash_write_raw(v091_sector, len(v091_sector))
+        self.assertEqual(lib_from_091.t_init(), 1)
+        lib_from_091.t_hci_working()
+        self.assertEqual(lib_from_091.t_store_dirty(), 0)
+        self.assertEqual(lib_from_091.t_active_slot(), 3)
+        self.assertEqual(lib_from_091.t_get_led_mode(), 1)
+        self.assertGreater(lib_from_091.t_slots_json(3072), 0)
+        slots_091 = json.loads(lib_from_091.t_slots_json_str().decode())["slots"]
+        self.assertEqual((slots_091[3]["name"], slots_091[3]["paired"], slots_091[3]["profile"]),
+                         ("chromebook", True, "standard"))
+        self.assertEqual((slots_091[1]["name"], slots_091[1]["paired"], slots_091[1]["profile"]),
+                         ("iphone", True, "standard"))
+        self.assertEqual((slots_091[5]["name"], slots_091[5]["paired"], slots_091[5]["profile"]),
+                         ("pixel9", True, "full"))
+        self.assertEqual(slots_091[3]["addr"], fnv1a_slot_addr(uid, 3))
+
+        # Corrupted HBLX trailer (bad CRC or mismatched base_crc32) must NOT wipe the valid v2 slots.
+        bad_ext = bytearray(raw)
+        bad_ext[664] ^= 0xFF  # corrupt base_crc32 inside HBLX
+        lib_bad_ext = load_fresh_lib()
+        lib_bad_ext.t_flash_write_raw(bytes(bad_ext), len(bad_ext))
+        self.assertEqual(lib_bad_ext.t_init(), 1)
+        lib_bad_ext.t_hci_working()
+        self.assertGreater(lib_bad_ext.t_slots_json(3072), 0)
+        slots_bad = json.loads(lib_bad_ext.t_slots_json_str().decode())["slots"]
+        self.assertEqual((slots_bad[3]["name"], slots_bad[3]["paired"], slots_bad[3]["profile"]),
+                         ("chromebook", True, "standard"))
+        self.assertEqual((slots_bad[5]["name"], slots_bad[5]["paired"], slots_bad[5]["profile"]),
+                         ("pixel9", True, "full"))
+        self.assertEqual(lib_bad_ext.t_lock_depth(), 0)
 
 
 if __name__ == "__main__":

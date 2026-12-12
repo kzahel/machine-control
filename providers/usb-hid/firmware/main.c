@@ -25,7 +25,7 @@
 #include "hid_report_desc.h"
 #include "ota.h"
 
-#define FW_VERSION "0.9.1"
+#define FW_VERSION "0.9.2"
 
 // USB HID interface instances (match usb_descriptors.c)
 #define HID_ITF_KBD      0
@@ -1448,6 +1448,10 @@ static bool parse_ble_profile(const char *s, ble_hid_profile_t *out) {
         *out = BLE_HID_PROFILE_STANDARD;
         return true;
     }
+    if (strcmp(s, "desktop") == 0) {
+        *out = BLE_HID_PROFILE_DESKTOP;
+        return true;
+    }
     if (strcmp(s, "full") == 0) {
         *out = BLE_HID_PROFILE_FULL;
         return true;
@@ -1985,8 +1989,13 @@ static void batch_touch_set(batch_ctx_t *b, hid_transport_t tr, bool down, int32
 }
 
 // Route for a touch step: pinned to the transport holding the contact.
+// BLE requires the active slot's profile to include Touchscreen ('standard' or 'full').
 static bool batch_touch_transport(batch_ctx_t *b, const char *step, hid_transport_t *out) {
-    return batch_transport_ex(b, step, false, b->touch.down ? &b->touch.tr : NULL, "touch contact", out);
+    if (!batch_transport_ex(b, step, false, b->touch.down ? &b->touch.tr : NULL, "touch contact", out)) return false;
+    if (*out == HID_TRANSPORT_BLE && !ble_hid_has_touch()) {
+        return batch_fail(b, 409, "ble slot profile does not include touch (use 'standard' or 'full')");
+    }
+    return true;
 }
 
 static bool batch_step_touch_tap(batch_ctx_t *b, const char *step) {
@@ -2547,7 +2556,8 @@ static int release_events(hid_transport_t t, bool touch_cmd_live, bool gamepad_c
         evs[n++] = a;
     }
     bool touch_held = (t == HID_TRANSPORT_USB) ? usb_touch_sent_held : ble_hid_touch_held();
-    if (touch_held || (touch_cmd_live && touch_cmd.tr == t)) {
+    if ((t == HID_TRANSPORT_USB || ble_hid_has_touch()) &&
+        (touch_held || (touch_cmd_live && touch_cmd.tr == t))) {
         hid_event_t lift = {.type = EV_TOUCH, .transport = (uint8_t)t, .delay_ms = 5};
         lift.u.touch.contact_id = TOUCH_CONTACT_ID;
         lift.u.touch.x = touch_sent_x[t];
@@ -2555,7 +2565,8 @@ static int release_events(hid_transport_t t, bool touch_cmd_live, bool gamepad_c
         evs[n++] = lift;
     }
     bool gp_active = (t == HID_TRANSPORT_USB) ? usb_gamepad_sent_active : ble_hid_gamepad_active();
-    if (gp_active || (gamepad_cmd_live && gamepad_tr == t)) {
+    if ((t == HID_TRANSPORT_USB || ble_hid_has_gamepad()) &&
+        (gp_active || (gamepad_cmd_live && gamepad_tr == t))) {
         hid_event_t neutral = {.type = EV_GAMEPAD, .transport = (uint8_t)t, .delay_ms = 5};
         neutral.u.gamepad.hat = PH_GAMEPAD_HAT_CENTER;
         evs[n++] = neutral;
@@ -3489,6 +3500,13 @@ static bool ble_send_event(const hid_event_t *ev) {
     }
 }
 
+static bool ble_event_supported(const hid_event_t *ev) {
+    if (ev->type == EV_MOUSE_ABS) return false;
+    if (ev->type == EV_TOUCH) return ble_hid_has_touch();
+    if (ev->type == EV_GAMEPAD) return ble_hid_has_gamepad();
+    return true;
+}
+
 // True when a BLE-routed event belongs to the current verified BLE
 // connection (the epoch it was stamped with when queued).
 static bool ble_epoch_current(const hid_event_t *ev) {
@@ -3520,7 +3538,8 @@ static void hid_note_sent(const hid_event_t *ev, hid_transport_t t);
 static int hid_submit(const hid_event_t *ev, hid_transport_t t) {
     cyw43_arch_lwip_begin();
     int r = -1;
-    if (!hid_event_stale(ev) && (t != HID_TRANSPORT_BLE || ble_epoch_current(ev))) {
+    if (!hid_event_stale(ev) && (t != HID_TRANSPORT_BLE || ble_epoch_current(ev)) &&
+        (t != HID_TRANSPORT_BLE || ble_event_supported(ev))) {
         r = (t == HID_TRANSPORT_USB ? usb_send_event(ev) : ble_send_event(ev)) ? 1 : 0;
         if (r == 1) hid_note_sent(ev, t);
     }
@@ -3578,7 +3597,7 @@ static void hid_drain_oob_releases(void) {
                     break;
                 }
             } else {
-                if (ev.type == EV_MOUSE_ABS || !ble_hid_is_connected()) {
+                if (!ble_event_supported(&ev) || !ble_hid_is_connected()) {
                     hid_oob_release_advance(lane);
                     continue;
                 }
@@ -3646,10 +3665,10 @@ static void hid_task(void) {
             return;
         }
     } else {
-        if (active_ev.type == EV_MOUSE_ABS || !ble_hid_is_connected()) {
-            // BLE link gone (or slot switched): drop rather than replay later.
-            // hid_submit() re-checks the event's connection epoch under the
-            // lock, so a quick reconnect never receives it either.
+        if (!ble_event_supported(&active_ev) || !ble_hid_is_connected()) {
+            // BLE link gone (or slot switched / report unsupported by profile):
+            // drop rather than replay or spin-retry. hid_submit() re-checks the
+            // connection epoch and profile support under the lock.
             has_active_ev = false;
             return;
         }
