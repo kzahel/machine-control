@@ -150,6 +150,23 @@ class FakeSetup(setup.Setup):
 
 
 class ControllerSetupTests(unittest.TestCase):
+    def test_initial_wait_accepts_authenticated_ssh_after_recovery(self):
+        runner = setup.Setup('fixture', wait_for_ssh=True)
+        missing = {'ok': False, 'sshError': 'Connection timed out'}
+        ready = {'ok': True}
+        with mock.patch.dict(setup.NETWORK, check=mock.Mock(side_effect=[missing, ready])):
+            with mock.patch.object(runner, 'wait', side_effect=lambda predicate, message: predicate()) as wait:
+                self.assertTrue(runner.preflight())
+        self.assertIn(setup.START_SSH, wait.call_args.args[1])
+
+    def test_initial_wait_exits_on_ssh_authentication_failure(self):
+        runner = setup.Setup('fixture', wait_for_ssh=True)
+        rejected = {'ok': False, 'sshError': 'Permission denied (publickey)'}
+        with mock.patch.dict(setup.NETWORK, check=mock.Mock(return_value=rejected), explain=mock.Mock()):
+            with mock.patch.object(runner, 'wait') as wait:
+                self.assertFalse(runner.preflight())
+        wait.assert_not_called()
+
     @mock.patch.object(setup.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))
     def test_ssh_only_never_deploys_or_runs_full_setup(self, run):
         runner = FakeSetup()
@@ -166,6 +183,7 @@ class ControllerSetupTests(unittest.TestCase):
             runner = FakeSetup(codes)
             self.assertEqual(runner.execute(), 0)
             self.assertEqual(runner.calls[:2], ['network', 'approval'])
+            self.assertIn('bash /mnt/stateful_partition/etc/ssh/activate.sh --yes --controller-handoff', runner.calls)
             self.assertIn(('deploy',), runner.calls)
             self.assertIn(('smoke-test',), runner.calls)
             self.assertIn('setup-state', runner.calls[-1])

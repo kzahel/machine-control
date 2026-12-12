@@ -319,8 +319,10 @@ SSH preserves rootfs verification and does not reboot or install the full
 appliance configuration. `start_sshd.sh` remains the minimal recovery entry;
 it never escalates into full activation. Limited access remains distinct from
 full appliance readiness. A required root-image reboot saves approval and
-progress, but currently needs the same activation command rerun from VT2;
-automatic continuation across a replaced root image remains open.
+progress. A controller running with `--wait-for-ssh` can take over initial
+activation as soon as the stateful SSH starter runs in VT2, and resume after a
+preparation reboot through that same SSH handoff. Automatic continuation
+without an SSH handoff across a replaced root image remains open.
 
 **Current:** Repeating device-local ChromeOS activation checks current system
 health before requesting setup approval. Healthy devices return a concise

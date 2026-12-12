@@ -31,20 +31,26 @@ PORT=2223
 
 # BEGIN setup workflow
 usage() {
-    echo 'Usage: bash activate.sh [--yes | --ssh-only] [--repair-only]'
+    echo 'Usage: bash activate.sh [--yes | --ssh-only] [--repair-only] [--verbose]'
     echo 'Default: recommended full activation, including rootfs preparation and reboot.'
     echo '--ssh-only: start SSH without changing rootfs verification or rebooting.'
     echo '--yes: approve dedicated-appliance setup without prompting.'
     echo '--repair-only: install on this image; never change boot verification or reboot.'
+    echo '--verbose: show diagnostic checks on the console as well as in the report.'
+    echo '--controller-handoff: show the SSH starter after reboot for a waiting controller.'
 }
 AUTO_YES=no
 REPAIR_ONLY=no
 SSH_ONLY=no
+VERBOSE=no
+CONTROLLER_HANDOFF=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --yes|-y) AUTO_YES=yes; shift ;;
         --repair-only) REPAIR_ONLY=yes; shift ;;
         --ssh-only) SSH_ONLY=yes; shift ;;
+        --verbose) VERBOSE=yes; shift ;;
+        --controller-handoff) CONTROLLER_HANDOFF=yes; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; exit 1 ;;
     esac
@@ -233,25 +239,30 @@ chmod 600 "$BOOTSTRAP_LOG" "$BOOTSTRAP_REPORT"
 exec 3>&1 4>&2
 # BEGIN bootstrap diagnostics
 bootstrap_diagnostics() {
-    local result="$1" addresses listener banner input_first
+    local result="$1" addresses banner phase listener input_first
     set +e
     trap - ERR EXIT
     exec 1>&3 2>&4
     addresses=$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $2 "=" $4}' | paste -sd ' ' -)
-    listener=$(ss -lntp 2>/dev/null | awk '$4 ~ /:2223$/')
     banner=$(ssh-keyscan -T 3 -p "$PORT" 127.0.0.1 2>/dev/null)
     SSH_LOCAL_STATUS=FAIL
     if printf '%s\n' "$banner" | grep -q ' ssh-\| ecdsa-'; then
         SSH_LOCAL_STATUS=OK
     fi
-    input_first=$(iptables -S INPUT 2>/dev/null | awk '/^-A / { print; exit }')
+    if [ "${SSH_ONLY:-no}" = yes ]; then
+        phase=ssh-only
+    else
+        phase=$(cat "$SSH_DIR/setup-state" 2>/dev/null || echo repair-only)
+    fi
     {
         echo "BOOTSTRAP DIAGNOSTICS v2"
         echo "exit=$result failed_line=${BOOTSTRAP_FAILED_LINE:-none}"
+        echo "phase=$phase"
         echo "host=$(hostname) addresses=$addresses"
         echo "rootfs_writable=${ROOTFS_WRITABLE:-unknown}"
         echo "power_applied=${POWER_POLICY_READY:-unknown} power_guard=${POWER_POLICY_GUARD_READY:-unknown}"
         echo "python_ready=${PYTHON_READY:-unknown}"
+        echo "desktop_pending_signin=${DEVTOOLS_PENDING_SIGNIN:-unknown}"
         echo "local_ssh=$SSH_LOCAL_STATUS"
         echo "--- listeners ---"
         ss -lntp 2>&1
@@ -276,77 +287,80 @@ bootstrap_diagnostics() {
         cat "$BOOTSTRAP_LOG"
     } > "$BOOTSTRAP_REPORT" 2>&1
     echo
-    echo "========== BOOTSTRAP RESULT v2 =========="
     if [ "${SSH_ONLY:-no}" = yes ] && [ "$result" -eq 0 ] && [ "$SSH_LOCAL_STATUS" = OK ]; then
-        echo "SETUP: SSH-only; full activation not requested"
+        echo 'SETUP: SSH-only is ready on this device.'
     elif [ "${BOOTSTRAP_REBOOT:-no}" = yes ] && [ "$result" -eq 2 ] && [ "$SSH_LOCAL_STATUS" = OK ]; then
-        echo "SETUP: reboot required; progress saved"
+        case "$phase" in
+            awaiting-update-reboot) echo 'SETUP: Rebooting to apply the ChromeOS update.' ;;
+            *) echo 'SETUP: Rebooting to finish preparing the system image.' ;;
+        esac
     elif [ "$result" -eq 0 ] && [ "$SSH_LOCAL_STATUS" = OK ]; then
-        echo "SETUP: completed locally; remote access not yet verified"
+        echo 'SETUP: Device preparation complete. The controller can verify it over SSH.'
     else
-        echo "SETUP: INCOMPLETE (exit $result, failed line ${BOOTSTRAP_FAILED_LINE:-none})"
+        echo 'SETUP: INCOMPLETE.'
     fi
-    echo "NETWORK: ${addresses:-no global IPv4 address found}"
-    echo "SSH LOCAL HANDSHAKE: $SSH_LOCAL_STATUS (127.0.0.1:$PORT)"
-    if [ -n "$listener" ]; then
-        echo "SSH LISTENER: $listener"
+    if [ "$SSH_LOCAL_STATUS" = OK ]; then
+        echo "Local SSH: port $PORT. Network: ${addresses:-waiting for an IPv4 address}."
     else
-        echo "SSH LISTENER: NOT FOUND (or ss unavailable)"
+        echo 'Local SSH: handshake failed.'
     fi
-    echo "FIRST INPUT RULE: ${input_first:-unavailable}"
-    echo "ROOTFS WRITABLE: ${ROOTFS_WRITABLE:-unknown}"
-    echo "POWER: applied=${POWER_POLICY_READY:-unknown} guard=${POWER_POLICY_GUARD_READY:-unknown}"
-    echo "PYTHON RUNTIME: ${PYTHON_READY:-not checked}"
-    if [ "${DEVTOOLS_PENDING_SIGNIN:-no}" = yes ]; then
-        echo 'DESKTOP: waiting for profile sign-in; DevTools is configured, not yet verified'
+    echo "Details: $BOOTSTRAP_REPORT"
+    if [ "${VERBOSE:-no}" = yes ]; then
+        listener=$(ss -lntp 2>/dev/null | awk -v port=":$PORT" '$4 ~ port "$"')
+        input_first=$(iptables -S INPUT 2>/dev/null | awk '/^-A / { print; exit }')
+        echo "SETUP PHASE: $phase"
+        echo "SSH LOCAL HANDSHAKE: $SSH_LOCAL_STATUS (127.0.0.1:$PORT)"
+        echo "SSH LISTENER: ${listener:-not found}"
+        echo "FIRST INPUT RULE: ${input_first:-unavailable}"
+        echo "ROOTFS WRITABLE: ${ROOTFS_WRITABLE:-unknown}"
+        echo "POWER: applied=${POWER_POLICY_READY:-unknown} guard=${POWER_POLICY_GUARD_READY:-unknown}"
+        echo "PYTHON RUNTIME: ${PYTHON_READY:-not checked}"
+        if [ "${DEVTOOLS_PENDING_SIGNIN:-no}" = yes ]; then
+            echo 'DESKTOP: waiting for profile sign-in; DevTools is configured, not yet verified'
+        fi
+        echo "LOG: $BOOTSTRAP_LOG"
     fi
-    if [ "${ROOTFS_WRITABLE:-unknown}" = no ]; then
-        echo "PERSISTENCE: pending writable-rootfs setup"
-    fi
-    echo "LOG: $BOOTSTRAP_LOG"
-    echo "REPORT: $BOOTSTRAP_REPORT"
     if [ -n "${CHROMEOS_TESTBED_REPORT_URL:-}" ]; then
         if curl -fsS --connect-timeout 3 --max-time 15 \
             -H 'Content-Type: text/plain' --data-binary "@$BOOTSTRAP_REPORT" \
             "$CHROMEOS_TESTBED_REPORT_URL" >/dev/null 2>&1; then
-            echo "REPORT DELIVERY: OK - controller has the full diagnostics"
+            echo 'REPORT DELIVERY: OK'
         else
-            echo "REPORT DELIVERY: FAILED - photograph this result block"
+            echo 'REPORT DELIVERY: FAILED'
         fi
-    else
-        echo "Photograph this result block if remote SSH is unavailable."
-    fi
-    if [ "${SSH_ONLY:-no}" = yes ]; then
-        echo 'SETUP PHASE: SSH-only (previous full-activation state unchanged)'
-    else
-        echo "SETUP PHASE: $(cat "$SSH_DIR/setup-state" 2>/dev/null || echo repair-only)"
     fi
     if [ "${BOOTSTRAP_REBOOT:-no}" = yes ]; then
         if [ "$result" -ne 2 ] || [ "$SSH_LOCAL_STATUS" != OK ]; then
-            echo 'ACTIVATION INCOMPLETE: not rebooting after a failed prerequisite.'
+            echo 'Next: Check the report before rebooting.'
             exit 1
         fi
-        echo 'After reboot, return to VT2 as root and run the SAME activation command:'
-        echo "  bash $SSH_DIR/activate.sh"
-        echo 'Automatic continuation across this root-image transition is not installed.'
-        echo 'Progress is saved. Rebooting in 3 seconds; Ctrl+C cancels the reboot.'
-        echo "========================================"
+        if [ "${CONTROLLER_HANDOFF:-no}" = yes ]; then
+            echo 'Next: If SSH does not return after reboot, run this from VT2 as root:'
+            echo "  bash $SSH_DIR/start_sshd.sh"
+            echo 'The waiting controller resumes activation over SSH.'
+        else
+            echo 'Next: After reboot, resume activation from VT2 as root:'
+            echo "  bash $SSH_DIR/activate.sh"
+        fi
+        echo 'Progress saved. Rebooting in 3 seconds (Ctrl+C cancels).'
         trap 'exit 130' INT TERM
         sleep 3 || exit 130
         sync
         if ! reboot; then
-            echo "[FAIL] Could not reboot. Progress is saved; rerun activate.sh."
+            echo 'Reboot failed. Progress is saved. Rerun activation to resume.'
             exit 1
         fi
         exit 2
     fi
-    if [ "${SSH_ONLY:-no}" = yes ]; then
+    if [ "$SSH_LOCAL_STATUS" != OK ]; then
+        echo 'Next: Share a photo of this message if you cannot reach the device over SSH.'
+    elif [ "$result" -ne 0 ]; then
+        echo 'Next: Read the report from the controller over SSH.'
+    elif [ "${SSH_ONLY:-no}" = yes ]; then
         echo "For full activation later: bash $SSH_DIR/activate.sh"
-        [ "$SSH_LOCAL_STATUS" = OK ] || result=1
-        exit "$result"
+    elif [ "${REPAIR_ONLY:-no}" != yes ]; then
+        echo 'Next: Continue on the controller with chromeos activate.'
     fi
-    echo 'Continue on the controller with: chromeos activate'
-    echo "========================================"
     [ "$SSH_LOCAL_STATUS" = OK ] || result=1
     exit "$result"
 }
@@ -354,7 +368,7 @@ bootstrap_diagnostics() {
 
 trap 'BOOTSTRAP_FAILED_LINE=$LINENO' ERR
 trap 'bootstrap_diagnostics "$?"' EXIT
-echo "ChromeOS activation: running checks; final report follows."
+echo 'ChromeOS activation is running.'
 exec > "$BOOTSTRAP_LOG" 2>&1
 echo "[+] ChromeOS testbed bootstrap"
 echo

@@ -13,16 +13,18 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 PLATFORM = SCRIPTS.parent
 REMOTE = '/mnt/stateful_partition/etc/ssh'
+START_SSH = f'bash {REMOTE}/start_sshd.sh'
 PATH_SETUP = 'export PATH=/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:$PATH; '
 NETWORK = runpy.run_path(str(SCRIPTS / 'network-check.py'))
 
 
 class Setup:
-    def __init__(self, host, yes=False, wait_timeout=180, ssh_only=False):
+    def __init__(self, host, yes=False, wait_timeout=180, ssh_only=False, wait_for_ssh=False):
         self.host = host
         self.yes = yes
         self.wait_timeout = wait_timeout
         self.ssh_only = ssh_only
+        self.wait_for_ssh = wait_for_ssh
 
     def remote(self, command, capture=False, timeout=300, source=None):
         return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
@@ -51,6 +53,27 @@ class Setup:
 
     def preflight(self):
         result = NETWORK['check'](self.host)
+
+        def preflight_resolved():
+            error = result.get('sshError', '')
+            return result['ok'] or bool(result.get('error')) or any(
+                message in error for message in (
+                    'Host key verification failed', 'REMOTE HOST IDENTIFICATION HAS CHANGED',
+                    'Permission denied',
+                )
+            )
+
+        if self.wait_for_ssh and not preflight_resolved():
+            def probe():
+                nonlocal result
+                result = NETWORK['check'](self.host)
+                return preflight_resolved()
+
+            self.wait(probe,
+                      f'Waiting for SSH on {self.host}. On a previously prepared device, '
+                      f'run this once from VT2 as root:\n  {START_SSH}\n'
+                      'On a new device, run the prepared bootstrap bundle with --ssh-only.')
+
         # SSH itself owns host-key verification. accept-new never replaces a
         # mismatching existing key; unattended --yes explicitly permits TOFU.
         if not result['ok'] and 'Host key verification failed' in result.get('sshError', ''):
@@ -62,7 +85,10 @@ class Setup:
                 print('Confirm the new device host key through SSH:', flush=True)
                 subprocess.run(['ssh', '-o', 'ConnectTimeout=5', self.host, 'true'], check=False)
             result = NETWORK['check'](self.host)
-        NETWORK['explain'](result)
+        if result['ok']:
+            print(f'Authenticated SSH is ready on {self.host}.', flush=True)
+        else:
+            NETWORK['explain'](result)
         return result['ok']
 
     def approve(self):
@@ -100,15 +126,16 @@ class Setup:
             old_boot = self.read('cat /proc/sys/kernel/random/boot_id')
             if not old_boot:
                 return 1
-            print('Installing/resuming activation. If it reboots, return to VT2 as root and run:', flush=True)
-            print(f'  bash {REMOTE}/activate.sh', flush=True)
-            result = self.remote(f'bash {staged} --yes', timeout=600)
+            print('Preparing ChromeOS. Leave this controller command running.', flush=True)
+            result = self.remote(f'bash {staged} --yes --controller-handoff', timeout=600)
             if result.returncode == 0:
                 break
             if result.returncode not in (2, 255):
                 return result.returncode
             if not self.wait(lambda: bool((boot := self.read('cat /proc/sys/kernel/random/boot_id')) and boot != old_boot),
-                             'Waiting for SSH on the new boot. Run activate.sh from VT2; this command will finish verification.'):
+                             'Waiting for SSH on the new boot. If it needs help, run this from VT2 as root:\n'
+                             f'  {START_SSH}\n'
+                             'This controller resumes full activation when SSH is back.'):
                 return 2
         else:
             print('Too many image transitions; inspect chromeos post-update before resuming.')
@@ -149,6 +176,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--yes', '-y', action='store_true', help='Approve setup and accept new SSH host keys (never changed keys)')
     parser.add_argument('--ssh-only', action='store_true', help='Start SSH only; preserve rootfs verification and do not reboot')
+    parser.add_argument('--wait-for-ssh', action='store_true', help='Wait for the first authenticated SSH connection')
     parser.add_argument('--wait-timeout', type=int, default=180, help='Seconds to wait at each physical recovery/sign-in step')
     args = parser.parse_args()
     if args.wait_timeout < 1:
@@ -157,7 +185,7 @@ def main():
     if host.startswith('-'):
         parser.error('Invalid SSH host')
     try:
-        return Setup(host, args.yes, args.wait_timeout, args.ssh_only).execute()
+        return Setup(host, args.yes, args.wait_timeout, args.ssh_only, args.wait_for_ssh).execute()
     except (OSError, subprocess.TimeoutExpired, EOFError) as exc:
         print(f'Setup stopped: {exc}. Rerun chromeos activate to resume.', file=sys.stderr)
         return 1

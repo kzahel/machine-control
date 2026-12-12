@@ -15,7 +15,7 @@ machine-control checkout that contains this skill
 ```bash
 machine-control --target chromeos target doctor  # Common minimized readiness
 machine-control --target chromeos maintenance audit --profile runtime
-chromeos activate            # Recommended full activation/resume
+chromeos activate --wait-for-ssh # Full activation, including an initial SSH wait
 chromeos activate --ssh-only # Preserve rootfs verification; no reboot
 chromeos setup               # Compatibility alias for activate
 chromeos network-check       # Read-only controller route + SSH preflight
@@ -123,6 +123,17 @@ online Google sign-in, offers only a password, or another account is active.
 
 If SSH is unreachable, use the VT2 fallback above, then re-run bootstrap to
 restore future automatic startup.
+
+### Controller-led update recovery
+
+Start `chromeos activate --wait-for-ssh` and leave it running. When it needs
+SSH on an existing appliance, use `bash /mnt/stateful_partition/etc/ssh/start_sshd.sh`
+at a verified VT2 root prompt. After a preparation reboot, this same SSH
+starter is enough to hand control back to setup. The console shows the result
+and next action. Detailed diagnostics are in the stateful
+`bootstrap-report.txt`, with selected checks available via `activate.sh --verbose`.
+Use the built-in keyboard or the [optional Pico Hands shortcuts](../README.md#optional-pico-hands-shortcuts)
+for input before SSH returns.
 
 ### Post-Update Recovery
 

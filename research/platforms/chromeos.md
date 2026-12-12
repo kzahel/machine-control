@@ -86,11 +86,21 @@ runtime and desktop readiness. HUP survival during a console-affecting Chrome
 restart is fixture-tested; the exact signal that interrupted the initial VT2
 run was not observed.
 
-**Open:** Activation saves progress on the stateful partition but has no proven
-automatic continuation hook after an update replaces the root image. Required
-preparation reboots still need the same command rerun from VT2. Full activation,
-boot persistence, and unlocked-profile desktop readiness are distinct results.
-The controller performs the final deployment and verification. See the
+**Current — fixture-tested:** The controller can wait for initial authenticated
+SSH and takes over the full activation once the operator starts SSH from VT2.
+After a preparation reboot the controller can resume through the same SSH
+starter. The console shows the result and next action, and retains diagnostic
+details in the stateful report.
+
+**Current — live-tested:** A Chromebook paired with Pico Hands entered VT2
+with the BLE keyboard shortcut. Machine Control captured the visible prompt
+over SSH. Pico Hands typed a syntax check of the saved SSH starter, and the
+console displayed the success marker. This exercised input and capture while
+SSH was available.
+
+**Open:** An update can still remove the boot-time SSH job. There is no proven
+automatic continuation hook across a replaced root image. Access to the VT2
+prompt is still required if SSH does not return. See the
 [activation guide](../../platforms/chromeos/README.md#after-a-chromeos-update).
 
 **Current — fixture-tested:** Repeat device-local activation checks the active

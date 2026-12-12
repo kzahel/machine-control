@@ -12,7 +12,7 @@ FUNCTION = SOURCE.split('# BEGIN bootstrap diagnostics\n')[1].split('# END boots
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash") or not shutil.which("ssh-keygen"), "Requires POSIX shell and OpenSSH")
 class BootstrapDiagnosticsTests(unittest.TestCase):
-    def run_report(self, handshake, setup_status, delivery):
+    def run_report(self, handshake, setup_status, delivery, verbose='no'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'bootstrap.log').write_text('fixture bootstrap failure detail\n')
@@ -29,6 +29,7 @@ ROOTFS_WRITABLE=no
 POWER_POLICY_READY=yes
 POWER_POLICY_GUARD_READY=no
 BOOTSTRAP_FAILED_LINE=none
+VERBOSE="$REPORT_VERBOSE"
 CHROMEOS_TESTBED_REPORT_URL=http://controller.invalid/report
 ip() { echo '2: wlan0 inet 192.0.2.2/24'; }
 ss() { echo 'LISTEN 0 128 0.0.0.0:2223 0.0.0.0:*'; }
@@ -38,27 +39,37 @@ rootdev() { echo /dev/mockp5; }
 curl() { return "$DELIVERY"; }
 ''' + FUNCTION + '\nbootstrap_diagnostics "$SETUP_STATUS"\n'
             env = dict(os.environ, REPORT_ROOT=directory, HANDSHAKE=handshake,
-                       SETUP_STATUS=str(setup_status), DELIVERY=str(delivery))
+                       SETUP_STATUS=str(setup_status), DELIVERY=str(delivery), REPORT_VERBOSE=verbose)
             result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
             report = (root / 'report.txt').read_text()
             self.assertIn('fixture bootstrap failure detail', report)
             self.assertIn('--- INPUT rules and packet counters ---', report)
-            self.assertIn('PERSISTENCE: pending', result.stdout)
+            self.assertIn('rootfs_writable=no', report)
+            self.assertIn('power_applied=yes power_guard=no', report)
             return result
 
     def test_incomplete_setup_reports_working_local_ssh_and_delivered_report(self):
         result = self.run_report('yes', 1, 0)
         self.assertEqual(result.returncode, 1)
         self.assertIn('SETUP: INCOMPLETE', result.stdout)
-        self.assertIn('SSH LOCAL HANDSHAKE: OK', result.stdout)
+        self.assertIn('Local SSH: port 2223.', result.stdout)
         self.assertIn('REPORT DELIVERY: OK', result.stdout)
+        self.assertIn('Next: Read the report from the controller over SSH.', result.stdout)
+        self.assertNotIn('ROOTFS WRITABLE:', result.stdout)
+        self.assertNotIn('INPUT rules', result.stdout)
 
     def test_missing_handshake_fails_even_after_successful_start(self):
         result = self.run_report('no', 0, 1)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('SSH LOCAL HANDSHAKE: FAIL', result.stdout)
+        self.assertIn('Local SSH: handshake failed.', result.stdout)
         self.assertIn('REPORT DELIVERY: FAILED', result.stdout)
-        self.assertNotIn('SETUP: completed', result.stdout)
+        self.assertNotIn('SETUP: Device preparation complete', result.stdout)
+
+    def test_verbose_adds_technical_checks_to_the_console(self):
+        result = self.run_report('yes', 1, 0, verbose='yes')
+        self.assertIn('SSH LOCAL HANDSHAKE: OK', result.stdout)
+        self.assertIn('ROOTFS WRITABLE: no', result.stdout)
+        self.assertIn('FIRST INPUT RULE: -A INPUT', result.stdout)
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash") or not shutil.which("ssh-keygen"), "Requires POSIX shell and OpenSSH")

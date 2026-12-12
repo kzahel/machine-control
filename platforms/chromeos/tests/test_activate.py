@@ -125,7 +125,8 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("make_dev_fixture --remove_rootfs_verification --partitions 4", self.calls())
         self.assertIn("reboot ", self.calls())
-        self.assertIn("SAME activation command", result.stdout)
+        self.assertIn(f"bash {self.ssh}/activate.sh", result.stdout)
+        self.assertNotIn("start_sshd.sh", result.stdout)
         self.assertEqual((self.ssh / "setup-state").read_text().strip(), "awaiting-rootfs-reboot")
         self.assertFalse((self.ssh / "prepared-release").exists())
         # Same command, saved approval; the new writable image needs no prompt.
@@ -246,14 +247,14 @@ class ActivationTests(unittest.TestCase):
     def test_signed_out_profile_does_not_restart_chrome_or_fail_preparation(self):
         result = self.run_activation("--yes", writable="yes", FIXTURE_PROFILE="locked")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('DESKTOP: waiting for profile sign-in', result.stdout)
+        self.assertIn('desktop_pending_signin=yes', (self.ssh / 'bootstrap-report.txt').read_text())
         self.assertNotIn('restart ui', self.calls())
         self.assertTrue((self.ssh / 'prepared-release').exists())
 
     def test_chrome_restart_signout_is_a_profile_gate_not_installation_failure(self):
         result = self.run_activation("--yes", writable="yes", FIXTURE_RESTART_LOCKS="yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('DESKTOP: waiting for profile sign-in', result.stdout)
+        self.assertIn('desktop_pending_signin=yes', (self.ssh / 'bootstrap-report.txt').read_text())
         self.assertIn('restart ui', self.calls())
         self.assertTrue((self.ssh / 'prepared-release').exists())
 
@@ -273,6 +274,24 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertNotIn("make_dev_fixture", self.calls())
         self.assertEqual((self.ssh / "setup-state").read_text().strip(), "awaiting-update-reboot")
+
+    def test_waiting_controller_has_its_own_reboot_instruction(self):
+        result = self.run_activation("--yes", "--controller-handoff")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"bash {self.ssh}/start_sshd.sh", result.stdout)
+        self.assertNotIn(f"bash {self.ssh}/activate.sh", result.stdout)
+        self.assertEqual((self.ssh / "setup-state").read_text().strip(), "awaiting-rootfs-reboot")
+
+    def test_repair_only_leaves_the_pending_update_and_setup_receipt_in_place(self):
+        (self.ssh / "setup-state").write_text("awaiting-update-reboot\n")
+        (self.ssh / "setup-approved").write_text("dedicated-appliance-v1\n")
+        result = self.run_activation("--repair-only", writable="yes",
+                                     FIXTURE_UPDATE="UPDATE_STATUS_UPDATED_NEED_REBOOT")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.ssh / "setup-state").read_text(), "awaiting-update-reboot\n")
+        self.assertEqual((self.ssh / "setup-approved").read_text(), "dedicated-appliance-v1\n")
+        for forbidden in ["make_dev_fixture", "reboot ", "restart ui"]:
+            self.assertNotIn(forbidden, self.calls())
 
     def test_incompatible_modes_fail_before_mutation(self):
         result = self.run_activation("--ssh-only", "--repair-only")

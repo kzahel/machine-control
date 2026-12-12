@@ -25,82 +25,43 @@ Use a dedicated test device with Developer Mode already enabled. Enabling
 Developer Mode erases local user data; follow the device's
 [official instructions](https://www.chromium.org/chromium-os/developer-library/guides/device/developer-mode/)
 before starting here. Connect the Chromebook to Wi-Fi and power. The controller
-needs this repository, Bash, OpenSSH, and Python 3.10 or later.
+needs this repository, Bash, OpenSSH, and Python 3.10 or later. The Chromebook's
+built-in keyboard works for every local step.
 
-### 1. Download and run from VT2
+### 1. Give the controller SSH access
 
-Press **Ctrl+Alt+Forward (F2)**, log in as `chronos`, and run `sudo -i`.
-If console login requires a developer password, use the password configured
-on that device; the bootstrap does not change console passwords.
-
-From the root shell, these commands work verbatim:
-
-```bash
-curl -fSL https://raw.githubusercontent.com/kzahel/machine-control/main/platforms/chromeos/scripts/activate.sh -o /mnt/stateful_partition/activate.sh
-bash /mnt/stateful_partition/activate.sh
-```
-
-Only run the second command after a successful download. GitHub hosts only
-this script; setup never looks up your account or downloads SSH keys.
-Existing SSH authorized keys on the Chromebook are preserved and reused.
-
-For a brand-new device, an SSH public key from your laptop must first be
-supplied through `CHROMEOS_TESTBED_CONTROLLER_PUBKEY`, or packaged locally
-with `scripts/prepare-bootstrap.py` (see the local development workflow below).
-The plain GitHub download does not contain your laptop's key and stops with
-a clear message if none is installed. Never supply or upload a private key.
-
-`activate.sh` is the recommended full-configuration entry point for both
-initial setup and post-update recovery. It prompts for approval of the
-dedicated-appliance configuration. Declining selects SSH-only mode; it does not
-disable rootfs verification or reboot. Explicit `--ssh-only` selects that mode
-without the full-configuration prompt. Full activation may restart Chrome.
-Neither mode enables Developer Mode or changes login passwords.
-For an already-authorized unattended installation with a key installed, use
-`bash /mnt/stateful_partition/activate.sh --yes`.
-GitHub's `main` URL follows the latest source; replace `main` with a reviewed
-commit SHA to pin a version.
-
-The approved setup installs key-only root SSH on port 2223, Python developer
-bootstrap packages, DevTools configuration, and persistent idle/lid-suspend
-inhibition. It also authorizes the controller to enable Select-to-speak for
-desktop accessibility and verify automatic SSH with a reboot.
-
-When the rootfs is read-only, setup validates the active A/B partition,
-disables its rootfs verification, saves progress on the stateful partition,
-and reboots. A pending OS update is booted first. It never enables Developer
-Mode or powerwashes the device. The final result block reports the current
-phase and next step; a required reboot is a resumable phase, not a completed
-installation.
-
-### 2. Resume activation after the preparation reboot
-
-Return to VT2, log in as `chronos`, run `sudo -i`, then run the saved activation script:
+From the repository root on the controller, prepare a bundle with the public
+key you intend to use for this Chromebook. Replace `CONTROLLER_LAN_IP` with
+the controller's address on the Chromebook's network.
 
 ```bash
-bash /mnt/stateful_partition/etc/ssh/activate.sh
+bundle_dir=$(mktemp -d)
+python3 platforms/chromeos/scripts/prepare-bootstrap.py \
+  "$HOME/.ssh/id_ed25519.pub" "$bundle_dir/activate.sh"
+shasum -a 256 "$bundle_dir/activate.sh"
+python3 -m http.server --directory "$bundle_dir" --bind CONTROLLER_LAN_IP 8765
 ```
 
-The same command resumes the saved approval and restores SSH autostart, the
-appliance policy, and DevTools configuration. If the profile is signed out,
-activation reports that desktop verification awaits sign-in rather than
-restarting Chrome or treating the missing debugging listener as an install
-failure. Preparation announces a three-second
-reboot countdown; Ctrl+C cancels that reboot without losing saved progress.
-The read-only root-image transition does **not** yet resume automatically at
-boot. A pending OS update can require an additional preparation reboot.
-Ordinary reboots after completed setup require neither command.
+On the Chromebook, press **Ctrl+Alt+Forward (F2)**, log in as `chronos`,
+and run `sudo -i`. Use the configured developer password if prompted. From
+the root prompt, use the controller's address and the hash printed by
+`shasum` in this command. Stop the temporary server after the download.
 
-Running the saved `activate.sh` again first checks the installed configuration
-and live services. A healthy device prints `Everything looks good! No activation
-needed.` and exits without prompting, restarting services, or rebooting. If
-only profile sign-in or controller verification remains, it prints that one
-next step. An update or missing configuration still enters the repair workflow.
+```bash
+cd /mnt/stateful_partition &&
+  curl -fsS http://CONTROLLER_LAN_IP:8765/activate.sh -o activate.sh &&
+  echo 'BUNDLE_SHA256  activate.sh' | sha256sum -c - &&
+  bash activate.sh --ssh-only
+```
 
-### 3. Finish from the controller
+SSH-only setup starts a key-authenticated listener, displays the device's IP
+and port, and preserves boot verification. It also keeps existing authorized
+keys. Use a public key when preparing the bundle.
 
-Use the Chromebook IP shown in the result block to add a distinct SSH alias
-to the controller's `~/.ssh/config`:
+### 2. Let the controller finish
+
+Use the Chromebook IP shown on the console to add a distinct SSH alias to
+`~/.ssh/config`:
 
 ```sshconfig
 Host my-chromebook
@@ -111,40 +72,58 @@ Host my-chromebook
     IdentitiesOnly yes
 ```
 
-Select that alias and run the setup command from the repository root:
+Select the alias and run the controller from the repository root:
 
 ```bash
 export CHROMEBOOK_HOST=my-chromebook
-./platforms/chromeos/bin/chromeos activate
+./platforms/chromeos/bin/chromeos activate --wait-for-ssh
 ```
 
-Setup first checks the controller route and authenticated SSH. SSH may ask you
-to trust the new device's host key. Approval recorded by VT2 activation is reused
-through its preparation reboots. After local activation completes, the controller
-asks separately to finish deployment, reboot proof, and desktop verification. For unattended controllers,
-`activate --yes` approves setup and accepts previously unknown host keys; changed
-host keys are still refused.
+For registered targets, use
+`machine-control --target YOUR_TARGET testbed -- activate --wait-for-ssh`.
+Confirm the new host key if prompted and approve full activation once.
+Expect a Chrome restart or reboots during preparation.
 
-This command stages the current bootstrap, resumes image preparation if
-necessary, deploys the client, waits for DevTools, proves automatic SSH startup,
-enables and verifies desktop accessibility, and runs doctor plus the UI smoke
-test. Sign in normally on the Chromebook when asked. It waits up to 180 seconds
-at each physical recovery/sign-in step; use `--wait-timeout SECONDS` to change
-that. On timeout it exits with status 2 and a resume instruction. Rerun the
-same `chromeos activate` command after completing the requested physical step.
-Passwords and PINs are never collected by setup.
+The approved setup installs key-only root SSH on port 2223, Python developer
+bootstrap packages, DevTools configuration, and persistent idle/lid-suspend
+inhibition. It also authorizes the controller to enable Select-to-speak for
+desktop accessibility and verify automatic SSH with a reboot.
 
-The controller's automatic-SSH verification reboot needs **no VT2 command**.
-Wait for SSH to return, then sign in normally if requested. Only the earlier
-root-image preparation reboot requires rerunning `activate.sh` from VT2.
+If setup asks for help after a preparation reboot, return to the VT2 root
+prompt and run only the saved SSH starter:
+
+```bash
+bash /mnt/stateful_partition/etc/ssh/start_sshd.sh
+```
+
+The running controller resumes after it authenticates on the new boot.
+A pending update boots first. If the active image requires writable rootfs,
+the approved script validates the active partition, prepares it, and reboots
+with progress saved. The final verification reboot tests automatic SSH
+startup. Wait for SSH to return and sign in normally when requested.
+Use `--wait-timeout SECONDS` to adjust the default three-minute wait at each
+handoff. If it times out, rerun the controller command after the indicated step.
 
 `SETUP COMPLETE` means the final checks passed. Status is saved in
 `/mnt/stateful_partition/etc/ssh/setup-state`; the local approval receipt is
 removed after local activation. The running controller retains approval through
 its remaining verification steps. Device identity and SSH aliases belong in
 your private inventory.
-For registered targets, the equivalent common entry is
-`machine-control --target YOUR_TARGET testbed -- activate`.
+#### Standalone activation from VT2
+
+Use the local bundle without `--ssh-only` to run full activation from VT2
+when a controller is unavailable. An already prepared device can reuse
+its saved SSH keys with the standalone script:
+
+```bash
+curl -fSL https://raw.githubusercontent.com/kzahel/machine-control/main/platforms/chromeos/scripts/activate.sh -o /mnt/stateful_partition/activate.sh &&
+  bash /mnt/stateful_partition/activate.sh
+```
+
+You can pin the URL to a reviewed commit. Full standalone activation saves
+approval and progress. If it requires a reboot, follow the console's
+instruction to run `bash /mnt/stateful_partition/etc/ssh/activate.sh` from
+VT2 again. On a healthy device the saved script reports success and exits.
 
 ### Controller routing and VPNs
 
@@ -170,16 +149,16 @@ the tool reports it and never changes VPN settings or firewall rules.
 
 ### Diagnostics and development downloads
 
-Bootstrap ends with a compact `BOOTSTRAP RESULT` block: local SSH handshake,
-listener, first INPUT rule, Python, power/rootfs state, and setup phase. Local
-success is separate from controller reachability. Detailed output is saved
-with private permissions in `/mnt/stateful_partition/etc/ssh/bootstrap.log`
-and `bootstrap-report.txt`. Photograph the final result block if needed.
+Bootstrap shows the result, the local SSH address if available, and the next
+step. The controller verifies network reachability and authentication.
+Technical checks, including the listener, firewall, root image, and power
+policy, are saved with private permissions in
+`/mnt/stateful_partition/etc/ssh/bootstrap.log` and `bootstrap-report.txt`.
+Use `activate.sh --verbose` for more checks on screen, or share a photo of
+the short result if SSH is unavailable.
 
-Local HTTP serving is only for testing unpublished bootstrap changes.
-`scripts/prepare-bootstrap.py PUBLIC_KEY OUTPUT` packages the local script and
-one controller public key. Serve only its temporary directory on a trusted
-LAN, verify the controller's current LAN address, and stop the server afterward.
+The temporary HTTP server serves the one prepared bundle. Bind it to the
+controller's current LAN address and serve only the bundle directory.
 The optional `--report-url URL` sends private device/network diagnostics to
 an explicit controller-owned HTTP(S) POST endpoint. A normal
 `python3 -m http.server` does not accept that POST. No report upload occurs by
@@ -261,39 +240,52 @@ Updates replace the active root image. They can remove SSH autostart, re-enable
 rootfs verification, and reset `/etc/chrome_dev.conf`. The stateful fallback,
 keys, configuration, client, and post-update repair staging survive.
 
-The recommended device-local command, from VT2 as root, is:
+Start the controller command first and leave it running:
 
 ```bash
-bash /mnt/stateful_partition/etc/ssh/activate.sh
+bin/machine-control --target YOUR_TARGET testbed -- activate --wait-for-ssh
 ```
 
-It starts SSH and repairs the full appliance configuration after approval. If
-verification must be disabled, it saves progress and announces a reboot; after
-boot, run the **same command** from VT2 to finish. It never reports that reboot
-preparation is a completed activation. Finish deployment and remote verification
-from the controller with:
-
-```bash
-bin/chromeos activate
-```
-
-Devices installed before `activate.sh` was introduced can download the current
-standalone script using the initial-setup command above, or start the existing
-SSH fallback and run `chromeos activate` from the controller to stage it.
-
-For minimal access, keep using the existing command:
+If SSH is down, use the Chromebook keyboard to open VT2 with
+**Ctrl+Alt+Forward (F2)**, then run this from the root prompt:
 
 ```bash
 bash /mnt/stateful_partition/etc/ssh/start_sshd.sh
-# Or, with the new script installed:
-bash /mnt/stateful_partition/etc/ssh/activate.sh --ssh-only
 ```
 
-Minimal access preserves rootfs verification and does not reboot, install root
-startup jobs, configure DevTools, or install Python. An existing appliance's
-SSH startup path still reapplies its already-installed power policy. SSH-only
-mode does not undo a previous full activation or re-enable verification, and it
-does not satisfy the full dedicated-appliance doctor's readiness requirements.
+Once SSH authenticates, approve full activation on the controller. It
+handles image preparation, stages the runtime, and verifies automatic SSH.
+After a preparation reboot, use the same SSH starter if the controller
+is waiting for access. Sign in when the controller asks for desktop
+verification.
+
+### Optional Pico Hands shortcuts
+
+Pico Hands can send the same keystrokes as the built-in keyboard. With the
+Chromebook connected on the expected Pico BLE slot, you can send
+`Ctrl+Alt+F2` to enter VT2:
+
+```bash
+bin/machine-control --target DONGLE hid --transport ble key ctrl+alt+f2
+```
+
+Once you have confirmed the root prompt on the physical screen or through an
+independent camera or capture card, send the SSH starter:
+
+```bash
+bin/machine-control --target DONGLE hid --transport ble type $'bash /mnt/stateful_partition/etc/ssh/start_sshd.sh\n'
+```
+
+The controller's authenticated SSH check confirms that the command took
+effect. Machine Control can capture VT2 over SSH once that channel is back.
+
+If you want to use Pico Hands before the Chromebook has paired over
+Bluetooth, you can attach it over USB. Use the same visible prompt check
+before sending the prepared bundle's command.
+
+The SSH starter restores access while preserving current boot verification
+and reapplies the existing appliance power policy. Full readiness requires
+the controller to verify startup and desktop access.
 
 The focused maintenance commands remain available:
 
