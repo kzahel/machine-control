@@ -196,6 +196,7 @@ class OtaCliTests(unittest.TestCase):
     def test_ota_build_and_flash_dry_run_builds_and_prints_only_json(self) -> None:
         uf2 = self.path.with_suffix(".uf2")
         uf2.write_bytes(uf2_block(0, 1, b"Z" * 256))
+        secrets = self.path.with_name("fake-secrets.json")
         call = mock.Mock(return_value=self.status)
         seen_cmds: list[list[str]] = []
 
@@ -210,7 +211,7 @@ class OtaCliTests(unittest.TestCase):
               mock.patch.object(hidctl.subprocess, "run", side_effect=fake_run),
               contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
             res = hidctl.dispatch(
-                self.parser.parse_args(["--secrets", "/tmp/fake-secrets.json",
+                self.parser.parse_args(["--secrets", str(secrets),
                                         "ota", "build-and-flash", "--clean", "--dry-run"]),
                 call,
             )
@@ -219,7 +220,7 @@ class OtaCliTests(unittest.TestCase):
         self.assertEqual(len(seen_cmds), 1)
         self.assertIn("--build-only", seen_cmds[0])
         self.assertIn("--clean", seen_cmds[0])
-        self.assertIn("/tmp/fake-secrets.json", seen_cmds[0])
+        self.assertIn(str(secrets), seen_cmds[0])
         self.assertTrue(res["dry_run"])
         self.assertTrue(res["built"])
         self.assertEqual(res["image"], str(uf2))
