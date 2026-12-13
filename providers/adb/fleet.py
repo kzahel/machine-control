@@ -32,15 +32,15 @@ class RemoteHost:
 def _tcp_address(socket_spec: str) -> tuple[str, int]:
     match = re.fullmatch(r"tcp:(\[[^\]]+\]|[^:]+):([0-9]{1,5})", socket_spec)
     if not match:
-        raise ValueError("expected tcp:host:port or tcp:[IPv6]:port")
+        raise ValueError("expected tcp:IPv4:port or tcp:[IPv6]:port")
     host, port_text = match.groups()
     port = int(port_text)
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
     if host.startswith("["):
         host = str(ipaddress.IPv6Address(host[1:-1]))
-    elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host):
-        raise ValueError("invalid TCP hostname")
+    else:
+        host = str(ipaddress.IPv4Address(host))
     return host, port
 
 
@@ -73,9 +73,10 @@ def load_remote_hosts(*, allow_loopback: bool = False) -> list[RemoteHost]:
         else []
     )
 
+    hostname = socket.gethostname()
     local_names = {
         name.casefold().rstrip(".")
-        for name in (socket.gethostname(), os.environ.get("MC_LOCAL_HOST_ID", ""))
+        for name in (hostname, hostname.split(".", 1)[0], os.environ.get("MC_LOCAL_HOST_ID", ""))
         if name
     }
     hosts: list[RemoteHost] = []
@@ -93,21 +94,16 @@ def load_remote_hosts(*, allow_loopback: bool = False) -> list[RemoteHost]:
         host_id = host if host_id is None else host_id.strip()
         if not host_id or not host_id.isprintable():
             return
-        hostname = host.casefold().rstrip(".")
         key = host_id.casefold().rstrip(".")
-        if key in local_names or hostname in local_names:
+        if key in local_names or host.casefold() in local_names:
             return
-        try:
-            address = ipaddress.ip_address(hostname)
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
-            if address.is_unspecified or (address.is_loopback and not allow_loopback):
-                return
-        except ValueError:
-            if hostname in {"localhost", "localhost.localdomain"} and not allow_loopback:
-                return
+        address = ipaddress.ip_address(host)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if address.is_unspecified or (address.is_loopback and not allow_loopback):
+            return
 
-        endpoint = (hostname, port)
+        endpoint = (str(address), port)
         if key not in seen_ids and endpoint not in seen_addresses:
             hosts.append(RemoteHost(host_id, spec))
             seen_ids.add(key)
@@ -172,7 +168,9 @@ def _route_cache_path() -> Path:
     configured = os.environ.get("MC_ADB_ROUTES_FILE")
     if configured:
         return Path(configured).expanduser()
-    return Path.home() / ".local" / "state" / "machine-control" / "adb-routes.json"
+    xdg = os.environ.get("XDG_STATE_HOME")
+    state_dir = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return state_dir / "machine-control" / "adb-routes.json"
 
 
 @contextmanager
@@ -227,14 +225,25 @@ def _update_route(
         pass
 
 
+def _probe_devices(host: RemoteHost, timeout: float, expected_version: int | None) -> list[AdbDevice]:
+    if expected_version is not None:
+        deadline = time.monotonic() + timeout
+        if probe_adb_version(host.socket, timeout) != expected_version:
+            return []
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            return []
+    return probe_adb_server(host.socket, timeout)
+
+
 def list_remote_devices(
-    hosts: Iterable[RemoteHost], *, timeout: float = 0.4
+    hosts: Iterable[RemoteHost], *, timeout: float = 0.4, expected_version: int | None = None
 ) -> list[tuple[RemoteHost, AdbDevice]]:
     hosts = list(hosts)
     if not hosts:
         return []
     with ThreadPoolExecutor() as pool:
-        devices_by_host = pool.map(lambda host: probe_adb_server(host.socket, timeout), hosts)
+        devices_by_host = pool.map(lambda host: _probe_devices(host, timeout, expected_version), hosts)
         return [
             (host, device)
             for host, devices in zip(hosts, devices_by_host)
@@ -248,6 +257,7 @@ def find_remote_serial(
     *,
     cache_path: Path | str | None = None,
     timeout: float = 0.4,
+    expected_version: int | None = None,
 ) -> tuple[RemoteHost, AdbDevice] | None:
     remaining = list(hosts)
     if not remaining:
@@ -260,7 +270,7 @@ def find_remote_serial(
         if cached in remaining:
             matches = [
                 (cached, device)
-                for device in probe_adb_server(cached.socket, timeout)
+                for device in _probe_devices(cached, timeout, expected_version)
                 if device.serial == serial
             ]
             authorized = next((item for item in matches if item[1].state == "device"), None)
@@ -271,7 +281,9 @@ def find_remote_serial(
 
     matches.extend(
         (host, device)
-        for host, device in list_remote_devices(remaining, timeout=timeout)
+        for host, device in list_remote_devices(
+            remaining, timeout=timeout, expected_version=expected_version
+        )
         if device.serial == serial
     )
     match = next((item for item in matches if item[1].state == "device"), None)

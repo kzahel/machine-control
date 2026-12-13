@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import socketserver
 import stat
+import subprocess
 import tempfile
 from threading import Event, Thread
 import unittest
@@ -64,18 +65,19 @@ class ConfigurationTests(unittest.TestCase):
             path.write_text(json.dumps({
                 "schema_version": 1,
                 "hosts": [
-                    {"id": "usb-host", "socket": "tcp:fixture.invalid:5037"},
+                    {"id": "usb-host", "socket": "tcp:192.0.2.10:5037"},
                     {"id": "loopback-v4", "socket": "tcp:127.0.0.1:5037"},
                     {"id": "loopback-name", "socket": "tcp:localhost.:5037"},
                     {"id": "loopback-v6", "socket": "tcp:[::1]:5037"},
-                    {"id": "local-controller", "socket": "tcp:another.invalid:5037"},
-                    {"id": "dev-host", "socket": "tcp:third.invalid:5037"},
-                    {"id": "alias", "socket": "tcp:dev-host:5037"},
-                    {"id": "usb-host", "socket": "tcp:duplicate.invalid:5037"},
-                    {"id": "bad-port", "socket": "tcp:fixture.invalid:99999"},
+                    {"id": "local-controller", "socket": "tcp:192.0.2.11:5037"},
+                    {"id": "dev-host", "socket": "tcp:192.0.2.12:5037"},
+                    {"id": "dev-host.local", "socket": "tcp:192.0.2.13:5037"},
+                    {"id": "alias", "socket": "tcp:dev-host.invalid:5037"},
+                    {"id": "usb-host", "socket": "tcp:192.0.2.14:5037"},
+                    {"id": "bad-port", "socket": "tcp:192.0.2.15:99999"},
                     {"id": "bad-spec", "socket": "unix:/fixture"},
-                    {"id": 3, "socket": "tcp:fixture.invalid:5037"},
-                    {"socket": "tcp:missing-id.invalid:5037"},
+                    {"id": 3, "socket": "tcp:192.0.2.16:5037"},
+                    {"socket": "tcp:192.0.2.17:5037"},
                     None,
                 ],
             }), encoding="utf-8")
@@ -83,20 +85,20 @@ class ConfigurationTests(unittest.TestCase):
                 "MC_ADB_HOSTS_FILE": str(path),
                 "MC_LOCAL_HOST_ID": "LOCAL-CONTROLLER",
                 "MC_ADB_REMOTE_HOSTS": (
-                    "spare=tcp:spare.invalid:5038, tcp:third.invalid:5037,broken,"
-                    "duplicate=tcp:fixture.invalid:5037"
+                    "spare=tcp:[2001:db8::1]:5038, tcp:192.0.2.12:5037,broken,"
+                    "duplicate=tcp:192.0.2.10:5037"
                 ),
             }
             with (
                 mock.patch.dict(os.environ, environment, clear=True),
-                mock.patch("providers.adb.fleet.socket.gethostname", return_value="dev-host"),
+                mock.patch("providers.adb.fleet.socket.gethostname", return_value="dev-host.local"),
             ):
                 self.assertEqual(load_remote_hosts(), [
-                    RemoteHost("usb-host", "tcp:fixture.invalid:5037"),
-                    RemoteHost("spare", "tcp:spare.invalid:5038"),
-                    RemoteHost("third.invalid", "tcp:third.invalid:5037"),
+                    RemoteHost("usb-host", "tcp:192.0.2.10:5037"),
+                    RemoteHost("spare", "tcp:[2001:db8::1]:5038"),
+                    RemoteHost("192.0.2.12", "tcp:192.0.2.12:5037"),
                 ])
-                self.assertEqual(len(load_remote_hosts(allow_loopback=True)), 6)
+                self.assertEqual(len(load_remote_hosts(allow_loopback=True)), 5)
                 os.environ["MC_ADB_NO_FLEET"] = "1"
                 self.assertEqual(load_remote_hosts(allow_loopback=True), [])
 
@@ -110,7 +112,7 @@ class ConfigurationTests(unittest.TestCase):
                     path = config / "adb-hosts.json"
                     path.write_text(
                         '{"schema_version":1,"hosts":[{"id":"fixture",'
-                        '"socket":"tcp:fixture.invalid:5037"}]}', encoding="utf-8",
+                        '"socket":"tcp:192.0.2.10:5037"}]}', encoding="utf-8",
                     )
                     with (
                         mock.patch.dict(os.environ, env, clear=True),
@@ -118,21 +120,21 @@ class ConfigurationTests(unittest.TestCase):
                     ):
                         self.assertEqual(
                             load_remote_hosts(),
-                            [RemoteHost("fixture", "tcp:fixture.invalid:5037")],
+                            [RemoteHost("fixture", "tcp:192.0.2.10:5037")],
                         )
 
     def test_bad_config_does_not_hide_valid_env_hosts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "hosts.json"
             with mock.patch.dict(os.environ, {
-                "MC_ADB_HOSTS_FILE": str(path), "MC_ADB_REMOTE_HOSTS": "tcp:fixture.invalid:5037",
+                "MC_ADB_HOSTS_FILE": str(path), "MC_ADB_REMOTE_HOSTS": "tcp:192.0.2.10:5037",
             }, clear=True):
                 for malformed in (None, b"\xff", b"{", b"[]", b'{"schema_version":true}', b'{"schema_version":2}'):
                     with self.subTest(malformed=malformed):
                         if malformed is not None:
                             path.write_bytes(malformed)
                         self.assertEqual(load_remote_hosts(), [
-                            RemoteHost("fixture.invalid", "tcp:fixture.invalid:5037")
+                            RemoteHost("192.0.2.10", "tcp:192.0.2.10:5037")
                         ])
 
 
@@ -165,6 +167,26 @@ class ProbeTests(unittest.TestCase):
         with fake_adb("bad-version", version=b"not-hex") as (host, _):
             self.assertIsNone(probe_adb_version(host.socket))
         self.assertEqual(probe_adb_server("invalid"), [])
+
+    def test_automatic_probes_reject_names_before_dns(self):
+        with mock.patch.object(socket, "getaddrinfo") as resolve:
+            self.assertEqual(probe_adb_server("tcp:fixture.invalid:5037"), [])
+            self.assertIsNone(probe_adb_version("tcp:fixture.invalid:5037"))
+        resolve.assert_not_called()
+
+    def test_lists_devices_only_on_servers_with_matching_protocol(self):
+        with (
+            fake_adb("old", devices=b"SERIAL device\n", version=b"0028") as (old, old_requests),
+            fake_adb("unknown", devices=b"SERIAL device\n", version=b"") as (unknown, unknown_requests),
+            fake_adb("matching", devices=b"SERIAL device\n") as (matching, matching_requests),
+        ):
+            self.assertEqual(
+                list_remote_devices([old, unknown, matching], expected_version=41),
+                [(matching, AdbDevice("SERIAL", "device", {}))],
+            )
+            self.assertEqual(old_requests, [b"000chost:version"])
+            self.assertEqual(unknown_requests, [b"000chost:version"])
+            self.assertEqual(matching_requests, [b"000chost:version", b"000ehost:devices-l"])
 
     def test_incomplete_reply_times_out(self):
         release = Event()
@@ -210,6 +232,28 @@ class RouteCacheTests(unittest.TestCase):
 
     def read_cache(self):
         return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_default_cache_uses_xdg_state_home(self):
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.path.parent)}, clear=True),
+            fake_adb("fixture", devices=b"SERIAL device\n") as (host, _),
+        ):
+            self.assertIsNotNone(find_remote_serial("SERIAL", [host]))
+        self.assertTrue((self.path.parent / "machine-control" / "adb-routes.json").is_file())
+
+    def test_cached_serial_route_with_wrong_protocol_is_replaced(self):
+        with (
+            fake_adb("old", devices=b"SERIAL device\n", version=b"0028") as (old, old_requests),
+            fake_adb("matching", devices=b"SERIAL device\n") as (matching, matching_requests),
+        ):
+            self.assertIsNotNone(find_remote_serial("SERIAL", [old], cache_path=self.path))
+            self.assertEqual(
+                find_remote_serial("SERIAL", [old, matching], cache_path=self.path, expected_version=41),
+                (matching, AdbDevice("SERIAL", "device", {})),
+            )
+            self.assertEqual(self.read_cache()["SERIAL"]["host_id"], matching.id)
+            self.assertEqual(old_requests, [b"000ehost:devices-l", b"000chost:version"])
+            self.assertEqual(matching_requests, [b"000chost:version", b"000ehost:devices-l"])
 
     def test_cache_miss_writes_private_route_and_cache_hit_skips_other_hosts(self):
         with (
@@ -280,6 +324,7 @@ class ClientRouteTests(unittest.TestCase):
             "ADB_SERVER_SOCKET": "tcp:primary.invalid:5037",
             "MC_ADB_SERVER_SOCKET": "tcp:fallback.invalid:5037",
             "MC_ADB_REMOTE_HOST": "pinned",
+            "MC_ADB_REMOTE_HOST_SOCKET": "tcp:primary.invalid:5037",
             "KEEP_ME": "preserved",
         }
         with (
@@ -304,9 +349,32 @@ class ClientRouteTests(unittest.TestCase):
             override.run(["devices"])
             self.assertEqual(run.call_args.kwargs["env"]["ADB_SERVER_SOCKET"], override.server_socket)
             self.assertEqual(run.call_args.kwargs["env"]["MC_ADB_REMOTE_HOST"], "argument")
+            self.assertEqual(run.call_args.kwargs["env"]["MC_ADB_REMOTE_HOST_SOCKET"], override.server_socket)
             self.assertEqual(dict(os.environ), environment)
+            os.environ["ADB_SERVER_SOCKET"] = "tcp:changed.invalid:5037"
+            changed = AdbClient()
+            self.assertIsNone(changed.adb_server["host_id"])
+            self.assertNotIn("MC_ADB_REMOTE_HOST", changed.adb_environment())
             del os.environ["ADB_SERVER_SOCKET"]
             self.assertEqual(AdbClient().server_socket, environment["MC_ADB_SERVER_SOCKET"])
+
+    def test_android_server_address_and_port_each_prevent_discovery(self):
+        for name, value, expected_socket in (
+            ("ANDROID_ADB_SERVER_ADDRESS", "fixture.invalid", "tcp:fixture.invalid:5037"),
+            ("ANDROID_ADB_SERVER_PORT", "5038", None),
+        ):
+            with (
+                self.subTest(name=name),
+                mock.patch.dict(os.environ, {name: value}, clear=True),
+                mock.patch("providers.adb.client.find_adb", return_value="adb"),
+                mock.patch("providers.adb.fleet.load_remote_hosts") as load,
+            ):
+                client = AdbClient()
+                self.assertTrue(client.explicit_server_socket)
+                self.assertEqual(client.server_socket, expected_socket)
+                self.assertIsNone(client.discover_serial("SERIAL"))
+                self.assertEqual(client.discover_remote_devices(), [])
+                load.assert_not_called()
 
     def test_discover_serial_binds_real_probe_and_routes_adb_invocation(self):
         with (
@@ -317,16 +385,34 @@ class ClientRouteTests(unittest.TestCase):
             mock.patch("providers.adb.fleet.load_remote_hosts", return_value=[host]),
             mock.patch("providers.adb.client.subprocess.run") as run,
         ):
+            run.return_value = subprocess.CompletedProcess(
+                [], 0, "Android Debug Bridge version 1.0.41\nVersion 36.0.2-fixture\n", ""
+            )
             client = AdbClient()
             self.assertEqual(client.discover_remote_devices(), [(host, AdbDevice("SERIAL", "device", {}))])
             self.assertIsNone(client.server_socket)
             self.assertEqual(client.discover_serial("SERIAL"), AdbDevice("SERIAL", "device", {}))
             self.assertEqual(client.remote_host_id, host.id)
             self.assertFalse(client.explicit_server_socket)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], ["adb", "version"])
             client.run(["shell", "true"], serial="SERIAL")
             self.assertEqual(run.call_args.args[0], ["adb", "-s", "SERIAL", "shell", "true"])
             self.assertEqual(run.call_args.kwargs["env"]["ADB_SERVER_SOCKET"], host.socket)
             self.assertNotIn("ADB_SERVER_SOCKET", os.environ)
+
+    def test_client_with_unknown_local_protocol_never_probes_hosts(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("providers.adb.client.find_adb", return_value="adb"),
+            mock.patch("providers.adb.fleet.load_remote_hosts", return_value=[RemoteHost("fixture", "tcp:192.0.2.10:5037")]),
+            mock.patch("providers.adb.client.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "unknown\n", "")),
+            mock.patch("providers.adb.fleet.probe_adb_version") as probe,
+        ):
+            client = AdbClient()
+            self.assertIsNone(client.discover_serial("SERIAL"))
+            self.assertEqual(client.discover_remote_devices(), [])
+            probe.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass
+from functools import cached_property
 import os
 from pathlib import Path
 import re
@@ -104,14 +105,34 @@ class AdbClient:
             adb_path, environment_variable=adb_environment_variable
         )
         self.requested_serial = serial
+        server_address = os.environ.get("ANDROID_ADB_SERVER_ADDRESS")
+        server_port = os.environ.get("ANDROID_ADB_SERVER_PORT")
         self.server_socket = (
             server_socket
             or os.environ.get("ADB_SERVER_SOCKET")
             or os.environ.get("MC_ADB_SERVER_SOCKET")
             or None
         )
-        self.explicit_server_socket = self.server_socket is not None
-        self.remote_host_id = remote_host_id or os.environ.get("MC_ADB_REMOTE_HOST") or None
+        if not self.server_socket and server_address:
+            self.server_socket = f"tcp:{server_address}:{server_port or '5037'}"
+        self.explicit_server_socket = bool(self.server_socket or server_port)
+        self.remote_host_id = remote_host_id or None
+        labeled_socket = os.environ.get("MC_ADB_REMOTE_HOST_SOCKET")
+        if self.server_socket and self.server_socket == labeled_socket:
+            self.remote_host_id = self.remote_host_id or os.environ.get("MC_ADB_REMOTE_HOST") or None
+
+    @cached_property
+    def local_protocol_version(self) -> int | None:
+        try:
+            result = self.run(["version"], timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        match = re.search(
+            r"^Android Debug Bridge version 1\.0\.([0-9]{1,5})[ \t]*$",
+            result.stdout,
+            re.MULTILINE,
+        )
+        return int(match[1]) if match else None
 
     @property
     def adb_server(self) -> dict[str, str | None] | None:
@@ -121,11 +142,22 @@ class AdbClient:
 
     def adb_environment(self) -> dict[str, str]:
         environment = os.environ.copy()
+        environment.pop("MC_ADB_REMOTE_HOST", None)
+        environment.pop("MC_ADB_REMOTE_HOST_SOCKET", None)
         if self.server_socket:
             environment["ADB_SERVER_SOCKET"] = self.server_socket
             if self.remote_host_id:
                 environment["MC_ADB_REMOTE_HOST"] = self.remote_host_id
+                environment["MC_ADB_REMOTE_HOST_SOCKET"] = self.server_socket
         return environment
+
+    @property
+    def debugging_prompt(self) -> str:
+        if not self.server_socket:
+            return "this controller's USB debugging RSA prompt"
+        if self.remote_host_id:
+            return f"the USB debugging RSA prompt for USB host {self.remote_host_id!r}"
+        return "the USB host's debugging RSA prompt"
 
     def bind_remote(self, host_id: str, socket_spec: str) -> None:
         if self.explicit_server_socket:
@@ -138,7 +170,10 @@ class AdbClient:
 
         if self.explicit_server_socket:
             return None
-        match = find_remote_serial(serial, load_remote_hosts())
+        hosts = load_remote_hosts()
+        if not hosts or self.local_protocol_version is None:
+            return None
+        match = find_remote_serial(serial, hosts, expected_version=self.local_protocol_version)
         if match is None:
             return None
         host, device = match
@@ -150,7 +185,10 @@ class AdbClient:
 
         if self.explicit_server_socket:
             return []
-        return list_remote_devices(load_remote_hosts())
+        hosts = load_remote_hosts()
+        if not hosts or self.local_protocol_version is None:
+            return []
+        return list_remote_devices(hosts, expected_version=self.local_protocol_version)
 
     def matching_remote_devices(
         self, matches: Callable[[AdbClient, AdbDevice], bool]

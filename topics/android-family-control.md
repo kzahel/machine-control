@@ -29,8 +29,9 @@ battery parsing, and wake-state parsing. Both the canonical
 [`platforms/quest`](../platforms/quest/README.md) use it.
 
 **Current, fixture-tested:** Both profiles can discover an authorized device
-through a privately configured fleet ADB server when local selection finds
-none. The originating USB host still owns the device's ADB authorization.
+through a privately configured fleet ADB server with a matching protocol
+version. An unauthorized local device stops unpinned fallback. The originating
+USB host still owns the device's ADB authorization.
 An explicitly configured server stays pinned, unpinned discovery refuses
 ambiguous eligible devices, and the adapters report the selected server in
 doctor and status. The [shared ADB guide](../providers/adb/README.md) owns
@@ -84,6 +85,7 @@ lease and are expected to expire across `adbd` or headset restart.
 ADB or Quest command. Ordinary `wake` and `dismiss-keyguard` contain no secret.
 Secure `unlock` supports a PIN only and must:
 
+- run directly on the USB-attached controller and refuse a remote ADB server;
 - establish exact device, boot generation, current user, secure PIN field, and
   zero failed-password wipe threshold before reading a secret;
 - read the PIN only after preflight, from a private inventory file locator or
@@ -105,10 +107,11 @@ ownership and permissions. See the [Android setup](../platforms/android/README.m
 
 **Current — live-tested over loopback:** A USB-attached Quest responded to
 ADB server wire probes through the proxy. Quest doctor confirmed the USB
-transport and proxy socket, a session child used the inherited server, and
-SIGTERM cleanup left the headset asleep with the proximity override cleared
-and the recovery journal removed. Loopback exercised the TCP route and
-session lifecycle on one host.
+transport, and a session child reported the inherited proxy server and host
+label. After the child changed its server socket, doctor dropped the inherited
+label. SIGTERM cleanup restored the headset settings and left it asleep with
+the proximity override cleared and the recovery journal removed. Loopback
+exercised the TCP route and session lifecycle on one host.
 
 **Current — live-tested:** On an attached authorized physical Android
 handheld, the adapter selected the device without exposing its serial, emitted

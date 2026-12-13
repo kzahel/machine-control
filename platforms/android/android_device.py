@@ -192,7 +192,7 @@ class AndroidClient(SharedAdbClient):
                 device = self.discover_serial(self.requested_serial)
             if device is None:
                 raise TestbedError("the configured Android handheld is not connected")
-            require_authorized(device)
+            require_authorized(device, self.debugging_prompt)
             if not self.handheld_like(device):
                 raise TestbedError(
                     "the configured ADB target is not an eligible physical Android handheld"
@@ -210,6 +210,11 @@ class AndroidClient(SharedAdbClient):
             raise TestbedError(
                 "multiple Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
             )
+        if any(device.state == "unauthorized" for device in devices):
+            raise TestbedError(
+                "an attached Android target is unauthorized; accept "
+                f"{self.debugging_prompt} on the device"
+            )
         if not self.explicit_server_socket:
             remote = self.matching_remote_devices(
                 lambda client, device: client.handheld_like(device)
@@ -222,19 +227,14 @@ class AndroidClient(SharedAdbClient):
                 raise TestbedError(
                     "multiple remote Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
                 )
-        if any(device.state == "unauthorized" for device in devices):
-            raise TestbedError(
-                "an attached Android target is unauthorized; approve this controller's "
-                "ADB RSA key locally before retrying"
-            )
         raise TestbedError("no attached authorized physical Android handheld was found")
 
 
-def require_authorized(device: AdbDevice) -> None:
+def require_authorized(device: AdbDevice, prompt: str) -> None:
     if device.state == "unauthorized":
         raise TestbedError(
-            "the configured Android handheld is unauthorized; approve this "
-            "controller's ADB RSA key locally"
+            "the configured Android handheld is unauthorized; accept "
+            f"{prompt} on the device"
         )
     if device.state != "device":
         raise TestbedError(
@@ -824,7 +824,12 @@ def _unlock_pin_impl(
 ) -> dict[str, Any]:
     started = time.monotonic()
     client = AndroidClient(config)
+    remote_error = "PIN unlock requires the USB-attached controller; remote ADB servers are refused"
+    if client.server_socket:
+        raise TestbedError(remote_error)
     serial = client.select_handheld()
+    if client.server_socket:
+        raise TestbedError(remote_error)
     before = device_status(client, serial)
     generation_value = before["bootGeneration"]
     if not before["bootCompleted"]:

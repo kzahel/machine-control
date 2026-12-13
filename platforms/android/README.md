@@ -76,6 +76,9 @@ screen still requires its credential. `unlock` is the protected operation.
 
 ## PIN unlock boundary
 
+Run `unlock` on the controller to which the handheld is attached over USB.
+The adapter refuses remote ADB server routes before opening the secret channel.
+
 Private inventory can declare a `pin` credential locator and expose its path
 as `ANDROID_TESTBED_PIN_FILE`. The value belongs in an untracked controller-local
 file, mode `0600`, inside a caller-owned mode-`0700` directory on POSIX. The

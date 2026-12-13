@@ -17,6 +17,12 @@ import quest
 from providers.adb import RemoteHost
 
 
+def setUpModule() -> None:
+    patch = mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 def completed(
     argv: list[str], returncode: int = 0, stdout: str = "", stderr: str = ""
 ) -> subprocess.CompletedProcess[str]:
@@ -32,6 +38,7 @@ class SelectionClient(quest.AdbClient):
         self.server_socket = None
         self.remote_host_id = None
         self.explicit_server_socket = False
+        self.local_protocol_version = 41
         self._devices = devices
 
     def devices(self) -> list[quest.AdbDevice]:
@@ -237,7 +244,6 @@ class FakeWirelessClient(quest.AdbClient):
         return completed(argv)
 
 
-@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class DeviceSelectionTests(unittest.TestCase):
     def test_selects_one_quest_and_ignores_emulator(self) -> None:
         client = SelectionClient(
@@ -260,8 +266,19 @@ class DeviceSelectionTests(unittest.TestCase):
 
     def test_reports_unauthorized_device(self) -> None:
         client = SelectionClient([quest.AdbDevice("QUEST123", "unauthorized", {})])
-        with self.assertRaisesRegex(quest.TestbedError, "RSA prompt"):
-            client.select_quest()
+        with mock.patch.object(client, "discover_remote_devices") as discover:
+            with self.assertRaisesRegex(quest.TestbedError, "this controller's USB debugging RSA prompt"):
+                client.select_quest()
+        discover.assert_not_called()
+
+    def test_unauthorized_remote_target_names_usb_host(self) -> None:
+        locked = quest.AdbDevice("LOCKED", "unauthorized", {})
+        for serial in (None, locked.serial):
+            with self.subTest(serial=serial):
+                client = SelectionClient([locked], requested=serial)
+                client.bind_remote("fixture", "tcp:192.0.2.10:5037")
+                with self.assertRaisesRegex(quest.TestbedError, "USB debugging RSA prompt for USB host 'fixture'"):
+                    client.select_quest()
 
     def test_rejects_explicit_non_quest(self) -> None:
         client = SelectionClient(
@@ -349,7 +366,7 @@ class RemoteSessionTests(unittest.TestCase):
         args = quest.build_parser().parse_args(["session", "--", "fixture-command"])
         journal = {"schema": quest.JOURNAL_SCHEMA}
         with (
-            mock.patch.dict(os.environ, {"KEEP_ME": "value"}, clear=True),
+            mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1", "KEEP_ME": "value"}, clear=True),
             mock.patch.object(quest, "LocalLock") as lock,
             mock.patch.object(quest, "begin_lease", return_value=journal),
             mock.patch.object(quest, "restore_journal", return_value=True) as restore,
@@ -361,6 +378,7 @@ class RemoteSessionTests(unittest.TestCase):
             environment = popen.call_args.kwargs["env"]
             self.assertEqual(environment["ADB_SERVER_SOCKET"], client.server_socket)
             self.assertEqual(environment["MC_ADB_REMOTE_HOST"], "fixture")
+            self.assertEqual(environment["MC_ADB_REMOTE_HOST_SOCKET"], client.server_socket)
             self.assertEqual(environment["ANDROID_SERIAL"], "HEADSET")
             self.assertEqual(environment["QUEST_TESTBED_SERIAL"], "HEADSET")
             self.assertEqual(environment["KEEP_ME"], "value")
@@ -420,7 +438,6 @@ class StatusParsingTests(unittest.TestCase):
                          client.adb_server)
 
 
-@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class WirelessTests(unittest.TestCase):
     def test_rejects_public_wifi_address(self) -> None:
         client = FakeWirelessClient()
@@ -463,7 +480,7 @@ class WirelessTests(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    @mock.patch.dict(os.environ, {}, clear=True)
+    @mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"}, clear=True)
     def test_pinned_usb_selector_falls_back_to_verified_wireless_state(self) -> None:
         client = FakeWirelessClient()
         client.enabled = True
@@ -489,7 +506,7 @@ class WirelessTests(unittest.TestCase):
                 ]
                 self.assertEqual(client.select_quest(), client.endpoint)  # type: ignore[attr-defined]
 
-    @mock.patch.dict(os.environ, {}, clear=True)
+    @mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"}, clear=True)
     def test_wireless_fallback_rejects_changed_identity(self) -> None:
         client = FakeWirelessClient()
         client.enabled = True

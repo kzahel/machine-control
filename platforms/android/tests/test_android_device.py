@@ -18,6 +18,12 @@ import android_device
 from providers.adb import RemoteHost
 
 
+def setUpModule() -> None:
+    patch = mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 class SelectionClient(android_device.AndroidClient):
     def __init__(
         self,
@@ -29,6 +35,7 @@ class SelectionClient(android_device.AndroidClient):
         self.server_socket = None
         self.remote_host_id = None
         self.explicit_server_socket = False
+        self.local_protocol_version = 41
         self._devices = devices
 
     def devices(self) -> list[android_device.AdbDevice]:
@@ -39,6 +46,8 @@ class SelectionClient(android_device.AndroidClient):
 
 
 class FakeUnlockClient:
+    server_socket = None
+
     def select_handheld(self) -> str:
         return "PRIVATE-SERIAL"
 
@@ -88,7 +97,6 @@ def unlocked_status() -> dict:
     return value
 
 
-@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class DoctorTests(unittest.TestCase):
     def test_unavailable_device_returns_common_doctor_json(self) -> None:
         for devices in ([], [android_device.AdbDevice("PRIVATE-SERIAL", "unauthorized", {})]):
@@ -140,7 +148,6 @@ class DoctorTests(unittest.TestCase):
                         self.assertIn("remote host 'fixture' (tcp:fixture.invalid:5037)", output.getvalue())
 
 
-@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class SelectionTests(unittest.TestCase):
     def test_selects_one_authorized_physical_handheld(self) -> None:
         client = SelectionClient(
@@ -193,7 +200,7 @@ class SelectionTests(unittest.TestCase):
         off = android_device.AdbDevice("OFFLINE", "offline", {})
         with (
             mock.patch("providers.adb.client.find_adb", return_value="adb"),
-            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"}, clear=True),
         ):
             client = android_device.AndroidClient(replace(config(Path(".")), serial=""))
 
@@ -237,6 +244,22 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(android_device.TestbedError, "not connected"):
                 client.select_handheld()
         discover.assert_not_called()
+
+    def test_local_unauthorized_target_prevents_unpinned_fleet_fallback(self) -> None:
+        client = SelectionClient([android_device.AdbDevice("LOCKED", "unauthorized", {})])
+        with mock.patch.object(client, "discover_remote_devices") as discover:
+            with self.assertRaisesRegex(android_device.TestbedError, "this controller's USB debugging RSA prompt"):
+                client.select_handheld()
+        discover.assert_not_called()
+
+    def test_unauthorized_remote_target_names_usb_host(self) -> None:
+        locked = android_device.AdbDevice("LOCKED", "unauthorized", {})
+        for serial in (None, locked.serial):
+            with self.subTest(serial=serial):
+                client = SelectionClient([locked], requested=serial)
+                client.bind_remote("fixture", "tcp:192.0.2.10:5037")
+                with self.assertRaisesRegex(android_device.TestbedError, "USB debugging RSA prompt for USB host 'fixture'"):
+                    client.select_handheld()
 
 
 class StateParsingTests(unittest.TestCase):
@@ -360,6 +383,37 @@ class CredentialFileTests(unittest.TestCase):
 
 
 class UnlockTests(unittest.TestCase):
+    def test_refuses_explicit_and_discovered_remote_unlock_before_reading_pin(self) -> None:
+        host = RemoteHost("fixture", "tcp:192.0.2.10:5037")
+        phone = android_device.AdbDevice("PHONE", "device", {"class": "handheld"})
+        with tempfile.TemporaryDirectory() as directory:
+            for serial in ("", phone.serial):
+                for explicit in (False, True):
+                    with self.subTest(serial=serial, explicit=explicit):
+                        cfg = replace(config(Path(directory)), serial=serial)
+                        client = SelectionClient([], requested=serial or None)
+                        if explicit:
+                            client.server_socket = host.socket
+                            client.explicit_server_socket = True
+                        with (
+                            mock.patch.object(android_device, "AndroidClient", return_value=client),
+                            mock.patch.object(client, "devices", wraps=client.devices) as devices,
+                            mock.patch("providers.adb.fleet.load_remote_hosts", return_value=[host]),
+                            mock.patch("providers.adb.fleet.find_remote_serial", return_value=(host, phone)),
+                            mock.patch("providers.adb.fleet.list_remote_devices", return_value=[(host, phone)]),
+                            mock.patch.object(android_device, "device_status") as status,
+                            self.assertRaisesRegex(android_device.TestbedError, "PIN unlock requires the USB-attached controller"),
+                        ):
+                            reader, builder, deliverer = mock.Mock(), mock.Mock(), mock.Mock()
+                            android_device.unlock_pin(
+                                cfg, secret_reader=reader, helper_builder=builder, deliverer=deliverer,
+                            )
+                        self.assertEqual(devices.call_count, 0 if explicit else 1)
+                        status.assert_not_called()
+                        reader.assert_not_called()
+                        builder.assert_not_called()
+                        deliverer.assert_not_called()
+
     @mock.patch("android_device.time.sleep")
     @mock.patch("android_device.stage_secret_helper")
     @mock.patch("android_device.pin_surface_visible", return_value=True)

@@ -108,8 +108,11 @@ class _ProxyServer(socketserver.ThreadingTCPServer):
         self.stopping = True
         with self.connections_lock:
             for client, upstream in self.connections:
-                _shutdown(client, socket.SHUT_RDWR)
-                _shutdown(upstream, socket.SHUT_RDWR)
+                for connection in (client, upstream):
+                    _shutdown(connection, socket.SHUT_RDWR)
+                    if os.name == "nt":
+                        with suppress(OSError):
+                            connection.close()
 
 
 def _port(value: str) -> int:
@@ -121,15 +124,23 @@ def _port(value: str) -> int:
 
 def _check_upstream(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int,
-    upstream: tuple[str, int],
+    upstream_port: int,
+    upstream_addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address],
 ) -> None:
-    if port != upstream[1]:
+    if port != upstream_port:
         return
-    family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-    for upstream_family, _, _, _, sockaddr in socket.getaddrinfo(*upstream, type=socket.SOCK_STREAM):
-        overlaps = address.is_unspecified and upstream_family == family
-        if overlaps or address == ipaddress.ip_address(sockaddr[0]):
+    for upstream_address in upstream_addresses:
+        overlaps = address.is_unspecified and upstream_address.version == address.version
+        if overlaps or address == upstream_address:
             raise ValueError("proxy listener and ADB upstream must be distinct sockets")
+
+
+def _normalize_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -147,35 +158,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--upstream-port must be between 1 and 65535")
 
     try:
-        address = tailscale_ipv4() if args.bind_tailscale else args.bind
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-            address = address.ipv4_mapped
+        address = _normalize_address(tailscale_ipv4() if args.bind_tailscale else args.bind)
         if address.is_unspecified and not args.allow_wildcard:
             parser.error("refusing wildcard bind without --allow-wildcard")
         upstream = (args.upstream_host, args.upstream_port)
-        _check_upstream(address, args.port, upstream)
+        upstream_addresses = {
+            _normalize_address(ipaddress.ip_address(sockaddr[0]))
+            for _, _, _, _, sockaddr in socket.getaddrinfo(*upstream, type=socket.SOCK_STREAM)
+        }
+        _check_upstream(address, args.port, args.upstream_port, upstream_addresses)
         with _ProxyServer(address, args.port, upstream) as server:
             host, port = server.server_address[:2]
             if args.port == 0:
-                _check_upstream(address, port, upstream)
-            if args.ensure_adb:
+                _check_upstream(address, port, args.upstream_port, upstream_addresses)
+            if args.ensure_adb and all(item.is_loopback for item in upstream_addresses):
                 ensure_adb(args.upstream_port)
 
             def stop(_signum: int, _frame: object) -> None:
                 server.stopping = True
 
-            previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-            print(
-                f"ADB proxy listening on {host} port {port} -> {upstream[0]} port {upstream[1]}",
-                flush=True,
-            )
+            previous = {}
             try:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    previous[sig] = signal.signal(sig, stop)
+                print(
+                    f"ADB proxy listening on {host} port {port} -> {upstream[0]} port {upstream[1]}",
+                    flush=True,
+                )
                 while not server.stopping:
                     server.handle_request()
             finally:
                 server.stop_connections()
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
+    except KeyboardInterrupt:
+        return 130
     except (AdbError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"adb-proxy: {error}", file=sys.stderr)
         return 1

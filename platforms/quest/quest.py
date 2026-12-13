@@ -255,9 +255,10 @@ class AdbClient(SharedAdbClient):
                             "wireless enable after a headset reboot"
                         )
                     if device.state != "device":
-                        raise TestbedError(
-                            "recorded Quest wireless endpoint is not authorized"
-                        )
+                        message = "recorded Quest wireless endpoint is not authorized"
+                        if device.state == "unauthorized":
+                            message += f"; {self.authorization_hint()}"
+                        raise TestbedError(message)
                     identity = self.shell_text(
                         endpoint, ["getprop", "ro.serialno"], check=False
                     )
@@ -276,9 +277,7 @@ class AdbClient(SharedAdbClient):
             if device.state != "device":
                 if device.state == "unauthorized":
                     raise TestbedError(
-                        f"Quest {device.serial} is unauthorized; put on the headset, "
-                        "accept this controller's USB debugging RSA prompt, and select "
-                        "Always allow"
+                        f"Quest {device.serial} is unauthorized; {self.authorization_hint()}"
                     )
                 raise TestbedError(
                     f"requested Quest {device.serial!r} is in ADB state {device.state!r}"
@@ -303,6 +302,12 @@ class AdbClient(SharedAdbClient):
             raise TestbedError(
                 f"multiple Quest headsets are connected ({serials}); pass --serial"
             )
+        unauthorized = [device.serial for device in devices if device.state == "unauthorized"]
+        if unauthorized:
+            serials = ", ".join(unauthorized)
+            raise TestbedError(
+                f"attached Android device(s) are unauthorized: {serials}; {self.authorization_hint()}"
+            )
         if not self.explicit_server_socket:
             remote = self.matching_remote_devices(
                 lambda client, device: (
@@ -318,15 +323,13 @@ class AdbClient(SharedAdbClient):
                 raise TestbedError(
                     f"multiple remote Quest headsets are connected ({serials}); pass --serial"
                 )
-        unauthorized = [device.serial for device in devices if device.state == "unauthorized"]
-        if unauthorized:
-            raise TestbedError(
-                "attached Android device(s) are unauthorized: "
-                + ", ".join(unauthorized)
-                + "; put on the headset, accept this controller's USB debugging "
-                "RSA prompt, and select Always allow"
-            )
         raise TestbedError("no attached, authorized Quest headset was found")
+
+    def authorization_hint(self) -> str:
+        return (
+            f"put on the headset, accept {self.debugging_prompt}, "
+            "and select Always allow"
+        )
 
 
 def read_setting(client: AdbClient, serial: str, namespace: str, name: str) -> dict[str, Any]:

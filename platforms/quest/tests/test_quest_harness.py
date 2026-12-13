@@ -20,6 +20,12 @@ import quest
 import quest_metrics
 
 
+def setUpModule() -> None:
+    patch = mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 # Sanitized excerpt of `dumpsys vrpowermanager` on Horizon OS 210.
 VR_POWER_TEMPLATE = """Virtual proximity state: {virtual}
 isAutosleepDisabled: false
