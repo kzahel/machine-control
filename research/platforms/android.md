@@ -193,6 +193,15 @@ adapter is live-tested for exact selection, common doctor/status/capabilities,
 boot/user-storage/keyguard observation, and secret-helper build/start/refusal.
 Quest retains separate headset lifecycle and safety policy.
 
+**Current, fixture-tested:** Android handheld resolution follows a hardware
+serial across USB, mDNS, TCP, and fleet ADB servers. Fixtures exercise bounded
+connection attempts, unauthorized routes, hardware-serial mismatch refusal,
+and the local USB-only credential boundary.
+
+**Live-tested:** The handheld adapter resolved an already-connected TCP
+transport by hardware serial and refused PIN unlock over that transport
+before reaching device preflight or opening a credential source.
+
 **Current — Quest authorization recovery, live-tested 2026-08-16:** The Quest
 USB device remained present and ADB reported the exact target as
 `unauthorized`, but Horizon OS rendered no RSA confirmation after USB

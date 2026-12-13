@@ -33,8 +33,10 @@ through a privately configured fleet ADB server with a matching protocol
 version. An unauthorized local device stops unpinned fallback. The originating
 USB host still owns the device's ADB authorization.
 An explicitly configured server stays pinned, unpinned discovery refuses
-ambiguous eligible devices, and the adapters report the selected server in
-doctor and status. The [shared ADB guide](../providers/adb/README.md) owns
+ambiguous eligible devices. For Android handhelds, a configured hardware
+serial follows USB, mDNS, and TCP routes locally and on fleet servers. Android
+status and doctor report the transport and server kinds. The
+[shared ADB guide](../providers/adb/README.md) owns the resolution order,
 configuration, the route cache, and the interface-scoped proxy.
 
 The Android-handheld adapter adds explicit eligible-device selection, boot and

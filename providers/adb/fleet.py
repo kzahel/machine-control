@@ -288,6 +288,6 @@ def find_remote_serial(
     )
     match = next((item for item in matches if item[1].state == "device"), None)
     if match is None and matches:
-        match = matches[0]
+        match = next((item for item in matches if item[1].state == "unauthorized"), matches[0])
     _update_route(path, serial, match[0] if match else None, previous)
     return match

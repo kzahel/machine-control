@@ -1,7 +1,7 @@
 # Shared ADB Provider
 
 This dependency-free Python package owns neutral Android Debug Bridge
-executable discovery, device enumeration, exact serial transport, shell
+executable discovery, device enumeration, serial-based transport, shell
 execution, bounded shell commands (`run_bounded_shell`), launcher-activity
 resolution, raw screen capture with controller-side PNG encoding and
 blank-frame detection (`capture_screen`), and common battery/wake-state
@@ -15,6 +15,21 @@ It deliberately does not select a device class, decide lifecycle policy,
 inspect a phone keyguard, manage Quest proximity, inject credentials, or expose
 a generic Android semantic interface. Those responsibilities remain in the
 platform profile that can state and test their safety constraints honestly.
+
+## Resolve a handheld by hardware serial
+
+Pass the device's `ro.serialno` to `AdbClient.resolve_serial`. It tries the
+local USB serial, connected mDNS TLS and TCP transports, and configured fleet
+servers in that order. It checks the hardware serial of wireless candidates
+with a bounded ADB property read. An unauthorized match can explain failure
+when no authorized route is available.
+
+With auto-connect enabled, it then tries matching `adb mdns services`
+advertisements, TLS before legacy TCP, followed by configured TCP endpoints.
+A short TCP reachability check precedes each connection attempt. Android
+supplies the fallback endpoints through `ANDROID_TESTBED_TCP_ENDPOINTS`.
+Explicit TCP and mDNS serials still work as exact selectors. A pinned ADB
+server disables fleet discovery and auto-connect.
 
 ## Fleet ADB discovery
 
@@ -56,8 +71,8 @@ local inventory label differs from the hostname. Fleet discovery skips entries
 for that label, the full and short local hostnames, and loopback addresses.
 Set `MC_ADB_NO_FLEET=1` to disable discovery.
 
-Quest and Android check the current ADB server first. A missing configured
-serial is sought on the fleet. With no serial, the adapter looks for a
+Quest and Android check the current ADB server first. Exact fleet lookups
+use the route cache. With no serial, each adapter looks for a
 single authorized device of its own profile across the configured hosts
 after local selection finds none. An unauthorized local device stops unpinned
 fallback. `ADB_SERVER_SOCKET`, `MC_ADB_SERVER_SOCKET`,
@@ -68,12 +83,11 @@ also recheck the version of the last matching route. The route cache lives at
 `$XDG_STATE_HOME/machine-control/adb-routes.json` (defaulting to
 `~/.local/state`) or `MC_ADB_ROUTES_FILE`, with mode 0600 on POSIX.
 
-Remote routes appear as `adb_server` in status JSON and under
-`extensions.adb_server` in doctor JSON. Quest session children inherit the
-server socket and its associated host label. Android PIN unlock requires
-running on the USB-attached controller. ADB forward and reverse endpoints on the
-server side are on the USB host, so services used by those mappings need
-to be reachable there.
+Android status and doctor report the neutral `adb_transport` and, when
+applicable, the server kind. Quest session children inherit the server socket
+and its associated host label. Android PIN unlock requires direct USB on the
+local controller. ADB forward and reverse endpoints on the server side are on
+the USB host, so services used by those mappings need to be reachable there.
 
 Run its unit tests from the repository root:
 

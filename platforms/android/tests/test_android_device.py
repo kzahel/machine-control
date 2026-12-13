@@ -36,10 +36,14 @@ class SelectionClient(android_device.AndroidClient):
         self.remote_host_id = None
         self.explicit_server_socket = False
         self.local_protocol_version = 41
+        self.tcp_endpoints = ()
         self._devices = devices
 
-    def devices(self) -> list[android_device.AdbDevice]:
+    def devices(self, *, timeout=None) -> list[android_device.AdbDevice]:
         return self._devices
+
+    def mdns_services(self):
+        return []
 
     def handheld_like(self, device: android_device.AdbDevice) -> bool:
         return device.attributes.get("class") == "handheld"
@@ -47,8 +51,9 @@ class SelectionClient(android_device.AndroidClient):
 
 class FakeUnlockClient:
     server_socket = None
+    adb_transport = "usb"
 
-    def select_handheld(self) -> str:
+    def select_handheld(self, *, allow_connect: bool = True) -> str:
         return "PRIVATE-SERIAL"
 
     def shell(self, *_args, **_kwargs) -> subprocess.CompletedProcess[str]:
@@ -118,6 +123,9 @@ class DoctorTests(unittest.TestCase):
                 self.assertEqual(document["checks"][0]["id"], "adb_target")
                 self.assertEqual(document["checks"][0]["status"], "fail")
                 self.assertNotIn("generation", document["extensions"])
+                self.assertIsNone(document["extensions"]["adb_transport"])
+                if devices:
+                    self.assertIn("unauthorized", document["checks"][0]["summary"])
                 self.assertNotIn("PRIVATE-SERIAL", output.getvalue())
 
     def test_doctor_and_status_report_remote_route(self) -> None:
@@ -143,9 +151,87 @@ class DoctorTests(unittest.TestCase):
                     if json_output:
                         document = json.loads(output.getvalue())
                         payload = document["extensions"] if command == "doctor" else document
-                        self.assertEqual(payload["adb_server"], {"host_id": host.id, "socket": host.socket})
+                        self.assertEqual(payload["adb_server"], "fleet")
+                        self.assertEqual(payload["adb_transport"], "usb")
                     else:
-                        self.assertIn("remote host 'fixture' (tcp:fixture.invalid:5037)", output.getvalue())
+                        self.assertIn("ADB server: fleet", output.getvalue())
+                    self.assertNotIn(host.id, output.getvalue())
+                    self.assertNotIn(host.socket, output.getvalue())
+
+    def test_status_probe_and_doctor_can_connect_and_report_neutral_transport(self) -> None:
+        hardware_serial = "FIXTURE123"
+        endpoint = "192.0.2.31:5555"
+        with tempfile.TemporaryDirectory() as directory:
+            for command, flags in (
+                ("status", ["--json"]),
+                ("probe", ["--json"]),
+                ("doctor", ["--json"]),
+                ("doctor", []),
+            ):
+                with self.subTest(command=command, flags=flags):
+                    connected = False
+
+                    def run(_client, argv, *, serial=None, **_kwargs):
+                        nonlocal connected
+                        text = ""
+                        if argv == ["devices", "-l"]:
+                            text = f"{endpoint} device\n" if connected else ""
+                        elif argv == ["connect", endpoint]:
+                            connected = True
+                        elif argv == ["shell", "getprop", "ro.serialno"]:
+                            self.assertEqual(serial, endpoint)
+                            text = hardware_serial
+                        elif argv == ["shell", "pm", "list", "features"]:
+                            text = "feature:android.hardware.touchscreen"
+                        return subprocess.CompletedProcess(argv, 0, text, "")
+
+                    env = {
+                        "ANDROID_TESTBED_SERIAL": hardware_serial,
+                        "ANDROID_TESTBED_TCP_ENDPOINTS": endpoint,
+                        "ANDROID_TESTBED_STATE_DIR": directory,
+                        "MC_ADB_NO_FLEET": "1",
+                    }
+                    output = StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch("providers.adb.client.find_adb", return_value="adb"),
+                        mock.patch("providers.adb.client.tcp_endpoint_reachable", return_value=True),
+                        mock.patch.object(android_device.AndroidClient, "run", autospec=True, side_effect=run),
+                        mock.patch.object(android_device, "device_status", return_value=unlocked_status()),
+                        redirect_stdout(output),
+                    ):
+                        self.assertEqual(android_device.main([command, *flags]), 0)
+                    self.assertTrue(connected)
+                    rendered = output.getvalue()
+                    if flags:
+                        document = json.loads(rendered)
+                        payload = document["extensions"] if command == "doctor" else document
+                        self.assertEqual(payload["adb_transport"], "tcp")
+                    else:
+                        self.assertIn("ADB transport: tcp", rendered)
+                    self.assertNotIn(hardware_serial, rendered)
+                    self.assertNotIn("192.0.2.31", rendered)
+
+
+class ConfigTests(unittest.TestCase):
+    @mock.patch("providers.adb.client.find_adb", return_value="adb")
+    def test_tcp_endpoints_are_trimmed_and_passed_to_client(self, _find_adb) -> None:
+        cfg = android_device.load_config({
+            "ANDROID_TESTBED_SERIAL": "FIXTURE123",
+            "ANDROID_SERIAL": "OTHER-FIXTURE",
+            "ANDROID_TESTBED_TCP_ENDPOINTS": " , 192.0.2.31:5555, , [2001:db8::1]:5555, ",
+        })
+        self.assertEqual(cfg.serial, "FIXTURE123")
+        self.assertEqual(cfg.tcp_endpoints, ("192.0.2.31:5555", "[2001:db8::1]:5555"))
+        self.assertEqual(android_device.AndroidClient(cfg).tcp_endpoints, cfg.tcp_endpoints)
+        self.assertEqual(android_device.load_config({"ANDROID_SERIAL": "FIXTURE"}).serial, "FIXTURE")
+        self.assertEqual(android_device.load_config({}).tcp_endpoints, ())
+
+    def test_rejects_invalid_tcp_endpoint_without_echoing_it(self) -> None:
+        value = "fixture.invalid:70000"
+        with self.assertRaisesRegex(android_device.TestbedError, "ANDROID_TESTBED_TCP_ENDPOINTS") as raised:
+            android_device.load_config({"ANDROID_TESTBED_TCP_ENDPOINTS": value})
+        self.assertNotIn(value, str(raised.exception))
 
 
 class SelectionTests(unittest.TestCase):
@@ -414,7 +500,7 @@ class UnlockTests(unittest.TestCase):
                             mock.patch("providers.adb.fleet.find_remote_serial", return_value=(host, phone)),
                             mock.patch("providers.adb.fleet.list_remote_devices", return_value=[(host, phone)]),
                             mock.patch.object(android_device, "device_status") as status,
-                            self.assertRaisesRegex(android_device.TestbedError, "PIN unlock requires the USB-attached controller"),
+                            self.assertRaisesRegex(android_device.TestbedError, "PIN unlock requires direct USB attachment"),
                         ):
                             reader, builder, deliverer = mock.Mock(), mock.Mock(), mock.Mock()
                             android_device.unlock_pin(
@@ -425,6 +511,31 @@ class UnlockTests(unittest.TestCase):
                         reader.assert_not_called()
                         builder.assert_not_called()
                         deliverer.assert_not_called()
+
+    def test_refuses_wireless_unlock_before_secret_or_device_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for serial in (
+                "192.0.2.31:5555",
+                "adb-FIXTURE123-ab12cd._adb-tls-connect._tcp",
+                "adb-FIXTURE123-ab12cd._adb._tcp",
+            ):
+                with self.subTest(serial=serial):
+                    device = android_device.AdbDevice(serial, "device", {"class": "handheld"})
+                    client = SelectionClient([device], requested=serial)
+                    reader, builder, deliverer = mock.Mock(), mock.Mock(), mock.Mock()
+                    with (
+                        mock.patch.object(android_device, "AndroidClient", return_value=client),
+                        mock.patch.object(android_device, "device_status") as status,
+                        self.assertRaisesRegex(android_device.TestbedError, "PIN unlock requires direct USB attachment"),
+                    ):
+                        android_device.unlock_pin(
+                            config(Path(directory)), secret_reader=reader, helper_builder=builder,
+                            deliverer=deliverer,
+                        )
+                    status.assert_not_called()
+                    reader.assert_not_called()
+                    builder.assert_not_called()
+                    deliverer.assert_not_called()
 
     @mock.patch("android_device.time.sleep")
     @mock.patch("android_device.stage_secret_helper")

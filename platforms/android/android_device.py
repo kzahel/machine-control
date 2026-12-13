@@ -35,8 +35,9 @@ from providers.adb import (  # noqa: E402
     AdbDevice,
     AdbError,
     CaptureError,
+    adb_transport_kind,
     capture_screen,
-    describe_adb_server,
+    is_tcp_endpoint,
     parse_battery,
     parse_wake_state,
     resolve_launcher_component,
@@ -62,6 +63,10 @@ class TestbedError(RuntimeError):
     """Expected configuration, validation, or bounded-operation failure."""
 
 
+class UnauthorizedDeviceError(TestbedError):
+    """A matching ADB device requires authorization."""
+
+
 @dataclass(frozen=True)
 class Config:
     serial: str
@@ -69,6 +74,7 @@ class Config:
     state_dir: Path
     sdk_root: Path | None
     pin_file: Path | None = None
+    tcp_endpoints: tuple[str, ...] = ()
 
 
 def state_root(values: dict[str, str]) -> Path:
@@ -86,6 +92,14 @@ def load_config(values: dict[str, str] | None = None) -> Config:
     env = dict(os.environ if values is None else values)
     sdk_value = env.get("ANDROID_SDK_ROOT") or env.get("ANDROID_HOME")
     serial = (env.get("ANDROID_TESTBED_SERIAL") or env.get("ANDROID_SERIAL") or "").strip()
+    endpoints = (
+        endpoint.strip() for endpoint in env.get("ANDROID_TESTBED_TCP_ENDPOINTS", "").split(",")
+    )
+    tcp_endpoints = tuple(endpoint for endpoint in endpoints if endpoint)
+    if any(not is_tcp_endpoint(endpoint) for endpoint in tcp_endpoints):
+        raise TestbedError(
+            "ANDROID_TESTBED_TCP_ENDPOINTS must contain comma-separated host:port endpoints"
+        )
     pin_value = env.get("ANDROID_TESTBED_PIN_FILE", "").strip()
     pin_file = Path(pin_value).expanduser() if pin_value else None
     if pin_file and (not pin_file.is_absolute() or not serial):
@@ -106,6 +120,7 @@ def load_config(values: dict[str, str] | None = None) -> Config:
         state_dir=state_root(env),
         sdk_root=Path(sdk_value).expanduser() if sdk_value else None,
         pin_file=pin_file,
+        tcp_endpoints=tcp_endpoints,
     )
 
 
@@ -162,11 +177,20 @@ def mutation_lease(config: Config):
 class AndroidClient(SharedAdbClient):
     def __init__(self, config: Config) -> None:
         super().__init__(config.adb_path, serial=config.serial or None)
+        self.tcp_endpoints = config.tcp_endpoints
+
+    @property
+    def adb_server_kind(self) -> str | None:
+        if self.server_socket:
+            return "fleet" if self.remote_host_id else "configured"
+        if self.explicit_server_socket:
+            return "configured"
+        return None
 
     def handheld_like(self, device: AdbDevice) -> bool:
         if device.serial.startswith("emulator-"):
             return False
-        timeout = 2 if self.server_socket else None
+        timeout = 2 if self.server_socket or adb_transport_kind(device.serial) != "usb" else None
         characteristics = self.shell_text(
             device.serial, ["getprop", "ro.build.characteristics"], check=False, timeout=timeout
         ).casefold()
@@ -183,35 +207,43 @@ class AndroidClient(SharedAdbClient):
             and not any(feature in features for feature in EXCLUDED_FEATURES)
         )
 
-    def select_handheld(self) -> str:
-        devices = self.devices()
-        by_serial = {device.serial: device for device in devices}
+    def select_handheld(self, *, allow_connect: bool = True) -> str:
         if self.requested_serial:
-            device = by_serial.get(self.requested_serial)
-            if device is None and not self.explicit_server_socket:
-                device = self.discover_serial(self.requested_serial)
+            device = self.resolve_serial(
+                self.requested_serial,
+                allow_connect=allow_connect,
+                tcp_endpoints=self.tcp_endpoints,
+            )
             if device is None:
                 raise TestbedError("the configured Android handheld is not connected")
-            require_authorized(device, self.debugging_prompt)
+            prompt = (
+                "the debugging authorization prompt"
+                if self.adb_transport in {"mdns-tls", "mdns-tcp", "tcp"}
+                else self.debugging_prompt
+            )
+            require_authorized(device, prompt)
             if not self.handheld_like(device):
                 raise TestbedError(
                     "the configured ADB target is not an eligible physical Android handheld"
                 )
             return device.serial
 
+        self.adb_transport = None
+        devices = self.devices()
         candidates = [
             device
             for device in devices
             if device.state == "device" and self.handheld_like(device)
         ]
         if len(candidates) == 1:
+            self.adb_transport = adb_transport_kind(candidates[0].serial)
             return candidates[0].serial
         if len(candidates) > 1:
             raise TestbedError(
                 "multiple Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
             )
         if any(device.state == "unauthorized" for device in devices):
-            raise TestbedError(
+            raise UnauthorizedDeviceError(
                 "an attached Android target is unauthorized; accept "
                 f"{self.debugging_prompt} on the device"
             )
@@ -224,6 +256,7 @@ class AndroidClient(SharedAdbClient):
             if len(remote) == 1:
                 host, device = remote[0]
                 self.bind_remote(host.id, host.socket)
+                self.adb_transport = adb_transport_kind(device.serial)
                 return device.serial
             if len(remote) > 1:
                 raise TestbedError(
@@ -239,7 +272,7 @@ class AndroidClient(SharedAdbClient):
             )
             if remote_unauthorized:
                 hosts = ", ".join(remote_unauthorized)
-                raise TestbedError(
+                raise UnauthorizedDeviceError(
                     f"remote Android target(s) are unauthorized on USB host {hosts}; "
                     "accept the USB debugging RSA prompt on the device for that USB host"
                 )
@@ -248,7 +281,7 @@ class AndroidClient(SharedAdbClient):
 
 def require_authorized(device: AdbDevice, prompt: str) -> None:
     if device.state == "unauthorized":
-        raise TestbedError(
+        raise UnauthorizedDeviceError(
             "the configured Android handheld is unauthorized; accept "
             f"{prompt} on the device"
         )
@@ -391,7 +424,7 @@ def check(identifier: str, status: str, summary: str) -> dict[str, str]:
     return {"id": identifier, "status": status, "summary": summary}
 
 
-def unavailable_doctor(_message: str) -> dict[str, Any]:
+def unavailable_doctor(*, unauthorized: bool = False) -> dict[str, Any]:
     return {
         "schema": "machine-control-doctor/v0",
         "ready": False,
@@ -418,13 +451,15 @@ def unavailable_doctor(_message: str) -> dict[str, Any]:
             check(
                 "adb_target",
                 "fail",
-                "the configured Android ADB target is unavailable",
+                "the Android ADB target is unauthorized; approve debugging on the device"
+                if unauthorized else "the configured Android ADB target is unavailable",
             )
         ],
         "lifecycleOperations": ["status", "doctor", "capabilities"],
         "extensions": {
             "routeClass": "host.device",
             "provider": "android.adb",
+            "adb_transport": None,
         },
     }
 
@@ -435,7 +470,7 @@ def doctor_document(config: Config) -> dict[str, Any]:
         serial = client.select_handheld()
         status = device_status(client, serial)
     except (AdbError, OSError, subprocess.SubprocessError, TestbedError) as error:
-        return unavailable_doctor(str(error))
+        return unavailable_doctor(unauthorized=isinstance(error, UnauthorizedDeviceError))
     boot_ready = status["bootCompleted"]
     interaction = status["interaction"]
     input_ready = boot_ready and status["wakeState"] != "unknown"
@@ -482,6 +517,7 @@ def doctor_document(config: Config) -> dict[str, Any]:
         "extensions": {
             "routeClass": "host.device",
             "provider": "android.adb",
+            "adb_transport": client.adb_transport,
             "apiLevel": status["apiLevel"],
             "wakeState": status["wakeState"],
             "userStorage": "unlocked" if status["userUnlocked"] else "locked",
@@ -492,7 +528,7 @@ def doctor_document(config: Config) -> dict[str, Any]:
         },
     }
 
-    server = client.adb_server
+    server = client.adb_server_kind
     if server:
         document["extensions"]["adb_server"] = server
     return document
@@ -507,7 +543,9 @@ def print_doctor(config: Config, json_output: bool) -> int:
             print(f"[{item['status']}] {item['id']}: {item['summary']}")
         server = document["extensions"].get("adb_server")
         if server:
-            print(f"ADB server: {describe_adb_server(server)}")
+            print(f"ADB server: {server}")
+        transport = document["extensions"]["adb_transport"]
+        print(f"ADB transport: {transport or 'unknown'}")
         print("doctor: ready" if document["ready"] else "doctor: attention required")
     return 0 if document["ready"] else 1
 
@@ -527,9 +565,10 @@ def status_payload(config: Config) -> dict[str, Any]:
         "userStorage": "unlocked" if status["userUnlocked"] else "locked",
         "credentialKind": status["keyguard"]["credentialKind"],
         "apiLevel": status["apiLevel"],
+        "adb_transport": client.adb_transport,
     }
 
-    server = client.adb_server
+    server = client.adb_server_kind
     if server:
         payload["adb_server"] = server
     return payload
@@ -840,12 +879,12 @@ def _unlock_pin_impl(
 ) -> dict[str, Any]:
     started = time.monotonic()
     client = AndroidClient(config)
-    remote_error = "PIN unlock requires the USB-attached controller; remote ADB servers are refused"
-    if client.server_socket:
-        raise TestbedError(remote_error)
-    serial = client.select_handheld()
-    if client.server_socket:
-        raise TestbedError(remote_error)
+    usb_required = "PIN unlock requires direct USB attachment on the local controller"
+    if client.server_socket is not None:
+        raise TestbedError(usb_required)
+    serial = client.select_handheld(allow_connect=False)
+    if client.server_socket is not None or client.adb_transport != "usb":
+        raise TestbedError(usb_required)
     before = device_status(client, serial)
     generation_value = before["bootGeneration"]
     if not before["bootCompleted"]:
@@ -1123,7 +1162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 for key, value in payload.items():
                     if key == "adb_server":
-                        print(f"ADB server: {describe_adb_server(value)}")
+                        print(f"ADB server: {value}")
                     elif key != "id":
                         print(f"{key}: {value}")
             return 0 if payload["available"] else 1
@@ -1181,7 +1220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (AdbError, OSError, subprocess.SubprocessError, TestbedError) as error:
         if args.command == "doctor" and args.json:
-            print(json.dumps(unavailable_doctor(str(error)), indent=2))
+            document = unavailable_doctor(unauthorized=isinstance(error, UnauthorizedDeviceError))
+            print(json.dumps(document, indent=2))
             return 1
         print(f"error: {error}", file=sys.stderr)
         return 1

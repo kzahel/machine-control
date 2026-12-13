@@ -5,13 +5,16 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import dataclass
 from functools import cached_property
+from ipaddress import IPv4Address, IPv6Address
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
-from typing import Any, Callable, Sequence, TYPE_CHECKING
+from threading import Event, Thread
+from typing import Any, Callable, Iterator, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .fleet import RemoteHost
@@ -26,6 +29,114 @@ class AdbDevice:
     serial: str
     state: str
     attributes: dict[str, str]
+
+
+@dataclass(frozen=True)
+class MdnsService:
+    instance: str
+    service_type: str
+    endpoint: str
+
+
+MDNS_TLS = "_adb-tls-connect._tcp"
+MDNS_TCP = "_adb._tcp"
+MDNS_PAIRING = "_adb-tls-pairing._tcp"
+
+
+def _tcp_endpoint_address(endpoint: str) -> tuple[str, int]:
+    match = re.fullmatch(r"(\[[^\s\[\]]+\]|[a-zA-Z0-9.-]+):([0-9]{1,5})", endpoint)
+    if match:
+        host, port_text = match.groups()
+        port = int(port_text)
+        if 1 <= port <= 65535:
+            if host.startswith("["):
+                return str(IPv6Address(host[1:-1])), port
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", host):
+                return str(IPv4Address(host)), port
+            dns_name = host.removesuffix(".")
+            if len(dns_name) <= 253 and all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in dns_name.split(".")
+            ):
+                return host, port
+    raise ValueError("expected a host:port ADB endpoint")
+
+
+def is_tcp_endpoint(serial: str) -> bool:
+    """Recognize a TCP ADB serial, including bracketed IPv6."""
+    try:
+        _tcp_endpoint_address(serial)
+    except ValueError:
+        return False
+    return True
+
+
+def tcp_endpoint_reachable(endpoint: str, timeout: float = 0.4) -> bool:
+    """Bound the TCP pre-check, including name resolution and address retries."""
+    try:
+        address = _tcp_endpoint_address(endpoint)
+    except ValueError:
+        return False
+
+    done = Event()
+    reachable = False
+
+    def connect() -> None:
+        nonlocal reachable
+        try:
+            with socket.create_connection(address, timeout=timeout):
+                reachable = True
+        except OSError:
+            pass
+        finally:
+            done.set()
+
+    # The socket timeout alone does not bound DNS or multiple addresses.
+    Thread(target=connect, daemon=True).start()
+    return done.wait(timeout) and reachable
+
+
+def parse_mdns_services(output: str) -> list[MdnsService]:
+    """Parse the instance, service type, and address printed by adb."""
+    services = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        instance, service_type, endpoint = fields
+        service_type = service_type.removesuffix(".")
+        if service_type in {MDNS_TLS, MDNS_TCP, MDNS_PAIRING} and is_tcp_endpoint(endpoint):
+            services.append(MdnsService(instance, service_type, endpoint))
+    return services
+
+
+def mdns_instance_matches_serial(name: str, hardware_serial: str) -> bool:
+    """Match an ADB instance with the exact hardware serial and a suffix."""
+    service_name = name.removesuffix(".")
+    for service_type in (MDNS_TLS, MDNS_TCP):
+        suffix = f".{service_type}"
+        if service_name.endswith(suffix):
+            name = service_name.removesuffix(suffix)
+            break
+    return bool(hardware_serial and re.fullmatch(
+        rf"adb-{re.escape(hardware_serial)}-[a-zA-Z0-9]+", name
+    ))
+
+
+def adb_transport_kind(serial: str) -> str | None:
+    """Classify the ADB device serial without exposing its value."""
+    if is_tcp_endpoint(serial):
+        return "tcp"
+    if serial.startswith("adb-"):
+        name = serial.removesuffix(".")
+        if name.endswith(f".{MDNS_TLS}"):
+            return "mdns-tls"
+        if name.endswith(f".{MDNS_TCP}"):
+            return "mdns-tcp"
+        return None
+    if not serial or serial.startswith("emulator-") or ":" in serial:
+        return None
+    return "usb"
 
 
 def parse_devices(output: str) -> list[AdbDevice]:
@@ -105,6 +216,7 @@ class AdbClient:
             adb_path, environment_variable=adb_environment_variable
         )
         self.requested_serial = serial
+        self.adb_transport: str | None = None
         server_address = os.environ.get("ANDROID_ADB_SERVER_ADDRESS")
         server_port = os.environ.get("ANDROID_ADB_SERVER_PORT")
         self.server_socket = (
@@ -159,7 +271,7 @@ class AdbClient:
             return f"the USB debugging RSA prompt for USB host {self.remote_host_id!r}"
         return "the USB host's debugging RSA prompt"
 
-    def bind_remote(self, host_id: str, socket_spec: str) -> None:
+    def bind_remote(self, host_id: str | None, socket_spec: str) -> None:
         if self.explicit_server_socket:
             raise AdbError("cannot replace an explicitly configured ADB server socket")
         self.server_socket = socket_spec
@@ -189,6 +301,167 @@ class AdbClient:
         if not hosts or self.local_protocol_version is None:
             return []
         return list_remote_devices(hosts, expected_version=self.local_protocol_version)
+
+    def resolve_serial(
+        self,
+        requested_serial: str,
+        *,
+        allow_connect: bool = True,
+        tcp_endpoints: Sequence[str] = (),
+    ) -> AdbDevice | None:
+        """Resolve a hardware or explicit transport serial on the best available route."""
+        self.adb_transport = None
+        selected = None
+        for route in self._serial_routes(requested_serial, allow_connect, tcp_endpoints):
+            _, device, _ = route
+            if device.state == "device":
+                selected = route
+                break
+            # Keep a matching unauthorized route for diagnostics if no route works.
+            if selected is None or (
+                device.state == "unauthorized" and selected[1].state != "unauthorized"
+            ):
+                selected = route
+        if selected is None:
+            return None
+        client, device, self.adb_transport = selected
+        if client is not self and client.server_socket:
+            self.bind_remote(client.remote_host_id, client.server_socket)
+        return device
+
+    def _serial_routes(
+        self,
+        requested: str,
+        allow_connect: bool,
+        tcp_endpoints: Sequence[str],
+    ) -> Iterator[tuple[AdbClient, AdbDevice, str | None]]:
+        explicit_tcp = is_tcp_endpoint(requested)
+        hardware_serial = not explicit_tcp and not requested.startswith("adb-")
+        devices = self.devices()
+        for device in devices:
+            if device.serial == requested:
+                yield self, device, adb_transport_kind(device.serial)
+        if hardware_serial:
+            for device in devices:
+                if (
+                    adb_transport_kind(device.serial) == "mdns-tls"
+                    and mdns_instance_matches_serial(device.serial, requested)
+                    and self._matches_wireless_device(device, requested)
+                ):
+                    yield self, device, "mdns-tls"
+            for device in devices:
+                if is_tcp_endpoint(device.serial) and (
+                    self._matches_hardware_serial(device, requested)
+                    or (device.state == "unauthorized" and device.serial in tcp_endpoints)
+                ):
+                    yield self, device, "tcp"
+
+        if self.explicit_server_socket or self.server_socket:
+            return
+        # An exact fleet lookup may bind even an unauthorized device. Probe on a
+        # copy so alternate fleet and local routes still use the right server.
+        remote = copy(self)
+        exact = remote.discover_serial(requested)
+        if exact is not None:
+            yield remote, exact, adb_transport_kind(exact.serial)
+        if hardware_serial:
+            for host, device in self.discover_remote_devices():
+                remote = copy(self)
+                remote.bind_remote(host.id, host.socket)
+                if mdns_instance_matches_serial(device.serial, requested):
+                    matches = remote._matches_wireless_device(device, requested)
+                else:
+                    matches = is_tcp_endpoint(device.serial) and remote._matches_hardware_serial(
+                        device, requested
+                    )
+                if matches:
+                    yield remote, device, adb_transport_kind(device.serial)
+
+        if not allow_connect:
+            return
+        if explicit_tcp:
+            for device in self._endpoint_devices(requested, devices):
+                yield self, device, "tcp"
+        elif hardware_serial:
+            services = sorted(
+                self.mdns_services(), key=lambda service: service.service_type != MDNS_TLS
+            )
+            for service in services:
+                if service.service_type == MDNS_PAIRING:
+                    continue
+                if not mdns_instance_matches_serial(service.instance, requested):
+                    continue
+                transport = "mdns-tls" if service.service_type == MDNS_TLS else "mdns-tcp"
+                for device in self._endpoint_devices(
+                    service.endpoint, devices, mdns_serial=requested
+                ):
+                    if self._matches_wireless_device(device, requested):
+                        yield self, device, transport
+            for endpoint in dict.fromkeys(tcp_endpoints):
+                for device in self._endpoint_devices(endpoint, devices):
+                    if self._matches_wireless_device(device, requested):
+                        yield self, device, "tcp"
+
+    def _matches_wireless_device(self, device: AdbDevice, requested: str) -> bool:
+        # An associated unauthorized route can explain failure, but cannot
+        # supply a hardware property until the device authorizes this host.
+        return device.state == "unauthorized" or self._matches_hardware_serial(device, requested)
+
+    def _matches_hardware_serial(self, device: AdbDevice, requested: str) -> bool:
+        if device.state != "device":
+            return False
+        try:
+            return self.shell_text(device.serial, ["getprop", "ro.serialno"], timeout=2) == requested
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def mdns_services(self) -> list[MdnsService]:
+        try:
+            result = self.run(["mdns", "services"], check=False, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return parse_mdns_services(result.stdout) if result.returncode == 0 else []
+
+    def _endpoint_devices(
+        self, endpoint: str, devices: list[AdbDevice], *, mdns_serial: str | None = None
+    ) -> Iterator[AdbDevice]:
+        try:
+            address = _tcp_endpoint_address(endpoint)
+        except ValueError:
+            return
+
+        def at_endpoint(device: AdbDevice) -> bool:
+            try:
+                return _tcp_endpoint_address(device.serial) == address
+            except ValueError:
+                return False
+
+        connected = [
+            device for device in devices
+            if device.state in {"device", "unauthorized"} and at_endpoint(device)
+        ]
+        if connected:
+            yield from connected
+            return
+        if not tcp_endpoint_reachable(endpoint):
+            return
+        previous = {device.serial for device in devices}
+        try:
+            try:
+                self.run(["connect", endpoint], check=False, timeout=5)
+            except subprocess.TimeoutExpired:
+                # The server may have finished connecting after the client timed out.
+                pass
+            devices[:] = self.devices(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return
+        for device in devices:
+            if at_endpoint(device) or (
+                mdns_serial
+                and device.serial not in previous
+                and mdns_instance_matches_serial(device.serial, mdns_serial)
+            ):
+                yield device
 
     def matching_remote_devices(
         self,
@@ -271,8 +544,8 @@ class AdbClient:
             serial, argv, check=check, timeout=timeout
         ).stdout.replace("\r", "").strip()
 
-    def devices(self) -> list[AdbDevice]:
-        result = self.run(["devices", "-l"])
+    def devices(self, *, timeout: float | None = None) -> list[AdbDevice]:
+        result = self.run(["devices", "-l"], timeout=timeout)
         return parse_devices(result.stdout)
 
 

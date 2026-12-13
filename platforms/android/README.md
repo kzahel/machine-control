@@ -15,9 +15,20 @@ power parsing live in [`../../providers/adb`](../../providers/adb).
 ## Setup
 
 Install Android SDK Platform Tools and authorize the controller's ADB RSA key
-on the dedicated test device. When more than one eligible handheld can be
-attached, set `ANDROID_TESTBED_SERIAL` in ignored private inventory or pass
-`--serial` locally. `ANDROID_SERIAL` is accepted as the standard fallback.
+on the dedicated test device. Set `ANDROID_TESTBED_SERIAL` in private
+inventory to the device's hardware serial (`ro.serialno`) to follow it across
+USB, wireless ADB, and fleet ADB servers. `--serial` overrides the environment,
+and `ANDROID_SERIAL` is the standard fallback. Explicit `host:port` and mDNS
+ADB serials remain supported.
+
+If the selected device is unavailable on an existing route, `status`, `probe`,
+and `doctor` can connect to a matching mDNS advertisement. Enable and pair
+Android Wireless debugging before using TLS mDNS. For static LAN or Tailscale
+routes, set `ANDROID_TESTBED_TCP_ENDPOINTS` in private inventory to a
+comma-separated list of `host:port` entries. IPv6 addresses use brackets.
+The adapter skips unreachable endpoints and checks the hardware serial over
+ADB before selecting a wireless route for a hardware selector. See the
+[ADB resolution order](../../providers/adb/README.md#resolve-a-handheld-by-hardware-serial).
 
 For PIN unlock, install a JDK and Android SDK platform/build tools. The adapter
 builds the checked-in one-shot helper into the private state directory before
@@ -46,7 +57,7 @@ authorized eligible handheld.
 ## Commands
 
 ```text
-probe [--json]                 Stable read-only availability
+probe [--json]                 Stable availability and ADB route discovery
 status [--json]                Boot, wake, user-storage, and keyguard state
 doctor [--json]                Human checks or machine-control-doctor/v0
 serial                         Print the locally selected ADB serial
@@ -76,8 +87,9 @@ screen still requires its credential. `unlock` is the protected operation.
 
 ## PIN unlock boundary
 
-Run `unlock` on the controller to which the handheld is attached over USB.
-The adapter refuses remote ADB server routes before opening the secret channel.
+Run `unlock` with the handheld attached directly by USB to the local
+controller. Wireless and remote ADB routes refuse before the adapter opens the
+secret channel.
 
 Private inventory can declare a `pin` credential locator and expose its path
 as `ANDROID_TESTBED_PIN_FILE`. The value belongs in an untracked controller-local
@@ -167,8 +179,9 @@ with `ANDROID_TESTBED_STATE_DIR` in private configuration.
 
 Screenshots, logcat, shell output, applications, and UI state can contain
 private data. Keep artifacts local and review them before sharing. Common
-doctor output deliberately omits the serial, model, account/user names,
-controller paths, and configuration values.
+status and doctor output report only the neutral `adb_transport` kind (`usb`,
+`mdns-tls`, `mdns-tcp`, or `tcp`) and any server kind, keeping selectors,
+endpoints, and controller paths private.
 
 ## Development
 

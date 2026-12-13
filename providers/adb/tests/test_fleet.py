@@ -289,6 +289,16 @@ class RouteCacheTests(unittest.TestCase):
             self.assertIsNone(find_remote_serial("SERIAL", [replacement], cache_path=self.path))
             self.assertEqual(self.read_cache(), {})
 
+    def test_unauthorized_route_explains_failure_even_if_cached_route_is_offline(self):
+        with (
+            fake_adb("offline", devices=b"SERIAL offline\n") as (offline, _),
+            fake_adb("locked", devices=b"SERIAL unauthorized\n") as (locked, _),
+        ):
+            self.assertEqual(find_remote_serial("SERIAL", [offline], cache_path=self.path),
+                             (offline, AdbDevice("SERIAL", "offline", {})))
+            self.assertEqual(find_remote_serial("SERIAL", [offline, locked], cache_path=self.path),
+                             (locked, AdbDevice("SERIAL", "unauthorized", {})))
+
     def test_cached_unreachable_host_is_replaced_and_miss_does_not_create_file(self):
         with fake_adb("old", devices=b"SERIAL device\n") as (old, _):
             self.assertIsNone(find_remote_serial("ABSENT", [old], cache_path=self.path))
