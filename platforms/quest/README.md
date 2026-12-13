@@ -325,6 +325,36 @@ needed no display id or root. `session` cleanup, SIGTERM interruption, and
 proximity override `DISABLED` and the physical detector re-enabled. Thermal,
 KGSL, cpufreq, and VrApi metric sources were all readable as the shell user.
 
+## Outer BLE HID (Pico Hands)
+
+A Pico Hands dongle (`providers/usb-hid`, `bin/machine-control hid`) can be
+paired hands-free to an already-authorized Quest over BLE using the `full`
+profile (keyboard, mouse, consumer control, touchscreen, and gamepad):
+
+```bash
+platforms/quest/bin/quest begin --keep-awake
+bin/machine-control hid ble pair <slot> --name quest --profile full --timeout-s 180
+platforms/quest/bin/quest shell 'am start -n com.android.settings/.Settings\$BlueToothPairingActivity'
+```
+
+1. Confirm `Pico-HID-<slot>` appears in the 500x800 pairing panel (via
+   `quest screenshot` or `dumpsys activity com.android.settings`) and tap its
+   row with `quest shell "input tap <x> <y>"`. (Retry once if the first BLE
+   connection attempt hits `HCI_ERR_CONN_FAILED_ESTABLISHMENT`.)
+2. When `com.android.settings/.bluetooth.BluetoothPairingDialog` gains focus
+   (`dumpsys window | grep mCurrentFocus`), tap the `Pair` button (or read exact
+   bounds from `uiautomator dump`).
+3. Verify bonding in `dumpsys bluetooth_manager` (`Bonded devices`) and
+   `bin/machine-control hid ble slots` (`connected: true`, `cccd_mask: 62`),
+   then run `platforms/quest/bin/quest end`.
+
+**Live-tested 2026-12-13 (Quest 3, Pico Hands v0.9.2, `full` profile):** Quest
+bound all five BLE HID devices (`Keyboard`, `Mouse`, `Consumer Control`,
+`Touchscreen`, and `Gamepad`), delivered keyboard/mouse/gamepad events in
+`getevent`, and routed both BLE mouse and gamepad input into Horizon OS system
+dialogs. Blind approval of a USB-debugging RSA modal while the headset is asleep
+or unobserved is not guaranteed.
+
 ## Environment
 
 | Variable | Purpose |
