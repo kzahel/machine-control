@@ -6,12 +6,22 @@ from .client import (
     AdbClient,
     AdbDevice,
     AdbError,
+    describe_adb_server,
     find_adb,
     parse_battery,
     parse_resolved_component,
     parse_wake_state,
     resolve_launcher_component,
     run_bounded_shell,
+)
+
+from .fleet import (
+    RemoteHost,
+    find_remote_serial,
+    list_remote_devices,
+    load_remote_hosts,
+    probe_adb_server,
+    probe_adb_version,
 )
 
 __all__ = [
@@ -22,7 +32,14 @@ __all__ = [
     "AdbClient",
     "AdbDevice",
     "AdbError",
+    "RemoteHost",
+    "describe_adb_server",
     "find_adb",
+    "find_remote_serial",
+    "list_remote_devices",
+    "load_remote_hosts",
+    "probe_adb_server",
+    "probe_adb_version",
     "parse_battery",
     "parse_resolved_component",
     "parse_wake_state",

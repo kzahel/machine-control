@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -9,7 +10,10 @@ import re
 import shlex
 import shutil
 import subprocess
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .fleet import RemoteHost
 
 
 class AdbError(RuntimeError):
@@ -21,6 +25,31 @@ class AdbDevice:
     serial: str
     state: str
     attributes: dict[str, str]
+
+
+def parse_devices(output: str) -> list[AdbDevice]:
+    """Parse the device rows shared by adb devices -l and host:devices-l."""
+    devices: list[AdbDevice] = []
+    for raw_line in output.replace("\r", "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("*") or line == "List of devices attached":
+            continue
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        attributes: dict[str, str] = {}
+        for field in fields[2:]:
+            if ":" in field:
+                key, value = field.split(":", 1)
+                attributes[key] = value
+        devices.append(AdbDevice(fields[0], fields[1], attributes))
+    return devices
+
+
+def describe_adb_server(server: dict[str, str | None]) -> str:
+    if server["host_id"]:
+        return f"remote host {server['host_id']!r} ({server['socket']})"
+    return f"configured socket ({server['socket']})"
 
 
 def find_adb(
@@ -68,11 +97,77 @@ class AdbClient:
         *,
         serial: str | None = None,
         adb_environment_variable: str | None = None,
+        server_socket: str | None = None,
+        remote_host_id: str | None = None,
     ) -> None:
         self.adb = find_adb(
             adb_path, environment_variable=adb_environment_variable
         )
         self.requested_serial = serial
+        self.server_socket = (
+            server_socket
+            or os.environ.get("ADB_SERVER_SOCKET")
+            or os.environ.get("MC_ADB_SERVER_SOCKET")
+            or None
+        )
+        self.explicit_server_socket = self.server_socket is not None
+        self.remote_host_id = remote_host_id or os.environ.get("MC_ADB_REMOTE_HOST") or None
+
+    @property
+    def adb_server(self) -> dict[str, str | None] | None:
+        if self.server_socket:
+            return {"host_id": self.remote_host_id, "socket": self.server_socket}
+        return None
+
+    def adb_environment(self) -> dict[str, str]:
+        environment = os.environ.copy()
+        if self.server_socket:
+            environment["ADB_SERVER_SOCKET"] = self.server_socket
+            if self.remote_host_id:
+                environment["MC_ADB_REMOTE_HOST"] = self.remote_host_id
+        return environment
+
+    def bind_remote(self, host_id: str, socket_spec: str) -> None:
+        if self.explicit_server_socket:
+            raise AdbError("cannot replace an explicitly configured ADB server socket")
+        self.server_socket = socket_spec
+        self.remote_host_id = host_id
+
+    def discover_serial(self, serial: str) -> AdbDevice | None:
+        from .fleet import find_remote_serial, load_remote_hosts
+
+        if self.explicit_server_socket:
+            return None
+        match = find_remote_serial(serial, load_remote_hosts())
+        if match is None:
+            return None
+        host, device = match
+        self.bind_remote(host.id, host.socket)
+        return device
+
+    def discover_remote_devices(self) -> list[tuple[RemoteHost, AdbDevice]]:
+        from .fleet import list_remote_devices, load_remote_hosts
+
+        if self.explicit_server_socket:
+            return []
+        return list_remote_devices(load_remote_hosts())
+
+    def matching_remote_devices(
+        self, matches: Callable[[AdbClient, AdbDevice], bool]
+    ) -> list[tuple[RemoteHost, AdbDevice]]:
+        candidates = []
+        for host, device in self.discover_remote_devices():
+            if device.state != "device":
+                continue
+            # Profile checks can run shell commands without changing the caller's route.
+            probe = copy(self)
+            probe.bind_remote(host.id, host.socket)
+            try:
+                if matches(probe, device):
+                    candidates.append((host, device))
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return candidates
 
     def run(
         self,
@@ -97,6 +192,7 @@ class AdbClient:
             stdin=subprocess.DEVNULL if input_data is None else None,
             input=input_data,
             timeout=timeout,
+            env=self.adb_environment() if self.server_socket else None,
         )
 
     def shell(
@@ -131,21 +227,7 @@ class AdbClient:
 
     def devices(self) -> list[AdbDevice]:
         result = self.run(["devices", "-l"])
-        devices: list[AdbDevice] = []
-        for raw_line in result.stdout.replace("\r", "").splitlines()[1:]:
-            line = raw_line.strip()
-            if not line or line.startswith("*"):
-                continue
-            fields = line.split()
-            if len(fields) < 2:
-                continue
-            attributes: dict[str, str] = {}
-            for field in fields[2:]:
-                if ":" in field:
-                    key, value = field.split(":", 1)
-                    attributes[key] = value
-            devices.append(AdbDevice(fields[0], fields[1], attributes))
-        return devices
+        return parse_devices(result.stdout)
 
 
 def parse_battery(text: str) -> dict[str, Any]:

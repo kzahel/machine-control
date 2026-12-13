@@ -28,6 +28,14 @@ battery parsing, and wake-state parsing. Both the canonical
 [`platforms/android`](../platforms/android/README.md) handheld adapter and
 [`platforms/quest`](../platforms/quest/README.md) use it.
 
+**Current, fixture-tested:** Both profiles can discover an authorized device
+through a privately configured fleet ADB server when local selection finds
+none. The originating USB host still owns the device's ADB authorization.
+An explicitly configured server stays pinned, unpinned discovery refuses
+ambiguous eligible devices, and the adapters report the selected server in
+doctor and status. The [shared ADB guide](../providers/adb/README.md) owns
+configuration, the route cache, and the interface-scoped proxy.
+
 The Android-handheld adapter adds explicit eligible-device selection, boot and
 boot-generation observation, current-user storage state, keyguard and
 credential-kind inspection, failed-password wipe policy, application
@@ -42,7 +50,8 @@ journal, safe final state, and guarded USB-to-wireless transition remain
 Quest-owned policy. The Quest adapter supports temporary authenticated
 ADB-over-TCP without changing the common target vocabulary. It stores a
 private controller-local endpoint receipt and reports the selected transport,
-but keeps the address and USB identity out of the common doctor.
+but keeps the headset's wireless endpoint and USB identity out of the
+common doctor.
 
 ## Decisions
 
@@ -93,6 +102,13 @@ Configured files require an explicit device selector and are checked for type,
 ownership and permissions. See the [Android setup](../platforms/android/README.md#pin-unlock-boundary).
 
 ## Evidence
+
+**Current — live-tested over loopback:** A USB-attached Quest responded to
+ADB server wire probes through the proxy. Quest doctor confirmed the USB
+transport and proxy socket, a session child used the inherited server, and
+SIGTERM cleanup left the headset asleep with the proximity override cleared
+and the recovery journal removed. Loopback exercised the TCP route and
+session lifecycle on one host.
 
 **Current — live-tested:** On an attached authorized physical Android
 handheld, the adapter selected the device without exposing its serial, emitted

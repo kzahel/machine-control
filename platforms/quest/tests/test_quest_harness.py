@@ -9,9 +9,12 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import quest
 import quest_metrics
@@ -45,6 +48,8 @@ def completed(
 
 class HorizonClient:
     """A Quest double whose vrpowermanager follows Horizon OS 210 behavior."""
+
+    adb_server = None
 
     def __init__(self, *, honor_release: bool = True) -> None:
         self.adb = "adb"

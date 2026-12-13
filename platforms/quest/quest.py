@@ -33,6 +33,7 @@ from providers.adb import (  # noqa: E402
     AdbError,
     CaptureError,
     capture_screen,
+    describe_adb_server,
     parse_battery,
     parse_wake_state,
     SHELL_TIMEOUT_EXIT,
@@ -219,16 +220,17 @@ class AdbClient(SharedAdbClient):
         )
         if re.search(r"oculus|meta|quest", summary, re.IGNORECASE):
             return True
+        timeout = 2 if self.server_socket else None
         manufacturer = self.shell_text(
-            device.serial, ["getprop", "ro.product.manufacturer"], check=False
+            device.serial, ["getprop", "ro.product.manufacturer"], check=False, timeout=timeout
         )
         model = self.shell_text(
-            device.serial, ["getprop", "ro.product.model"], check=False
+            device.serial, ["getprop", "ro.product.model"], check=False, timeout=timeout
         )
         if re.search(r"oculus|meta|quest", f"{manufacturer} {model}", re.IGNORECASE):
             return True
         features = self.shell_text(
-            device.serial, ["pm", "list", "features"], check=False
+            device.serial, ["pm", "list", "features"], check=False, timeout=timeout
         )
         return any(feature in features for feature in QUEST_FEATURES)
 
@@ -237,7 +239,9 @@ class AdbClient(SharedAdbClient):
         by_serial = {device.serial: device for device in devices}
         if self.requested_serial:
             device = by_serial.get(self.requested_serial)
-            if not device:
+            if device is None and not self.explicit_server_socket:
+                device = self.discover_serial(self.requested_serial)
+            if device is None:
                 recorded = read_wireless_state(self.requested_serial)
                 if recorded:
                     endpoint = str(recorded["endpoint"])
@@ -299,6 +303,21 @@ class AdbClient(SharedAdbClient):
             raise TestbedError(
                 f"multiple Quest headsets are connected ({serials}); pass --serial"
             )
+        if not self.explicit_server_socket:
+            remote = self.matching_remote_devices(
+                lambda client, device: (
+                    not device.serial.startswith("emulator-") and client.quest_like(device)
+                )
+            )
+            if len(remote) == 1:
+                host, device = remote[0]
+                self.bind_remote(host.id, host.socket)
+                return device.serial
+            if len(remote) > 1:
+                serials = ", ".join(device.serial for _, device in remote)
+                raise TestbedError(
+                    f"multiple remote Quest headsets are connected ({serials}); pass --serial"
+                )
         unauthorized = [device.serial for device in devices if device.state == "unauthorized"]
         if unauthorized:
             raise TestbedError(
@@ -551,7 +570,7 @@ def device_status(client: AdbClient, serial: str) -> dict[str, Any]:
         client.shell_text(serial, ["dumpsys", "battery"], check=False)
     )
     journal = read_remote_journal(client, serial)
-    return {
+    status = {
         "serial": serial,
         "state": state,
         "boot_completed": boot_completed,
@@ -570,6 +589,11 @@ def device_status(client: AdbClient, serial: str) -> dict[str, Any]:
         },
         "journal": journal,
     }
+
+    server = client.adb_server
+    if server:
+        status["adb_server"] = server
+    return status
 
 
 def battery_guard(status: dict[str, Any], minimum: int) -> None:
@@ -1100,6 +1124,8 @@ def status_text(status: dict[str, Any]) -> str:
         f"virtual proximity: {describe_vr_power(status['vr_power'])}",
         f"recovery journal: {'present' if status['journal'] else 'none'}",
     ]
+    if status.get("adb_server"):
+        lines.append(f"ADB server: {describe_adb_server(status['adb_server'])}")
     if status["journal"]:
         journal = status["journal"]
         lines.append(
@@ -1125,6 +1151,8 @@ def doctor_payload(client: AdbClient, serial: str) -> tuple[dict[str, Any], bool
     version = client.run(["version"], check=False)
     add("adb", version.returncode == 0, client.adb)
     status = device_status(client, serial)
+    if status.get("adb_server"):
+        add("ADB server", True, describe_adb_server(status["adb_server"]))
     add("authorization", True, f"{serial} is authorized")
     add(
         "quest identity",
@@ -1264,6 +1292,7 @@ def common_doctor_document(
             "routeClass": "host.device",
             "provider": "quest.adb",
             "transport": status["transport"],
+            **({"adb_server": status["adb_server"]} if "adb_server" in status else {}),
             "wakeState": wake_state,
             "leaseState": "active" if status["journal"] else "none",
             "battery": {
@@ -1320,7 +1349,7 @@ def command_session(client: AdbClient, serial: str, args: argparse.Namespace) ->
             disable_proximity=not args.no_proximity_disable,
             should_dismiss_dialogs=not args.no_dismiss_dialogs,
         )
-        environment = os.environ.copy()
+        environment = client.adb_environment()
         environment["QUEST_TESTBED_SESSION_ACTIVE"] = "1"
         environment["QUEST_TESTBED_SERIAL"] = serial
         environment["ANDROID_SERIAL"] = serial
@@ -1639,7 +1668,9 @@ def run_shell(client: AdbClient, serial: str, args: argparse.Namespace) -> int:
         return result.returncode
     if command:
         return client.shell(serial, command, check=False, capture=False).returncode
-    return subprocess.run([client.adb, "-s", serial, "shell"], check=False).returncode
+    return subprocess.run(
+        [client.adb, "-s", serial, "shell"], check=False, env=client.adb_environment()
+    ).returncode
 
 
 def build_parser() -> argparse.ArgumentParser:

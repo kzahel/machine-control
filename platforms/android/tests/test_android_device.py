@@ -7,11 +7,15 @@ from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import android_device
+from providers.adb import RemoteHost
 
 
 class SelectionClient(android_device.AndroidClient):
@@ -22,6 +26,9 @@ class SelectionClient(android_device.AndroidClient):
     ) -> None:
         self.adb = "adb"
         self.requested_serial = requested
+        self.server_socket = None
+        self.remote_host_id = None
+        self.explicit_server_socket = False
         self._devices = devices
 
     def devices(self) -> list[android_device.AdbDevice]:
@@ -81,6 +88,7 @@ def unlocked_status() -> dict:
     return value
 
 
+@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class DoctorTests(unittest.TestCase):
     def test_unavailable_device_returns_common_doctor_json(self) -> None:
         for devices in ([], [android_device.AdbDevice("PRIVATE-SERIAL", "unauthorized", {})]):
@@ -104,7 +112,35 @@ class DoctorTests(unittest.TestCase):
                 self.assertNotIn("generation", document["extensions"])
                 self.assertNotIn("PRIVATE-SERIAL", output.getvalue())
 
+    def test_doctor_and_status_report_remote_route(self) -> None:
+        host = RemoteHost("fixture", "tcp:fixture.invalid:5037")
+        phone = android_device.AdbDevice("PHONE", "device", {"class": "handheld"})
+        device_config = config(Path("."))
+        status = unlocked_status()
 
+        for command in ("doctor", "status"):
+            for json_output in (False, True):
+                with self.subTest(command=command, json_output=json_output):
+                    client = SelectionClient([])
+                    output = StringIO()
+                    with (
+                        mock.patch.object(android_device, "load_config", return_value=device_config),
+                        mock.patch.object(android_device, "AndroidClient", return_value=client),
+                        mock.patch.object(android_device, "device_status", return_value=status),
+                        mock.patch.object(client, "discover_remote_devices", return_value=[(host, phone)]),
+                        redirect_stdout(output),
+                    ):
+                        argv = [command, "--json"] if json_output else [command]
+                        self.assertEqual(android_device.main(argv), 0)
+                    if json_output:
+                        document = json.loads(output.getvalue())
+                        payload = document["extensions"] if command == "doctor" else document
+                        self.assertEqual(payload["adb_server"], {"host_id": host.id, "socket": host.socket})
+                    else:
+                        self.assertIn("remote host 'fixture' (tcp:fixture.invalid:5037)", output.getvalue())
+
+
+@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class SelectionTests(unittest.TestCase):
     def test_selects_one_authorized_physical_handheld(self) -> None:
         client = SelectionClient(
@@ -136,6 +172,71 @@ class SelectionTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(android_device.TestbedError, "not an eligible"):
             client.select_handheld()
+
+    def test_pinned_serial_checks_remote_when_absent_locally(self) -> None:
+        host = RemoteHost("fixture", "tcp:fixture.invalid:5037")
+        device = android_device.AdbDevice("PHONE", "device", {"class": "handheld"})
+        client = SelectionClient([], requested="PHONE")
+        with (
+            mock.patch("providers.adb.fleet.load_remote_hosts", return_value=[host]),
+            mock.patch("providers.adb.fleet.find_remote_serial", return_value=(host, device)),
+        ):
+            self.assertEqual(client.select_handheld(), "PHONE")
+        self.assertEqual(client.server_socket, host.socket)
+        self.assertEqual(client.remote_host_id, host.id)
+
+    def test_unpinned_checks_each_candidate_on_its_own_server(self) -> None:
+        phone_host = RemoteHost("phone-host", "tcp:phone.invalid:5037")
+        headset_host = RemoteHost("headset-host", "tcp:headset.invalid:5037")
+        phone = android_device.AdbDevice("PHONE", "device", {})
+        headset = android_device.AdbDevice("HEADSET", "device", {})
+        off = android_device.AdbDevice("OFFLINE", "offline", {})
+        with (
+            mock.patch("providers.adb.client.find_adb", return_value="adb"),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            client = android_device.AndroidClient(replace(config(Path(".")), serial=""))
+
+        def shell_text(probe, serial, argv, *, check, timeout):
+            self.assertEqual(timeout, 2)
+            self.assertIn(serial, {"PHONE", "HEADSET"})
+            host = phone_host if serial == "PHONE" else headset_host
+            self.assertEqual(probe.server_socket, host.socket)
+            if argv == ["pm", "list", "features"]:
+                return ("feature:android.hardware.touchscreen" if serial == "PHONE"
+                        else "feature:oculus.hardware.standalone_vr")
+            return ""
+
+        with (
+            mock.patch.object(client, "devices", return_value=[]),
+            mock.patch.object(client, "discover_remote_devices", return_value=[
+                (headset_host, headset), (phone_host, phone), (phone_host, off),
+            ]),
+            mock.patch.object(android_device.AndroidClient, "shell_text", autospec=True, side_effect=shell_text),
+        ):
+            self.assertEqual(client.select_handheld(), "PHONE")
+        self.assertEqual(client.server_socket, phone_host.socket)
+
+    def test_refuses_multiple_remote_handhelds_without_binding(self) -> None:
+        alpha = RemoteHost("alpha", "tcp:alpha.invalid:5037")
+        beta = RemoteHost("beta", "tcp:beta.invalid:5037")
+        first = android_device.AdbDevice("FIRST", "device", {"class": "handheld"})
+        second = android_device.AdbDevice("SECOND", "device", {"class": "handheld"})
+        client = SelectionClient([])
+        with mock.patch.object(client, "discover_remote_devices", return_value=[
+            (alpha, first), (beta, second),
+        ]):
+            with self.assertRaisesRegex(android_device.TestbedError, "multiple remote"):
+                client.select_handheld()
+        self.assertIsNone(client.server_socket)
+
+    def test_explicit_server_refuses_fleet_fallback(self) -> None:
+        client = SelectionClient([], requested="PHONE")
+        client.explicit_server_socket = True
+        with mock.patch.object(client, "discover_serial") as discover:
+            with self.assertRaisesRegex(android_device.TestbedError, "not connected"):
+                client.select_handheld()
+        discover.assert_not_called()
 
 
 class StateParsingTests(unittest.TestCase):

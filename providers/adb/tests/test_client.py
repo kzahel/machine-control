@@ -58,8 +58,7 @@ class InputIsolationTests(unittest.TestCase):
         program = """
 import json, sys
 from providers.adb import AdbClient
-client = object.__new__(AdbClient)
-client.adb = sys.executable
+client = AdbClient(sys.executable)
 child = ['-c', 'import sys; print(len(sys.stdin.buffer.read()))']
 preflight = client.run(child)
 secret = sys.stdin.buffer.read()

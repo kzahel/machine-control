@@ -13,6 +13,12 @@ an accessibility helper supplies semantic trees and actions when needed. The
 agent normally runs on an authorized device host; specialized Android-hosted
 agents remain an optional placement.
 
+The [shared ADB provider](../../providers/adb/README.md) also supports agents
+outside the attached-device host through a configured remote ADB server.
+Loopback fixtures verify server enumeration, client route pinning, and
+proxy forwarding. The remote server remains the host that owns the
+device's ADB debugging authorization.
+
 ARCVM on ChromeOS, phones/tablets, emulators, Quest, TVs, and other derivatives
 share ADB ancestry but have different lifecycle, wake, display, protected UI,
 and recovery constraints.

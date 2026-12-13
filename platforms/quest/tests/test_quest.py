@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import quest
+from providers.adb import RemoteHost
 
 
 def completed(
@@ -23,6 +29,9 @@ class SelectionClient(quest.AdbClient):
     ) -> None:
         self.adb = "adb"
         self.requested_serial = requested
+        self.server_socket = None
+        self.remote_host_id = None
+        self.explicit_server_socket = False
         self._devices = devices
 
     def devices(self) -> list[quest.AdbDevice]:
@@ -33,6 +42,8 @@ class SelectionClient(quest.AdbClient):
 
 
 class FakeClient:
+    adb_server = None
+
     def __init__(self) -> None:
         self.adb = "adb"
         self.settings: dict[tuple[str, str], str] = {
@@ -131,6 +142,9 @@ class FakeWirelessClient(quest.AdbClient):
     def __init__(self) -> None:
         self.adb = "adb"
         self.requested_serial = "QUEST123"
+        self.server_socket = None
+        self.remote_host_id = None
+        self.explicit_server_socket = False
         self.configured_serial = "QUEST123"
         self.usb_serial = "QUEST123"
         self.endpoint = "192.168.50.20:5555"
@@ -223,6 +237,7 @@ class FakeWirelessClient(quest.AdbClient):
         return completed(argv)
 
 
+@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class DeviceSelectionTests(unittest.TestCase):
     def test_selects_one_quest_and_ignores_emulator(self) -> None:
         client = SelectionClient(
@@ -255,6 +270,114 @@ class DeviceSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(quest.TestbedError, "not recognized as a Quest"):
             client.select_quest()
 
+    def test_pinned_quest_uses_fleet_before_wireless_record(self) -> None:
+        host = RemoteHost("fixture", "tcp:fixture.invalid:5037")
+        remote = quest.AdbDevice("REQUESTED", "device", {"model": "Quest_3"})
+        client = SelectionClient([], "REQUESTED")
+        with (
+            mock.patch("providers.adb.fleet.load_remote_hosts", return_value=[host]),
+            mock.patch("providers.adb.fleet.find_remote_serial", return_value=(host, remote)),
+            mock.patch.object(quest, "read_wireless_state") as wireless,
+        ):
+            self.assertEqual(client.select_quest(), "REQUESTED")
+        wireless.assert_not_called()
+        self.assertEqual(client.server_socket, host.socket)
+        self.assertEqual(client.remote_host_id, host.id)
+
+    def test_remote_candidates_use_metadata_or_probe_their_adb_server(self) -> None:
+        phone_host = RemoteHost("phone-host", "tcp:phone.invalid:5037")
+        quest_host = RemoteHost("quest-host", "tcp:quest.invalid:5037")
+        phone = quest.AdbDevice("PHONE", "device", {"model": "Sample_Phone"})
+        headset = quest.AdbDevice("HEADSET", "device", {"model": "Quest_3"})
+        locked = quest.AdbDevice("LOCKED", "unauthorized", {"model": "Quest_3"})
+        with mock.patch("providers.adb.client.find_adb", return_value="adb"):
+            client = quest.AdbClient()
+        client.requested_serial = None
+        client.explicit_server_socket = False
+        client.server_socket = None
+
+        def shell_text(probe, serial, argv, **kwargs):
+            self.assertEqual(probe.server_socket, phone_host.socket)
+            self.assertEqual(serial, "PHONE")
+            self.assertEqual(kwargs["timeout"], 2)
+            return ""
+
+        with (
+            mock.patch.object(client, "devices", return_value=[]),
+            mock.patch.object(client, "discover_remote_devices", return_value=[
+                (phone_host, phone), (quest_host, headset), (quest_host, locked),
+            ]),
+            mock.patch.object(quest.AdbClient, "shell_text", autospec=True, side_effect=shell_text),
+        ):
+            self.assertEqual(client.select_quest(), "HEADSET")
+        self.assertEqual(client.adb_server, {"host_id": quest_host.id, "socket": quest_host.socket})
+
+    def test_unpinned_remote_quest_requires_unique_candidate(self) -> None:
+        alpha = RemoteHost("alpha", "tcp:alpha.invalid:5037")
+        beta = RemoteHost("beta", "tcp:beta.invalid:5037")
+        first = quest.AdbDevice("FIRST", "device", {"model": "Quest_3"})
+        second = quest.AdbDevice("SECOND", "device", {"model": "Quest_3"})
+        client = SelectionClient([])
+        with mock.patch.object(client, "discover_remote_devices", return_value=[
+            (alpha, first), (beta, second),
+        ]):
+            with self.assertRaisesRegex(quest.TestbedError, "multiple remote Quest"):
+                client.select_quest()
+        self.assertIsNone(client.server_socket)
+
+    def test_local_device_and_explicit_server_never_trigger_discovery(self) -> None:
+        headset = quest.AdbDevice("HEADSET", "device", {"model": "Quest_3"})
+        local = SelectionClient([headset])
+        explicit = SelectionClient([], "HEADSET")
+        explicit.explicit_server_socket = True
+        with (
+            mock.patch.object(local, "discover_remote_devices") as remote_list,
+            mock.patch.object(explicit, "discover_serial") as remote_serial,
+            mock.patch.object(quest, "read_wireless_state", return_value=None),
+        ):
+            self.assertEqual(local.select_quest(), "HEADSET")
+            with self.assertRaisesRegex(quest.TestbedError, "not connected"):
+                explicit.select_quest()
+        remote_list.assert_not_called()
+        remote_serial.assert_not_called()
+
+
+class RemoteSessionTests(unittest.TestCase):
+    def test_session_exports_route_to_child_and_restores_on_same_route(self) -> None:
+        client = SelectionClient([], "HEADSET")
+        client.bind_remote("fixture", "tcp:fixture.invalid:5037")
+        args = quest.build_parser().parse_args(["session", "--", "fixture-command"])
+        journal = {"schema": quest.JOURNAL_SCHEMA}
+        with (
+            mock.patch.dict(os.environ, {"KEEP_ME": "value"}, clear=True),
+            mock.patch.object(quest, "LocalLock") as lock,
+            mock.patch.object(quest, "begin_lease", return_value=journal),
+            mock.patch.object(quest, "restore_journal", return_value=True) as restore,
+            mock.patch.object(quest.subprocess, "Popen") as popen,
+            redirect_stdout(StringIO()),
+        ):
+            popen.return_value.wait.return_value = 0
+            self.assertEqual(quest.command_session(client, "HEADSET", args), 0)
+            environment = popen.call_args.kwargs["env"]
+            self.assertEqual(environment["ADB_SERVER_SOCKET"], client.server_socket)
+            self.assertEqual(environment["MC_ADB_REMOTE_HOST"], "fixture")
+            self.assertEqual(environment["ANDROID_SERIAL"], "HEADSET")
+            self.assertEqual(environment["QUEST_TESTBED_SERIAL"], "HEADSET")
+            self.assertEqual(environment["KEEP_ME"], "value")
+            self.assertNotIn("ADB_SERVER_SOCKET", os.environ)
+            restore.assert_called_once_with(client, "HEADSET", journal, keep_awake=False)
+            lock.return_value.release.assert_called_once()
+
+    def test_interactive_shell_preserves_stdin_and_server_route(self) -> None:
+        client = SelectionClient([])
+        client.bind_remote("fixture", "tcp:fixture.invalid:5037")
+        args = quest.build_parser().parse_args(["shell"])
+        with mock.patch.object(quest.subprocess, "run", return_value=completed([])) as run:
+            self.assertEqual(quest.run_shell(client, "HEADSET", args), 0)
+        self.assertEqual(run.call_args.args[0], ["adb", "-s", "HEADSET", "shell"])
+        self.assertNotIn("stdin", run.call_args.kwargs)
+        self.assertEqual(run.call_args.kwargs["env"]["ADB_SERVER_SOCKET"], client.server_socket)
+
 
 class StatusParsingTests(unittest.TestCase):
     def test_parses_battery_and_power_source(self) -> None:
@@ -285,7 +408,19 @@ class StatusParsingTests(unittest.TestCase):
         self.assertEqual(document["states"]["connection"], "ready")
         self.assertNotIn("PRIVATE-SERIAL", json.dumps(document))
 
+    def test_status_and_doctor_show_remote_adb_route(self) -> None:
+        client = FakeClient()
+        client.adb_server = {"host_id": "fixture", "socket": "tcp:fixture.invalid:5037"}
+        payload, ok = quest.doctor_payload(client, "HEADSET")
+        self.assertEqual(payload["status"]["adb_server"], client.adb_server)
+        display = "remote host 'fixture' (tcp:fixture.invalid:5037)"
+        self.assertIn(display, quest.status_text(payload["status"]))
+        self.assertIn(display, [check["detail"] for check in payload["checks"]])
+        self.assertEqual(quest.common_doctor_document(payload, ok)["extensions"]["adb_server"],
+                         client.adb_server)
 
+
+@mock.patch.dict(os.environ, {"MC_ADB_NO_FLEET": "1"})
 class WirelessTests(unittest.TestCase):
     def test_rejects_public_wifi_address(self) -> None:
         client = FakeWirelessClient()

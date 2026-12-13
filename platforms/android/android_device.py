@@ -36,6 +36,7 @@ from providers.adb import (  # noqa: E402
     AdbError,
     CaptureError,
     capture_screen,
+    describe_adb_server,
     parse_battery,
     parse_wake_state,
     resolve_launcher_component,
@@ -165,8 +166,9 @@ class AndroidClient(SharedAdbClient):
     def handheld_like(self, device: AdbDevice) -> bool:
         if device.serial.startswith("emulator-"):
             return False
+        timeout = 2 if self.server_socket else None
         characteristics = self.shell_text(
-            device.serial, ["getprop", "ro.build.characteristics"], check=False
+            device.serial, ["getprop", "ro.build.characteristics"], check=False, timeout=timeout
         ).casefold()
         if any(
             value in characteristics
@@ -174,7 +176,7 @@ class AndroidClient(SharedAdbClient):
         ):
             return False
         features = self.shell_text(
-            device.serial, ["pm", "list", "features"], check=False
+            device.serial, ["pm", "list", "features"], check=False, timeout=timeout
         ).casefold()
         return (
             "android.hardware.touchscreen" in features
@@ -186,6 +188,8 @@ class AndroidClient(SharedAdbClient):
         by_serial = {device.serial: device for device in devices}
         if self.requested_serial:
             device = by_serial.get(self.requested_serial)
+            if device is None and not self.explicit_server_socket:
+                device = self.discover_serial(self.requested_serial)
             if device is None:
                 raise TestbedError("the configured Android handheld is not connected")
             require_authorized(device)
@@ -206,6 +210,18 @@ class AndroidClient(SharedAdbClient):
             raise TestbedError(
                 "multiple Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
             )
+        if not self.explicit_server_socket:
+            remote = self.matching_remote_devices(
+                lambda client, device: client.handheld_like(device)
+            )
+            if len(remote) == 1:
+                host, device = remote[0]
+                self.bind_remote(host.id, host.socket)
+                return device.serial
+            if len(remote) > 1:
+                raise TestbedError(
+                    "multiple remote Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
+                )
         if any(device.state == "unauthorized" for device in devices):
             raise TestbedError(
                 "an attached Android target is unauthorized; approve this controller's "
@@ -408,7 +424,7 @@ def doctor_document(config: Config) -> dict[str, Any]:
     interaction = status["interaction"]
     input_ready = boot_ready and status["wakeState"] != "unknown"
     ready = boot_ready and status["userUnlocked"] and interaction == "unlocked"
-    return {
+    document = {
         "schema": "machine-control-doctor/v0",
         "ready": ready,
         "target": {
@@ -460,6 +476,11 @@ def doctor_document(config: Config) -> dict[str, Any]:
         },
     }
 
+    server = client.adb_server
+    if server:
+        document["extensions"]["adb_server"] = server
+    return document
+
 
 def print_doctor(config: Config, json_output: bool) -> int:
     document = doctor_document(config)
@@ -468,6 +489,9 @@ def print_doctor(config: Config, json_output: bool) -> int:
     else:
         for item in document["checks"]:
             print(f"[{item['status']}] {item['id']}: {item['summary']}")
+        server = document["extensions"].get("adb_server")
+        if server:
+            print(f"ADB server: {describe_adb_server(server)}")
         print("doctor: ready" if document["ready"] else "doctor: attention required")
     return 0 if document["ready"] else 1
 
@@ -476,7 +500,7 @@ def status_payload(config: Config) -> dict[str, Any]:
     client = AndroidClient(config)
     serial = client.select_handheld()
     status = device_status(client, serial)
-    return {
+    payload = {
         "id": "android",
         "state": "ready" if status["bootCompleted"] else "booting",
         "available": True,
@@ -488,6 +512,11 @@ def status_payload(config: Config) -> dict[str, Any]:
         "credentialKind": status["keyguard"]["credentialKind"],
         "apiLevel": status["apiLevel"],
     }
+
+    server = client.adb_server
+    if server:
+        payload["adb_server"] = server
+    return payload
 
 
 def pin_surface_visible(client: AndroidClient, serial: str) -> bool:
@@ -1064,23 +1093,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(result.get("message") or f"unlock effect: {result['effect']}")
             return 0 if result["effect"] == "confirmed" else 1
+        if args.command in {"probe", "status"}:
+            payload = status_payload(config)
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            elif args.command == "probe":
+                print(payload["state"])
+            else:
+                for key, value in payload.items():
+                    if key == "adb_server":
+                        print(f"ADB server: {describe_adb_server(value)}")
+                    elif key != "id":
+                        print(f"{key}: {value}")
+            return 0 if payload["available"] else 1
         client = AndroidClient(config)
         serial = client.select_handheld()
         if args.command == "serial":
             print(serial)
-        elif args.command == "probe":
-            payload = status_payload(config)
-            print(json.dumps(payload, indent=2) if args.json else payload["state"])
-            return 0 if payload["available"] else 1
-        elif args.command == "status":
-            payload = status_payload(config)
-            if args.json:
-                print(json.dumps(payload, indent=2))
-            else:
-                for key, value in payload.items():
-                    if key != "id":
-                        print(f"{key}: {value}")
-            return 0 if payload["available"] else 1
         elif args.command == "wake":
             client.shell(serial, ["input", "keyevent", "KEYCODE_WAKEUP"])
         elif args.command == "dismiss-keyguard":
