@@ -1,25 +1,27 @@
 # Intel macOS on Linux/KVM
 
-This appliance profile uses a native x86_64 Linux/KVM host, OpenCore, and an
-installed Intel macOS guest. Quickemu can run the retained guest. Libvirt
-can run an independent copy and derive disposable workspaces. The signed
-Machine Control app runs its ordinary resident in the guest's Aqua session.
-An outside client uses the same desktop commands over pinned SSH. QMP and
-loopback VNC provide bootstrap and recovery without taking over the Linux
-desktop.
+This testbed runs an Intel macOS guest for development and testing on an
+x86_64 Linux host with KVM acceleration and OpenCore. Quickemu can run the
+retained guest. Libvirt can run an independent copy and derive disposable
+workspaces. The signed Machine Control app runs its ordinary resident in the
+guest's Aqua session. An outside client uses the same desktop commands over
+pinned SSH. QMP and loopback VNC provide bootstrap and recovery without taking
+over the Linux desktop.
 
 ## Prepare or recover the guest
 
-Use host hardware and installation media authorized for the intended macOS
-deployment. Begin a [private provisioning journal](../../../docs/provisioning-journals.md)
-before preflight. Keep the Quickemu release, OpenCore build and its private SMBIOS
-configuration, OVMF code and writable vars, launcher, and all image files in
-an owner-controlled directory. Follow the
+Begin a [private provisioning journal](../../../docs/provisioning-journals.md)
+before preflight. For a fresh install, follow the
 [Quickemu macOS installation instructions](https://github.com/quickemu-project/quickemu/wiki/03-Create-macOS-virtual-machines)
-for Tahoe recovery media and initial installation. Use KVM with the Q35
-machine and compatible x86_64 CPU, storage, network and tablet devices. Retain
-the configuration that booted the candidate and record its revisions
-privately. The VM's OS disk and OpenCore disk remain separate QCOW2 files.
+to prepare Tahoe recovery media and install the guest. To restore an existing
+testbed, use a verified backup of a stopped guest. Keep the Quickemu release,
+OpenCore build and its private SMBIOS configuration, OVMF code and writable
+vars, launcher, and all image files in an owner-controlled directory. Use KVM
+with the Q35 machine and compatible x86_64 CPU, storage, network and tablet
+devices. Retain the configuration that booted the candidate and record its
+revisions privately. The VM's OS disk and OpenCore disk remain separate QCOW2
+files. Install ImageMagick on the Linux controller for libvirt recovery
+screenshots.
 
 During installation, use the recovery image and select the intended APFS
 volume in the guest installer. Complete Setup Assistant with the dedicated
