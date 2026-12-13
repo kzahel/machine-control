@@ -191,10 +191,18 @@ class AdbClient:
         return list_remote_devices(hosts, expected_version=self.local_protocol_version)
 
     def matching_remote_devices(
-        self, matches: Callable[[AdbClient, AdbDevice], bool]
+        self,
+        matches: Callable[[AdbClient, AdbDevice], bool],
+        *,
+        remote_devices: Sequence[tuple[RemoteHost, AdbDevice]] | None = None,
     ) -> list[tuple[RemoteHost, AdbDevice]]:
+        discovered = (
+            self.discover_remote_devices()
+            if remote_devices is None
+            else list(remote_devices)
+        )
         candidates = []
-        for host, device in self.discover_remote_devices():
+        for host, device in discovered:
             if device.state != "device":
                 continue
             # Profile checks can run shell commands without changing the caller's route.

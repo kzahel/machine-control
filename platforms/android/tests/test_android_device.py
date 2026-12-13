@@ -252,6 +252,18 @@ class SelectionTests(unittest.TestCase):
                 client.select_handheld()
         discover.assert_not_called()
 
+    def test_unpinned_remote_unauthorized_names_usb_host_without_serial(self) -> None:
+        host = RemoteHost("laptop", "tcp:192.0.2.20:5037")
+        locked = android_device.AdbDevice("SECRET_SERIAL", "unauthorized", {})
+        client = SelectionClient([])
+        with mock.patch.object(client, "discover_remote_devices", return_value=[(host, locked)]):
+            with self.assertRaises(android_device.TestbedError) as raised:
+                client.select_handheld()
+        message = str(raised.exception)
+        self.assertIn("'laptop' (tcp:192.0.2.20:5037)", message)
+        self.assertNotIn("SECRET_SERIAL", message)
+        self.assertIsNone(client.server_socket)
+
     def test_unauthorized_remote_target_names_usb_host(self) -> None:
         locked = android_device.AdbDevice("LOCKED", "unauthorized", {})
         for serial in (None, locked.serial):

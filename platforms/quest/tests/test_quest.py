@@ -342,6 +342,18 @@ class DeviceSelectionTests(unittest.TestCase):
                 client.select_quest()
         self.assertIsNone(client.server_socket)
 
+    def test_unpinned_remote_unauthorized_names_remote_host(self) -> None:
+        host = RemoteHost("laptop", "tcp:192.0.2.20:5037")
+        locked = quest.AdbDevice("QUEST123", "unauthorized", {})
+        client = SelectionClient([])
+        with mock.patch.object(client, "discover_remote_devices", return_value=[(host, locked)]):
+            with self.assertRaisesRegex(
+                quest.TestbedError,
+                r"QUEST123 on remote host 'laptop' \(tcp:192\.0\.2\.20:5037\)",
+            ):
+                client.select_quest()
+        self.assertIsNone(client.server_socket)
+
     def test_local_device_and_explicit_server_never_trigger_discovery(self) -> None:
         headset = quest.AdbDevice("HEADSET", "device", {"model": "Quest_3"})
         local = SelectionClient([headset])

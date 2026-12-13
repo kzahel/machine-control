@@ -216,8 +216,10 @@ class AndroidClient(SharedAdbClient):
                 f"{self.debugging_prompt} on the device"
             )
         if not self.explicit_server_socket:
+            remote_devices = self.discover_remote_devices()
             remote = self.matching_remote_devices(
-                lambda client, device: client.handheld_like(device)
+                lambda client, device: client.handheld_like(device),
+                remote_devices=remote_devices,
             )
             if len(remote) == 1:
                 host, device = remote[0]
@@ -226,6 +228,20 @@ class AndroidClient(SharedAdbClient):
             if len(remote) > 1:
                 raise TestbedError(
                     "multiple remote Android handhelds are connected; set ANDROID_TESTBED_SERIAL"
+                )
+            remote_unauthorized = sorted(
+                {
+                    f"{host.id!r} ({host.socket})"
+                    for host, device in remote_devices
+                    if device.state == "unauthorized"
+                    and not device.serial.startswith("emulator-")
+                }
+            )
+            if remote_unauthorized:
+                hosts = ", ".join(remote_unauthorized)
+                raise TestbedError(
+                    f"remote Android target(s) are unauthorized on USB host {hosts}; "
+                    "accept the USB debugging RSA prompt on the device for that USB host"
                 )
         raise TestbedError("no attached authorized physical Android handheld was found")
 

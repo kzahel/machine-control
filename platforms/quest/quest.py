@@ -309,10 +309,12 @@ class AdbClient(SharedAdbClient):
                 f"attached Android device(s) are unauthorized: {serials}; {self.authorization_hint()}"
             )
         if not self.explicit_server_socket:
+            remote_devices = self.discover_remote_devices()
             remote = self.matching_remote_devices(
                 lambda client, device: (
                     not device.serial.startswith("emulator-") and client.quest_like(device)
-                )
+                ),
+                remote_devices=remote_devices,
             )
             if len(remote) == 1:
                 host, device = remote[0]
@@ -322,6 +324,18 @@ class AdbClient(SharedAdbClient):
                 serials = ", ".join(device.serial for _, device in remote)
                 raise TestbedError(
                     f"multiple remote Quest headsets are connected ({serials}); pass --serial"
+                )
+            remote_unauthorized = [
+                f"{device.serial} on remote host {host.id!r} ({host.socket})"
+                for host, device in remote_devices
+                if device.state == "unauthorized" and not device.serial.startswith("emulator-")
+            ]
+            if remote_unauthorized:
+                details = ", ".join(remote_unauthorized)
+                raise TestbedError(
+                    f"remote Android device(s) are unauthorized: {details}; "
+                    "put on the headset, accept the USB debugging RSA prompt for that USB host, "
+                    "and select Always allow"
                 )
         raise TestbedError("no attached, authorized Quest headset was found")
 
