@@ -20,3 +20,4 @@ belongs to the owning topic.
 - [2026-11-24 — Windows desktop updates strand the UAC helper](2026-11-24-windows-uac-helper-upgrades.md)
 - [2026-11-27 — Linux covered-access setup hides the section and the reason setup is blocked](2026-11-27-linux-covered-access-setup-feedback.md)
 - [2026-11-27 — Linux resident spins when the activity observer is unavailable](2026-11-27-linux-activity-observer-spin.md)
+- [2026-12-18 — stale .NET FIFOs under .artifacts wedge recursive grep](2026-12-18-checkout-artifacts-stale-fifos.md)
