@@ -26,6 +26,10 @@ if ($parseFailures.Count -gt 0) {
     throw ($parseFailures -join [Environment]::NewLine)
 }
 
+if ([string]::IsNullOrEmpty($env:DOTNET_EnableDiagnostics)) {
+    $env:DOTNET_EnableDiagnostics = '0'
+}
+
 $projects = @(
     'src\MachineControl.Windows\MachineControl.Windows.csproj',
     'src\MachineControl.Fixture\MachineControl.Fixture.csproj',

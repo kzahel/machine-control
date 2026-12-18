@@ -8,6 +8,28 @@ case "$runtime_id" in
 esac
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ -n "${TMPDIR:-}" ]]; then
+  python3 - "$repo_root" "$TMPDIR" <<'PYTHON'
+from pathlib import Path
+import sys
+
+repo_root = Path(sys.argv[1])
+temp_dir = Path(sys.argv[2]).resolve()
+# Compare existing ancestors by identity, including on case-insensitive volumes.
+for path in (temp_dir, *temp_dir.parents):
+    try:
+        if path.samefile(repo_root):
+            sys.exit(
+                "TMPDIR resolves inside the checkout. "
+                "Choose a directory outside the checkout before publishing."
+            )
+    except (FileNotFoundError, NotADirectoryError):
+        continue
+PYTHON
+fi
+
+export DOTNET_EnableDiagnostics="${DOTNET_EnableDiagnostics:-0}"
+
 publish_parent="$repo_root/publish"
 publish_root="$publish_parent/$runtime_id"
 

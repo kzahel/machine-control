@@ -1,6 +1,6 @@
 # Stale .NET FIFOs under `.artifacts/` wedge recursive `grep`
 
-Status: **Open — observed on 2026-12-18 on macOS; stale local FIFOs removed.**
+Status: **Implemented. Stale FIFOs were removed from the affected checkout.**
 
 Owning topic: [Cross-platform coordinator](../topics/cross-platform-coordinator.md).
 
@@ -37,20 +37,17 @@ of all FIFOs (`find . -type p` returned empty).
 - Tracked scripts in this repository do not currently set `.artifacts/native-tmp`
   (they generally create temp directories under `${TMPDIR:-/tmp}`), so the
   directory appears to have come from an ad-hoc local verification run. Even
-  so, nothing in `bin/check` or the `.NET` build/test scripts currently guards
-  against repo-local `TMPDIR` or warns when stale FIFOs exist under
-  `.artifacts/`.
+  so, the check and build scripts at the time allowed repo-local `TMPDIR` and
+  gave no warning about stale FIFOs.
 
-## Proposed repairs
+## Implemented repairs
 
-- Keep `.NET`, MSBuild, and test `TMPDIR` outside the repository checkout
-  (under the OS temp directory with trap cleanup) and set
-  `DOTNET_EnableDiagnostics=0` in automated `.NET` build, format, and contract
-  test scripts that do not attach a diagnostic collector.
-- Add a fast checkout-hygiene check (for example in `bin/check`) that detects
-  POSIX FIFOs under `.artifacts/` or platform scratch directories and reports
-  them clearly before they can wedge recursive tools.
-- Apply the same temp-directory boundary on both macOS and Linux (Windows named
-  pipes live outside the filesystem namespace, so the FIFO hang is POSIX-only,
-  though keeping scratch temp dirs out of the checkout still applies across
-  all platforms).
+- `bin/check --portable` reports sorted checkout-relative FIFO paths and exits
+  before running the suites. The scan uses file metadata, skips `.git` and
+  `node_modules`, and leaves directory symlinks untraversed.
+- `scripts/publish-windows.sh` rejects a `TMPDIR` that resolves inside the
+  checkout before starting the SDK, including through symlinks or existing
+  parents of a missing directory.
+- The Bash publisher, Python Windows packager, and PowerShell static checks
+  default `DOTNET_EnableDiagnostics` to `0` when unset or empty while
+  preserving explicit nonempty values.

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -45,6 +46,51 @@ class WindowsPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'native WPF companions'):
                 package.build(self.root / 'incomplete', 'win-x64', 'a' * 40, desktop_companion=True)
             fetch.assert_not_called()
+
+    def test_build_defaults_dotnet_diagnostics_and_preserves_explicit_values(self):
+        source = self.root / 'source'
+        project = source / 'src/MachineControl.Windows'
+        dependency = self.root / 'packages/example'
+        dependency.mkdir(parents=True)
+        (dependency / 'LICENSE').write_text('Example license')
+        (project / 'obj').mkdir(parents=True)
+        (source / 'LICENSE').write_text('Source license')
+        (project / 'obj/project.assets.json').write_text(json.dumps({
+            'libraries': {'example/1.0': {'type': 'package', 'path': 'example'}},
+            'packageFolders': {str(dependency.parent): {}},
+            'project': {'frameworks': {}},
+        }))
+
+        def simulate_build(command, **kwargs):
+            if command[:2] == ['dotnet', 'publish']:
+                output = Path(command[command.index('-o') + 1])
+                for name in ('PenImc_cor3.dll', 'PresentationNative_cor3.dll',
+                             'vcruntime140_cor3.dll', 'wpfgfx_cor3.dll'):
+                    (output / name).touch()
+            else:
+                staging = Path(command[command.index('--output') + 1])
+                (staging / 'win-arm64').mkdir(parents=True)
+
+        diagnostic_key = 'DOTNET_EnableDiagnostics'
+        for index, override in enumerate((None, '1', '')):
+            with self.subTest(override=override):
+                environment = {} if override is None else {diagnostic_key: override}
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch.object(package, 'ROOT', source), \
+                        patch.object(package, 'fetch_provider'), \
+                        patch.object(package, 'source_dirty', return_value=False), \
+                        patch.object(package.subprocess, 'run', side_effect=simulate_build) as run, \
+                        patch.object(package.subprocess, 'check_output', return_value='8.0.0\n') as version:
+                    package.build(self.root / f'payload-{index}', 'win-arm64', 'a' * 40,
+                                  provider_digest='b' * 64, desktop_companion=True)
+                    expected = '0' if not override else override
+                    publish = run.call_args_list[0]
+                    self.assertEqual(publish.args[0][:2], ['dotnet', 'publish'])
+                    self.assertEqual(version.call_args.args[0], ['dotnet', '--version'])
+                    for invocation in (publish, version.call_args):
+                        values = [value for key, value in invocation.kwargs['env'].items()
+                                  if os.path.normcase(key) == os.path.normcase(diagnostic_key)]
+                        self.assertEqual(values, [expected])
 
     def test_package_identity_changes_with_payload_and_is_repeatable(self):
         first = package.finalize(self.root)

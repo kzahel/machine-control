@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,7 +115,56 @@ def validate_shell() -> None:
             raise SystemExit(completed.returncode)
 
 
+def validate_no_fifos() -> None:
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    pending = [os.fspath(ROOT)]
+    fifos: list[str] = []
+    unreadable: list[str] = []
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name in {".git", "node_modules"}:
+                        continue
+                    try:
+                        status = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        unreadable.append(os.path.relpath(entry.path, ROOT))
+                        continue
+                    if stat.S_ISFIFO(status.st_mode):
+                        fifos.append(os.path.relpath(entry.path, ROOT))
+                    elif stat.S_ISDIR(status.st_mode) and (
+                        getattr(status, "st_reparse_tag", 0) != mount_point_tag
+                    ):
+                        pending.append(entry.path)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            unreadable.append(os.path.relpath(current, ROOT))
+
+    if unreadable:
+        print(
+            "warning: skipped unreadable paths during FIFO scan:",
+            file=sys.stderr,
+        )
+        for path in sorted(unreadable):
+            print(f"  {path}", file=sys.stderr)
+
+    if fifos:
+        print(
+            "FIFOs inside the checkout can wedge recursive tools like BSD grep -r.",
+            file=sys.stderr,
+        )
+        for path in sorted(fifos):
+            print(f"  {path}", file=sys.stderr)
+        raise SystemExit(1)
+
+
 def portable_checks() -> None:
+    validate_no_fifos()
     suites = [
         ("repository check runner", ROOT, ROOT / "tests" / "check"),
         ("common coordinator", ROOT, ROOT / "tests" / "client"),

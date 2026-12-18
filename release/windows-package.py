@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -96,7 +97,14 @@ def build(directory, rid, revision, provider_digest=None, desktop_companion=Fals
         if not desktop_companion:
             raise ValueError('Signed desktop helper maintenance requires a desktop companion')
         command.append('-p:SignedDesktopHelper=true')
-    subprocess.run(command, check=True)
+    dotnet_env = os.environ.copy()
+    # Windows folds environment keys to uppercase before copying them.
+    if not os.environ.get('DOTNET_EnableDiagnostics'):
+        for key in [k for k in dotnet_env
+                    if os.path.normcase(k) == os.path.normcase('DOTNET_EnableDiagnostics')]:
+            del dotnet_env[key]
+        dotnet_env['DOTNET_EnableDiagnostics'] = '0'
+    subprocess.run(command, check=True, env=dotnet_env)
     companions = {'PenImc_cor3.dll',
                   'PresentationNative_cor3.dll', 'vcruntime140_cor3.dll', 'wpfgfx_cor3.dll'}
     if rid == 'win-x64':
@@ -154,7 +162,7 @@ def build(directory, rid, revision, provider_digest=None, desktop_companion=Fals
         'schema': 'machine-control-windows-build/v0',
         'profile': 'desktop_companion' if desktop_companion else 'workstation',
         'protocol': 'machine-control/v0', 'runtime': rid, 'sourceRevision': revision,
-        'sdkVersion': subprocess.check_output(['dotnet', '--version'], text=True).strip(),
+        'sdkVersion': subprocess.check_output(['dotnet', '--version'], text=True, env=dotnet_env).strip(),
         'sourceDirty': source_dirty(git_via_wsl),
         'providerDigest': provider_digest or json.loads((ROOT / 'providers/cua/provider.json').read_text())['windows'][rid]['executableSha256'],
     }, indent=2) + '\n')
