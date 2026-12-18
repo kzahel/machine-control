@@ -693,23 +693,15 @@ class CommandTests(unittest.TestCase):
             )
         self.assertEqual(result["data"]["applications"], [])
 
-    @mock.patch("ios_device.run_agent_json")
+    @mock.patch("ios_device.devicectl_json", return_value={"result": {}})
     @mock.patch("ios_device.require_development_app")
     @mock.patch("ios_device.selected_device_name", return_value="iPhone")
     def test_open_url_reports_direct_payload_without_claiming_system_routing(
         self,
         _selected: mock.Mock,
         _application: mock.Mock,
-        run_json: mock.Mock,
+        devicectl: mock.Mock,
     ) -> None:
-        run_json.return_value = (
-            {
-                "success": True,
-                "data": {"startup": {"method": "coredevice"}},
-            },
-            8,
-            "",
-        )
         with tempfile.TemporaryDirectory() as directory:
             result = ios_device.open_url_result(
                 self.config(Path(directory)),
@@ -722,6 +714,19 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(result["effect"], "unverifiable")
         self.assertFalse(result["data"]["systemRoutingObserved"])
         self.assertNotIn("https://example.test/path", json.dumps(result))
+        devicectl.assert_called_once_with(
+            [
+                "device",
+                "process",
+                "launch",
+                "--device",
+                "iPhone",
+                "--terminate-existing",
+                "--payload-url",
+                "https://example.test/path",
+                "com.example.fixture",
+            ]
+        )
 
     @mock.patch("ios_device.devicectl_json", return_value={"result": {}})
     @mock.patch("ios_device.installed_app_records")
@@ -907,6 +912,188 @@ class CommandTests(unittest.TestCase):
             ios_device.load_config(
                 {"IOS_DEVICE_TESTBED_SIGNING_PROFILE": "free-ish"}
             )
+
+    @mock.patch("ios_device.app_data_container_accessible", return_value=True)
+    @mock.patch("ios_device.installed_app_records", return_value=[])
+    def test_require_development_app_falls_back_to_container_when_inventory_empty(
+        self, records: mock.Mock, container: mock.Mock
+    ) -> None:
+        record = ios_device.require_development_app("iPhone", "com.example.fixture")
+        self.assertEqual(record["bundleIdentifier"], "com.example.fixture")
+        self.assertTrue(record["builtByDeveloper"])
+        self.assertFalse(record["defaultApp"])
+        self.assertTrue(record["_inventoryFallback"])
+        self.assertEqual(records.call_count, 2)
+        container.assert_called_once_with("iPhone", "com.example.fixture")
+
+    @mock.patch("ios_device.app_data_container_accessible", return_value=True)
+    @mock.patch("ios_device.installed_app_records")
+    def test_require_development_app_does_not_fallback_when_inventory_nonempty(
+        self, records: mock.Mock, container: mock.Mock
+    ) -> None:
+        records.side_effect = [
+            [],
+            [{"bundleIdentifier": "com.apple.Preferences", "defaultApp": True}],
+        ]
+        with self.assertRaisesRegex(
+            ios_device.TestbedError, "not installed"
+        ):
+            ios_device.require_development_app("iPhone", "com.example.missing")
+        container.assert_not_called()
+
+    @mock.patch("ios_device.app_data_container_accessible", return_value=False)
+    @mock.patch("ios_device.installed_app_records", return_value=[])
+    def test_require_development_app_rejects_inaccessible_bundle_when_inventory_empty(
+        self, _records: mock.Mock, container: mock.Mock
+    ) -> None:
+        with self.assertRaisesRegex(
+            ios_device.TestbedError, "not installed"
+        ):
+            ios_device.require_development_app("iPhone", "com.apple.Preferences")
+        container.assert_called_once_with("iPhone", "com.apple.Preferences")
+
+    @mock.patch("ios_device.devicectl_json", return_value={"result": {}})
+    @mock.patch(
+        "ios_device.app_data_container_accessible", side_effect=[True, False]
+    )
+    @mock.patch("ios_device.installed_app_records", return_value=[])
+    @mock.patch("ios_device.selected_device_name", return_value="iPhone")
+    def test_uninstall_confirms_container_absence_when_inventory_empty(
+        self,
+        _selected: mock.Mock,
+        _records: mock.Mock,
+        container: mock.Mock,
+        devicectl: mock.Mock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = ios_device.uninstall_result(
+                self.config(Path(directory)), "com.example.fixture"
+            )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["effect"], "confirmed")
+        self.assertTrue(result["data"]["absenceConfirmed"])
+        self.assertEqual(container.call_count, 2)
+        devicectl.assert_called_once()
+
+    @mock.patch(
+        "ios_device.devicectl_json",
+        side_effect=ios_device.TestbedError(
+            "failed for com.example.fixture https://example.test/secret"
+        ),
+    )
+    @mock.patch("ios_device.require_development_app")
+    @mock.patch("ios_device.selected_device_name", return_value="iPhone")
+    def test_open_url_failure_redacts_application_and_url(
+        self,
+        _selected: mock.Mock,
+        _application: mock.Mock,
+        _devicectl: mock.Mock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = ios_device.open_url_result(
+                self.config(Path(directory)),
+                "com.example.fixture",
+                "https://example.test/secret",
+                False,
+            )
+        rendered = json.dumps(result)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["errorCode"], "coredevice_open_url_failed")
+        self.assertNotIn("com.example.fixture", rendered)
+        self.assertNotIn("https://example.test/secret", rendered)
+
+    @mock.patch("ios_device.devicectl_json")
+    @mock.patch("ios_device.require_development_app")
+    @mock.patch("ios_device.app_inventory_empty", return_value=True)
+    @mock.patch("ios_device.selected_device_name", return_value="iPhone")
+    @mock.patch("ios_device.run_agent_json")
+    def test_terminate_control_falls_back_to_coredevice_when_inventory_empty(
+        self,
+        run_json: mock.Mock,
+        _selected: mock.Mock,
+        _empty: mock.Mock,
+        _require: mock.Mock,
+        devicectl: mock.Mock,
+    ) -> None:
+        run_json.return_value = (
+            {
+                "success": False,
+                "error": {
+                    "code": "APP_NOT_INSTALLED",
+                    "message": "No iOS device app found",
+                },
+            },
+            5,
+            "",
+        )
+        devicectl.side_effect = [
+            {"result": {"process": {"processIdentifier": 4321}}},
+            {"result": {}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            result = ios_device.terminate_control_result(
+                self.config(Path(directory)), "com.example.fixture"
+            )
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["fallbackUsed"])
+        self.assertEqual(result["effect"], "confirmed")
+        self.assertEqual(devicectl.call_count, 2)
+        self.assertEqual(
+            devicectl.call_args_list[0].args[0],
+            [
+                "device",
+                "process",
+                "launch",
+                "--device",
+                "iPhone",
+                "--terminate-existing",
+                "--no-activate",
+                "--start-stopped",
+                "com.example.fixture",
+            ],
+        )
+        self.assertEqual(
+            devicectl.call_args_list[1].args[0],
+            [
+                "device",
+                "process",
+                "terminate",
+                "--device",
+                "iPhone",
+                "--pid",
+                "4321",
+                "--kill",
+            ],
+        )
+
+    @mock.patch("ios_device.coredevice_terminate_app")
+    @mock.patch("ios_device.require_development_app")
+    @mock.patch("ios_device.app_inventory_empty", return_value=True)
+    @mock.patch("ios_device.selected_device_name", return_value="iPhone")
+    @mock.patch("ios_device.run_capture")
+    def test_terminate_forwarded_falls_back_to_coredevice_when_inventory_empty(
+        self,
+        capture: mock.Mock,
+        _selected: mock.Mock,
+        _empty: mock.Mock,
+        require: mock.Mock,
+        terminate: mock.Mock,
+    ) -> None:
+        capture.return_value = mock.Mock(
+            returncode=1,
+            stdout="",
+            stderr="APP_NOT_INSTALLED: No iOS device app found for com.example.fixture",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.config(root)
+            config.agent_device.touch()
+            with redirect_stdout(io.StringIO()) as out:
+                code = ios_device.terminate_forwarded(config, "com.example.fixture")
+        self.assertEqual(code, 0)
+        self.assertIn("Terminated com.example.fixture", out.getvalue())
+        require.assert_called_once_with("iPhone", "com.example.fixture")
+        terminate.assert_called_once_with("iPhone", "com.example.fixture")
 
 
 class LeaseTests(unittest.TestCase):

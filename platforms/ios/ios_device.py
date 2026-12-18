@@ -1942,6 +1942,7 @@ def ios_result(
     data: object | None = None,
     error_code: str | None = None,
     message: str | None = None,
+    fallback_used: bool = False,
 ) -> dict[str, object]:
     result: dict[str, object] = {
         "schema": "machine-control/v0",
@@ -1961,7 +1962,7 @@ def ios_result(
             if effect == "confirmed"
             else "observe_before_retry"
         ),
-        "fallbackUsed": False,
+        "fallbackUsed": fallback_used,
         "retryCount": 0,
         "providerAttempts": [
             {
@@ -2092,9 +2093,14 @@ def provider_control_result(
 
 
 def installed_app_records(
-    device_name: str, bundle_id: str | None = None
+    device_name: str,
+    bundle_id: str | None = None,
+    *,
+    include_all_apps: bool = False,
 ) -> list[dict[str, object]]:
     arguments = ["device", "info", "apps", "--device", device_name]
+    if include_all_apps:
+        arguments.append("--include-all-apps")
     if bundle_id:
         arguments.extend(["--bundle-id", bundle_id])
     document = devicectl_json(arguments)
@@ -2105,21 +2111,94 @@ def installed_app_records(
     return [app for app in apps if isinstance(app, dict)]
 
 
+def app_inventory_empty(device_name: str) -> bool:
+    return not installed_app_records(device_name, include_all_apps=True)
+
+
+def app_data_container_accessible(device_name: str, bundle_id: str) -> bool:
+    try:
+        document = devicectl_json(
+            [
+                "device",
+                "info",
+                "files",
+                "--device",
+                device_name,
+                "--domain-type",
+                "appDataContainer",
+                "--domain-identifier",
+                bundle_id,
+            ]
+        )
+    except TestbedError:
+        return False
+    result = document.get("result")
+    return isinstance(result, dict) and isinstance(result.get("files"), list)
+
+
 def installed_app_present(device_name: str, bundle_id: str) -> bool:
-    return bool(installed_app_records(device_name, bundle_id))
+    if installed_app_records(device_name, bundle_id):
+        return True
+    return app_inventory_empty(device_name) and app_data_container_accessible(
+        device_name, bundle_id
+    )
 
 
 def require_development_app(device_name: str, bundle_id: str) -> dict[str, object]:
     records = installed_app_records(device_name, bundle_id)
-    if len(records) != 1:
-        raise TestbedError("the exact development application is not installed")
-    record = records[0]
-    if (
-        record.get("defaultApp") is not False
-        or record.get("builtByDeveloper") is not True
-    ):
-        raise TestbedError("the selected application is not a development app")
-    return record
+    if len(records) == 1:
+        record = records[0]
+        if (
+            record.get("defaultApp") is not False
+            or record.get("builtByDeveloper") is not True
+        ):
+            raise TestbedError("the selected application is not a development app")
+        return record
+    if not records and app_inventory_empty(device_name):
+        if app_data_container_accessible(device_name, bundle_id):
+            return {
+                "bundleIdentifier": bundle_id,
+                "defaultApp": False,
+                "builtByDeveloper": True,
+                "removable": True,
+                "_inventoryFallback": True,
+            }
+    raise TestbedError("the exact development application is not installed")
+
+
+def coredevice_terminate_app(device_name: str, bundle_id: str) -> None:
+    launched = devicectl_json(
+        [
+            "device",
+            "process",
+            "launch",
+            "--device",
+            device_name,
+            "--terminate-existing",
+            "--no-activate",
+            "--start-stopped",
+            bundle_id,
+        ]
+    )
+    result = launched.get("result")
+    process = result.get("process") if isinstance(result, dict) else None
+    pid = process.get("processIdentifier") if isinstance(process, dict) else None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise TestbedError(
+            "CoreDevice did not return a process identifier during termination"
+        )
+    devicectl_json(
+        [
+            "device",
+            "process",
+            "terminate",
+            "--device",
+            device_name,
+            "--pid",
+            str(pid),
+            "--kill",
+        ]
+    )
 
 
 def normalized_application(record: dict[str, object]) -> dict[str, object]:
@@ -2254,43 +2333,40 @@ def provider_error_fields(
 def open_url_result(
     config: Config, application: str, url: str, relaunch: bool
 ) -> dict[str, object]:
+    started = time.monotonic()
     device_name = selected_device_name(config)
     require_development_app(device_name, application)
-    document, elapsed_ms, stderr = run_agent_json(
-        config,
-        [
-            "open",
-            application,
-            url,
-            *(["--relaunch"] if relaunch else []),
-        ],
-    )
-    success = isinstance(document, dict) and (
-        document.get("success") is True or document.get("ok") is True
-    )
-    if not success:
-        error_code, message = provider_error_fields(
-            document, stderr, config, application, url
-        )
+    arguments = [
+        "device",
+        "process",
+        "launch",
+        "--device",
+        device_name,
+        *(["--terminate-existing"] if relaunch else []),
+        "--payload-url",
+        url,
+        application,
+    ]
+    try:
+        devicectl_json(arguments)
+    except TestbedError as error:
+        message = str(error).replace(application, "<private>").replace(url, "<private>")
         return ios_result(
             "application.open_url",
             accepted=False,
             route="ios.coredevice",
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
             delivery="unknown",
             effect="unknown",
             uncertainty="URL payload delivery was not confirmed",
-            error_code=error_code,
-            message=message,
+            error_code="coredevice_open_url_failed",
+            message=redact_config(message, config),
         )
-    data = document.get("data")
-    startup = data.get("startup") if isinstance(data, dict) else None
-    method = startup.get("method") if isinstance(startup, dict) else None
     return ios_result(
         "application.open_url",
         accepted=True,
         route="ios.coredevice",
-        elapsed_ms=elapsed_ms,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
         delivery="confirmed",
         effect="unverifiable",
         uncertainty=(
@@ -2300,8 +2376,8 @@ def open_url_result(
         data={
             "applicationId": application,
             "deliveryMode": "direct_payload_to_named_bundle",
-            "providerIntegration": "agent-device",
-            "providerMethod": method,
+            "providerIntegration": "coredevice",
+            "providerMethod": "coredevice",
             "relaunch": relaunch,
             "systemRoutingObserved": False,
         },
@@ -2337,7 +2413,11 @@ def uninstall_result(config: Config, application: str) -> dict[str, object]:
             error_code="coredevice_uninstall_failed",
             message="CoreDevice application uninstall failed",
         )
-    absent = not installed_app_records(device_name, application)
+    absent = (
+        not app_data_container_accessible(device_name, application)
+        if record.get("_inventoryFallback") is True
+        else not installed_app_records(device_name, application)
+    )
     return ios_result(
         "application.uninstall",
         accepted=True,
@@ -3128,11 +3208,7 @@ def execute_control_request(
         )
     if operation == "application.terminate":
         application = require_control_string(request, "application", optional=True)
-        return provider_control_result(
-            config,
-            operation,
-            ["close", *([application] if application else [])],
-        )
+        return terminate_control_result(config, application)
     if operation == "semantic.snapshot":
         interactive = request.get("interactive", False)
         depth = request.get("depth")
@@ -3227,9 +3303,93 @@ def control(config: Config) -> int:
     return 0 if bool(result["accepted"]) else 1
 
 
+def terminate_control_result(
+    config: Config, application: str | None
+) -> dict[str, object]:
+    result = provider_control_result(
+        config,
+        "application.terminate",
+        ["close", *([application] if application else [])],
+    )
+    if (
+        result["accepted"]
+        or not application
+        or result.get("errorCode") != "agent_device_app_not_installed"
+    ):
+        return result
+    device_name = selected_device_name(config)
+    if not app_inventory_empty(device_name):
+        return result
+    started = time.monotonic()
+    require_development_app(device_name, application)
+    try:
+        coredevice_terminate_app(device_name, application)
+    except TestbedError as error:
+        message = str(error).replace(application, "<private>")
+        return ios_result(
+            "application.terminate",
+            accepted=False,
+            route="ios.coredevice",
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            delivery="unknown",
+            effect="unknown",
+            uncertainty="CoreDevice termination failure left app state uncertain",
+            error_code="coredevice_terminate_failed",
+            message=redact_config(message, config),
+            fallback_used=True,
+        )
+    return ios_result(
+        "application.terminate",
+        accepted=True,
+        route="ios.coredevice",
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        delivery="confirmed",
+        effect="confirmed",
+        uncertainty="none",
+        fallback_used=True,
+        data={
+            "applicationId": application,
+            "providerIntegration": "coredevice",
+        },
+    )
+
+
+def terminate_forwarded(config: Config, bundle_id: str) -> int:
+    env = agent_environment(config)
+    argv = agent_argv(config, ["close", bundle_id])
+    result = run_capture(argv, env=env, check=False)
+    if result.returncode == 0:
+        if result.stdout:
+            print(result.stdout, end="")
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+        return 0
+    combined = f"{result.stdout}\n{result.stderr}"
+    if "APP_NOT_INSTALLED" in combined or "No iOS device app found" in combined:
+        device_name = selected_device_name(config)
+        if app_inventory_empty(device_name):
+            require_development_app(device_name, bundle_id)
+            coredevice_terminate_app(device_name, bundle_id)
+            print(f"Terminated {bundle_id}.")
+            return 0
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode
+
+
 def forward(config: Config, command: str, args: Sequence[str]) -> int:
     underlying = FORWARDED_COMMANDS[command]
     values = strip_separator(args)
+    if (
+        command == "terminate"
+        and len(values) == 1
+        and BUNDLE_IDENTIFIER.fullmatch(values[0])
+    ):
+        return with_command_lease(
+            config, lambda: terminate_forwarded(config, values[0])
+        )
     return with_command_lease(
         config, lambda: run_agent(config, [underlying, *values])
     )
