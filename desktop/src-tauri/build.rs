@@ -155,7 +155,11 @@ fn main() {
         });
         assert!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
         fs::create_dir_all(&native).unwrap();
-        fs::write(native.join("Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>MCSourceRevision</key><string>{revision}</string><key>MCNativeSudoVersion</key><integer>1</integer><key>MCClientProtocol</key><integer>1</integer><key>MCResidentPolicyProtocol</key><integer>2</integer></dict></plist>")).unwrap();
+        // LSUIElement prevents LaunchServices from marking the resident as a
+        // foreground app eligible for LowMemoryPanel suspension (PROC_FLAG_PC_SUSP).
+        // Switching to ActivationPolicy::Accessory only after launch leaves
+        // PROC_FLAG_PC_SUSP set while hiding the app from LowMemoryPanel resume.
+        fs::write(native.join("Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>LSUIElement</key><true/><key>MCSourceRevision</key><string>{revision}</string><key>MCNativeSudoVersion</key><integer>1</integer><key>MCClientProtocol</key><integer>1</integer><key>MCResidentPolicyProtocol</key><integer>2</integer></dict></plist>")).unwrap();
         println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
         fs::create_dir_all(&framework).unwrap();

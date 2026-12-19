@@ -7,12 +7,14 @@ attributes requests with the caller's claim ID, and projects doctor state.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
 import shutil
 import select
 import socket
+import struct
 import sys
 import tempfile
 import selectors
@@ -22,6 +24,70 @@ DOCTOR_SCHEMA = "machine-control-doctor/v0"
 PROFILE = "macos-host-resident"
 SUPPORT = Path.home() / "Library" / "Application Support" / "MachineControl"
 ARTIFACT_ROOT = Path.home() / "Library" / "Caches" / "machine-control" / "artifacts"
+SOL_LOCAL = 0
+LOCAL_PEERPID = 2
+PROC_PIDTBSDINFO = 3
+PROC_BSDINFO_SIZE = 136
+PROC_FLAG_PA_SUSP = 0x1000
+_LIBSYSTEM: Any = None
+
+
+class ResidentSuspendedError(OSError):
+    """Raised when macOS has Mach-suspended the listening resident (PROC_FLAG_PA_SUSP)."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        super().__init__(
+            f"resident process (pid {pid}) is suspended by macOS (PROC_FLAG_PA_SUSP); "
+            "force-quit and reopen Machine Control.app"
+        )
+
+
+def _libsystem() -> Any:
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _LIBSYSTEM = lib
+    return _LIBSYSTEM
+
+
+def peer_pid(client: socket.socket) -> int | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        raw = client.getsockopt(SOL_LOCAL, LOCAL_PEERPID, 4)
+    except OSError:
+        return None
+    if len(raw) != 4:
+        return None
+    pid = struct.unpack("i", raw)[0]
+    return pid if pid > 0 else None
+
+
+def process_flags(pid: int) -> int | None:
+    if sys.platform != "darwin" or pid <= 0:
+        return None
+    try:
+        buf = ctypes.create_string_buffer(PROC_BSDINFO_SIZE)
+        size = _libsystem().proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, buf, PROC_BSDINFO_SIZE)
+    except OSError:
+        return None
+    if size < 4:
+        return None
+    return struct.unpack_from("=I", buf.raw, 0)[0]
+
+
+def check_peer_suspended(client: socket.socket) -> None:
+    pid = peer_pid(client)
+    if pid is None:
+        return
+    flags = process_flags(pid)
+    if flags is not None and (flags & PROC_FLAG_PA_SUSP):
+        raise ResidentSuspendedError(pid)
 
 
 def socket_path() -> str:
@@ -35,37 +101,42 @@ def call(request: dict[str, Any]) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(socket_path())
-        client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
-        session = request.get("operation") == "session.control"
-        if not session:
-            client.shutdown(socket.SHUT_WR)
-        chunks = []
-        while True:
-            chunk = client.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            if chunk.endswith(b"\n"):
-                break
-        if session:
-            initial = json.loads(b"".join(chunks))
-            if initial.get("accepted") is not True:
-                return initial
-            parent = os.getppid()
-            while os.getppid() == parent:
-                readable, _, _ = select.select([client], [], [], 1)
-                if readable:
-                    final = bytearray()
-                    while b"\n" not in final:
-                        chunk = client.recv(65536)
-                        if not chunk:
-                            raise OSError("Control-session connection ended")
-                        final.extend(chunk)
-                        if len(final) > 1048576:
-                            raise ValueError("Control-session response is too large")
-                    return json.loads(final)
-                client.sendall(b'{"operation":"heartbeat"}\n')
-            raise OSError("Control-session owner exited")
+        check_peer_suspended(client)
+        try:
+            client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            session = request.get("operation") == "session.control"
+            if not session:
+                client.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if chunk.endswith(b"\n"):
+                    break
+            if session:
+                initial = json.loads(b"".join(chunks))
+                if initial.get("accepted") is not True:
+                    return initial
+                parent = os.getppid()
+                while os.getppid() == parent:
+                    readable, _, _ = select.select([client], [], [], 1)
+                    if readable:
+                        final = bytearray()
+                        while b"\n" not in final:
+                            chunk = client.recv(65536)
+                            if not chunk:
+                                raise OSError("Control-session connection ended")
+                            final.extend(chunk)
+                            if len(final) > 1048576:
+                                raise ValueError("Control-session response is too large")
+                        return json.loads(final)
+                    client.sendall(b'{"operation":"heartbeat"}\n')
+                raise OSError("Control-session owner exited")
+        except socket.timeout:
+            check_peer_suspended(client)
+            raise
     value = json.loads(b"".join(chunks))
     if not isinstance(value, dict):
         raise ValueError("resident returned a non-object result")
@@ -181,6 +252,14 @@ def doctor() -> int:
         checks.append({"id": "resident", "status": "pass",
                        "summary": "Machine Control resident is reachable"})
         checks.append(surface_check(data))
+    except ResidentSuspendedError:
+        extensions["residentSuspended"] = True
+        checks.append({
+            "id": "resident",
+            "status": "fail",
+            "summary": "Machine Control resident is suspended by macOS (PROC_FLAG_PA_SUSP); "
+                       "force-quit and reopen Machine Control.app",
+        })
     except (OSError, ValueError) as error:
         checks.append({"id": "resident", "status": "fail",
                        "summary": f"Machine Control resident is unavailable: {error.__class__.__name__}"})
@@ -234,6 +313,7 @@ def channel() -> int:
     parent = os.getppid()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.connect(socket_path())
+        check_peer_suspended(client)
         with selectors.DefaultSelector() as selector:
             selector.register(sys.stdin.buffer, selectors.EVENT_READ, "input")
             selector.register(client, selectors.EVENT_READ, "resident")
