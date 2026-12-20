@@ -251,8 +251,11 @@ before retain/discard work and releases the claim afterward.
 readiness diagnosis. The Windows native `target-id` and `pin-target` commands
 also remain available for initial private identity bootstrap; ordinary use
 must wait for an exact pin and live claim, with `ensure-ready` providing the
-explicit path from an off target to a passing doctor. Physical-device adapters
-remain outside the initial policy pending target-specific contention decisions.
+explicit path from an off target to a passing doctor. Physical-device adapters remain outside the initial policy pending
+target-specific contention decisions. See
+[`fleet-wide-claims.md`](fleet-wide-claims.md) for the proposed cross-host
+broker extending this claim contract to shared physical devices and quiet
+benchmark hosts.
 
 **Current (2026-11-09):** browser debugger attachments are tied to claims.
 The common client attributes each browser request to the claim it has just

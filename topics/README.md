@@ -80,6 +80,9 @@ its `Topic:` trailers.
   desktop history, logging health, privacy and operator diagnostics.
 - [`delegation-and-agent-placement.md`](delegation-and-agent-placement.md): YA
   coordination and the separation between agent placement and control target.
+- [`fleet-wide-claims.md`](fleet-wide-claims.md): proposed private-network
+  claim broker extending `providers/claims/` for cross-host exclusive claiming
+  and FIFO queueing of shared physical devices and quiet benchmark hosts.
 - [`host-control.md`](host-control.md): physical and personal hosts, deployment
   presets, grant broker and approval, menu bar application, and away mode.
 - [`inner-first-routing.md`](inner-first-routing.md): ordinary resident routes,
