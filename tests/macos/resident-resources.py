@@ -7,6 +7,7 @@ contains aggregate resources and results, never titles, paths or pixels.
 """
 import argparse
 import collections
+import errno
 import json
 from pathlib import Path
 import socket
@@ -39,7 +40,12 @@ def call(operation, **kw):
         sock.settimeout(15)
         sock.connect(str(endpoint))
         sock.sendall(json.dumps(request).encode() + b'\n')
-        sock.shutdown(socket.SHUT_WR)
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            # Darwin: the resident already replied and closed; read its reply.
+            if error.errno != errno.ENOTCONN:
+                raise
         data = b''
         while not data.endswith(b'\n'):
             part = sock.recv(65536)

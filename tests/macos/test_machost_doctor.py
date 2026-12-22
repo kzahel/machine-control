@@ -1,5 +1,6 @@
 """Host doctor projects surface modes and the common status fields."""
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -135,6 +136,53 @@ class SuspendedResidentTests(unittest.TestCase):
             finally:
                 worker.join(timeout=5)
                 server.close()
+
+    def call_with_shutdown(self, shutdown):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'control.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(path)
+            server.listen(4)
+
+            def respond():
+                conn, _ = server.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b'{"accepted":true,"data":{}}\n')
+
+            worker = threading.Thread(target=respond)
+            worker.start()
+            try:
+                with patch.object(machost, 'socket_path', return_value=path), \
+                        patch.object(machost, 'check_peer_suspended'), \
+                        patch.object(socket.socket, 'shutdown',
+                                     lambda client, how: shutdown(worker, client, how)):
+                    return machost.call({'operation': 'status'})
+            finally:
+                worker.join(timeout=5)
+                server.close()
+
+    def test_call_keeps_reply_when_peer_closes_before_half_close(self):
+        real_shutdown = socket.socket.shutdown
+        half_closes = []
+
+        def shutdown(worker, client, how):
+            # Hold the half-close until the peer has replied and closed.
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            half_closes.append(how)
+            real_shutdown(client, how)
+
+        self.assertTrue(self.call_with_shutdown(shutdown)['accepted'])
+        self.assertEqual(half_closes, [socket.SHUT_WR])
+
+    def test_call_propagates_other_half_close_errors(self):
+        def shutdown(worker, client, how):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        with self.assertRaises(OSError) as ctx:
+            self.call_with_shutdown(shutdown)
+        self.assertEqual(ctx.exception.errno, errno.EIO)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS-only socket peer inspection')
     def test_peer_pid_and_process_flags_work_on_unaccepted_darwin_socket(self):

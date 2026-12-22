@@ -8,6 +8,7 @@ attributes requests with the caller's claim ID, and projects doctor state.
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -106,7 +107,13 @@ def call(request: dict[str, Any]) -> dict[str, Any]:
             client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
             session = request.get("operation") == "session.control"
             if not session:
-                client.shutdown(socket.SHUT_WR)
+                try:
+                    client.shutdown(socket.SHUT_WR)
+                except OSError as error:
+                    # Darwin reports ENOTCONN once the resident has answered
+                    # and closed; its buffered reply is still readable.
+                    if error.errno != errno.ENOTCONN:
+                        raise
             chunks = []
             while True:
                 chunk = client.recv(65536)
