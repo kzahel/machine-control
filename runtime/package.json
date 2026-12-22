@@ -19,6 +19,6 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "ws": "8.22.1"
+    "ws": "8.23.0"
   }
 }

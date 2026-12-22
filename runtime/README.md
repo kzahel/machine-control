@@ -94,7 +94,7 @@ separate native/package acceptance and its limits from portable conformance:
 The shared host now owns ordinary browser policy and CDP endpoint/session
 lifetime, with `profiles.ts` and `streams.ts` providing portable selection,
 identity and reservation policy. `node/cdp.ts` supplies bounded WebSocket I/O
-using pinned `ws` 8.22.1 (MIT); Node payloads retain its upstream LICENSE.
+using pinned `ws` 8.23.0 (MIT); Node payloads retain its upstream LICENSE.
 Every stream is bound to native owner checks and payload-free native audit
 acknowledgements. The native parent supplies safety and caller authority facts.
 
