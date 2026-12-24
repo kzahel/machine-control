@@ -82,14 +82,18 @@ class ActivityLivenessTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / 'desktop/native/linux/desktop.py'
         desktop = next(node for node in ast.parse(source.read_text()).body
                        if isinstance(node, ast.ClassDef) and node.name == 'Desktop')
-        names = {'poll_activity', 'activity_changed', 'refresh_availability'}
+        names = {'poll_activity', 'activity_changed', 'refresh_availability', 'access_on',
+                 'session_known', 'notice_healthy'}
         methods = [node for node in desktop.body
                    if isinstance(node, ast.FunctionDef) and node.name in names]
         namespace = {'time': time, 'desktop_session': SimpleNamespace(same_logon=lambda left, right: left == right)}
         exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
         identity = ('fixture-session', 123, ':fixture')
         callbacks = queue.Queue()
-        owner = SimpleNamespace(stopped=False, policy=SimpleNamespace(alive=True),
+        # The properties run against this fixture; pacing has its own tests.
+        fixture = type('Fixture', (SimpleNamespace,), {name: namespace[name] for name in
+                       ('access_on', 'session_known', 'notice_healthy')})
+        owner = fixture(stopped=False, policy=SimpleNamespace(alive=True),
                                 grants=SimpleNamespace(view={'surfaces': {'desktop': {'mode': 'automatic'}}},
                                                        fact=Mock(), input=Mock(), updating=False),
                                 session_identity=identity, activity_status=None,
@@ -98,6 +102,8 @@ class ActivityLivenessTests(unittest.TestCase):
                                 browser_preference=SimpleNamespace(enabled=False),
                                 safety_available=False, safety_observed=0.0, notice_visible=False,
                                 journal=SimpleNamespace(health={'available': True}), covered=None,
+                                cadence=SimpleNamespace(polling=True, settled=True, observed=Mock(),
+                                                        lifetime=lambda strict: strict),
                                 portal=SimpleNamespace(state='off'), browser=SimpleNamespace(sync=Mock()),
                                 changed=Mock())
         owner.refresh_availability = Mock(side_effect=lambda: namespace['refresh_availability'](owner))
@@ -108,7 +114,7 @@ class ActivityLivenessTests(unittest.TestCase):
             owner.activity = sensor
 
             def poll():
-                self.assertTrue(namespace['poll_activity'](owner))
+                namespace['poll_activity'](owner)
                 callback, args = callbacks.get(timeout=1)
                 callback(*args)
                 self.assertFalse(sensor.pending, 'completion must not queue another probe')

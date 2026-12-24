@@ -8,13 +8,12 @@ import os
 import signal
 import sys
 import threading
-import select
 import time
 import gi
 
 gi.require_version('Gtk','3.0')
 from gi.repository import GLib,Gtk,Gdk,Gio
-from notification_state import Notification,primary_request,other_announcements,can_continue
+from notification_state import Heartbeat,Notification,primary_request,other_announcements,can_continue,read_statuses
 
 parent=os.getppid()
 if ctypes.CDLL(None).prctl(1,signal.SIGTERM,0,0,0)!=0 or os.getppid()!=parent:
@@ -120,9 +119,14 @@ def report_availability(*, heartbeat=False):
         intent('alive', available=available, visible=visible)
 
 
-def alive():
-    report_availability(heartbeat=True)
-    return True
+heartbeat=Heartbeat(GLib.timeout_add,GLib.source_remove,lambda:report_availability(heartbeat=True))
+
+
+def receive(value):
+    update(value)
+    # After the update, so that the answer describes what is now shown.
+    heartbeat.status(value.get('polling') is True)
+    return False
 
 
 def update(value):
@@ -225,34 +229,23 @@ def update(value):
 
 
 window.connect('delete-event',lambda *_:(intent('stop'),True)[1])
-stopping=threading.Event()
+stop_reader,stop_writer=os.pipe()
 def reader():
     # Never finalize Python with a daemon holding BufferedReader's stdin lock.
-    descriptor=sys.stdin.fileno();os.set_blocking(descriptor,False);buffer=bytearray()
-    try:
-        while not stopping.is_set():
-            if not select.select([descriptor],[],[],.2)[0]:continue
-            try:chunk=os.read(descriptor,8192)
-            except BlockingIOError:continue
-            if not chunk:break
-            buffer.extend(chunk)
-            while b'\n' in buffer:
-                line,_,remaining=buffer.partition(b'\n');buffer=bytearray(remaining)
-                if len(line)>65535:return
-                value=json.loads(line)
-                if not isinstance(value,dict) or value.get('schema')!='machine-control-admission/v2':return
-                GLib.idle_add(update,value)
-            if len(buffer)>65535:return
+    try:read_statuses(sys.stdin.fileno(),stop_reader,lambda value:GLib.idle_add(receive,value))
     finally:GLib.idle_add(Gtk.main_quit)
 
 reader_thread=threading.Thread(target=reader,name='mc-notice-input')
 reader_thread.start()
-GLib.timeout_add(500,alive)
-signal.signal(signal.SIGTERM,lambda *_:GLib.idle_add(Gtk.main_quit))
-signal.signal(signal.SIGINT,lambda *_:GLib.idle_add(Gtk.main_quit))
+# A Python handler would wait for the next Python callback, and an idle main
+# loop runs none.
+for number in (signal.SIGTERM,signal.SIGINT):
+    source=GLib.unix_signal_source_new(number)
+    source.set_callback(lambda *_:Gtk.main_quit())
+    source.attach(GLib.MainContext.default())
 try:
     intent('ready');Gtk.main()
 finally:
-    stopping.set();reader_thread.join(timeout=1)
+    os.write(stop_writer,b'\0');reader_thread.join(timeout=1)
     try:notification.withdraw()
     except GLib.Error:pass

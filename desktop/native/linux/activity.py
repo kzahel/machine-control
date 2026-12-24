@@ -56,6 +56,7 @@ class Activity:
         self.pending=False;self.closed=False
         self.generation=None;self.token=None;self.binding=None
         self.observed=0.0;self.through=0.0;self.barrier_request=None
+        self.requested=0.0;self.sampled=0.0
         self.installed=False;self.positive=False
         self.motion_supported=False
         self.problem='activity_observer_unavailable'
@@ -70,8 +71,13 @@ class Activity:
 
     def refresh(self,watch,identity):
         if self.pending or self.closed:return
-        self.pending=True
+        self.pending=True;self.requested=time.monotonic()
         self.requests.put_nowait((bool(watch),console_binding(identity)))
+
+    def answered(self,since):
+        """A sample asked for after `since` arrived. The first answer after
+        sleep may only say that watching has begun."""
+        return self.sampled>=since and self.problem!='inactive'
 
     def barrier(self,identity,completed):
         if self.closed or self.barrier_request is not None:
@@ -90,7 +96,7 @@ class Activity:
             except (OSError,ValueError,KeyError,TypeError):self.post(self.completed,None,'activity_observer_unavailable')
 
     def completed(self,value,error):
-        self.pending=False
+        self.pending=False;self.sampled=self.requested
         if self.closed:return
         if error:
             # Silence cannot renew the last positive sample. A fresh negative

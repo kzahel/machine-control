@@ -84,3 +84,35 @@ def observe(bus, completed):
              GLib.Variant("(s)", ("org.freedesktop.login1.User",)), "(a{sv})", display)
     call(system, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetUser",
          GLib.Variant("(u)", (os.getuid(),)), "(o)", user)
+
+
+def subscribe(bus, changed):
+    """Call `changed` when a login session is locked, unlocked or switched, or
+    the computer wakes. Lost signals only delay the periodic observation."""
+    from gi.repository import Gio, GLib
+    login = "org.freedesktop.login1"
+
+    def session(_bus, _sender, _path, _interface, _signal, parameters, *_data):
+        _name, values, invalidated = parameters.unpack()
+        # Others, such as the idle hint, do not change who may use the console.
+        if {"Active", "LockedHint", "State"} & {*values, *invalidated}:
+            changed()
+
+    def sleep(_bus, _sender, _path, _interface, _signal, parameters, *_data):
+        if parameters.unpack()[0] is False:
+            changed()
+
+    def subscribe_to(connection, sender, interface, member, path, argument, callback):
+        connection.signal_subscribe(sender, interface, member, path, argument,
+                                    Gio.DBusSignalFlags.NONE, callback)
+
+    try:
+        subscribe_to(bus, "org.gnome.ScreenSaver", "org.gnome.ScreenSaver", "ActiveChanged",
+                     "/org/gnome/ScreenSaver", None, lambda *_: changed())
+        system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        subscribe_to(system, login, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                     None, login + ".Session", session)
+        subscribe_to(system, login, login + ".Manager", "PrepareForSleep",
+                     "/org/freedesktop/login1", None, sleep)
+    except GLib.Error:
+        pass

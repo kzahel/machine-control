@@ -206,6 +206,7 @@ pub fn recover() {
             match spawn(&app) {
                 Ok(()) => {
                     crate::recovery::resident_started();
+                    crate::state_poll::changed();
                     crate::diagnostics::record("resident.restarted");
                     if let Some(plan) = plan.take() {
                         crate::recovery::restore(app.clone(), plan);
@@ -283,6 +284,11 @@ fn spawn(app: &tauri::AppHandle) -> Result<(), String> {
                 }
                 serde_json::from_slice(&frame).map_err(|e| e.to_string())
             });
+            // Not a reply: the resident became active, so read its state.
+            if value.as_ref().is_ok_and(changed) {
+                crate::state_poll::changed();
+                continue;
+            }
             let failed = value.is_err();
             if send.send(value).is_err() || failed {
                 break;
@@ -303,7 +309,8 @@ fn spawn(app: &tauri::AppHandle) -> Result<(), String> {
         .position(|arg| arg == "--presentation")
         .and_then(|index| args.get(index + 1));
     let reply = runtime.call(&json!({"method":"hello", "processId":parent,
-        "executable":executable, "instance":instance(), "presentation":presentation}))?;
+        "executable":executable, "instance":instance(), "presentation":presentation,
+        "changes":true}))?;
     if let Some(generation) = reply["coordinatorGeneration"].as_str() {
         let mut previous = GENERATION.lock().map_err(|e| e.to_string())?;
         if previous.as_deref() != Some(generation) {
@@ -374,6 +381,9 @@ pub fn command(command: Value) -> Result<Value, String> {
             EPOCH.fetch_add(1, Ordering::AcqRel);
         }
     }
+    if wakes_loops(&command) {
+        crate::state_poll::changed();
+    }
     if reply["ok"] != true {
         return Err(reply["error"]
             .as_str()
@@ -381,8 +391,9 @@ pub fn command(command: Value) -> Result<Value, String> {
             .into());
     }
     if command["method"] == "state" && stalled(&reply) {
-        // The resident answers status polls from a snapshot its coordinator
-        // refreshes about once a second. One that stopped refreshing is lost.
+        // The resident answers status polls from a snapshot. It asks its
+        // coordinator for a new one before the snapshot is two seconds old,
+        // also while idle, so an old one means that the coordinator is lost.
         crate::diagnostics::record("companion.timeout");
         owner.take();
         drop(owner);
@@ -395,6 +406,21 @@ pub fn command(command: Value) -> Result<Value, String> {
         reply["state"]["updateInstallSupported"] = json!(std::env::var_os("APPIMAGE").is_some());
     }
     Ok(reply)
+}
+
+/// Whether a command can change what the paced loops show. The status loop
+/// itself repeats a startup restore, so that must not wake it again at once;
+/// the resident reports the change when one succeeds.
+fn wakes_loops(command: &Value) -> bool {
+    !matches!(
+        command["method"].as_str(),
+        Some("state" | "update_sync" | "access_startup_restore")
+    )
+}
+
+/// Whether a resident line reports a change instead of answering a command.
+fn changed(line: &Value) -> bool {
+    line["event"] == "changed"
 }
 
 /// Whether a status reply comes from a snapshot too old to show live state.
@@ -453,6 +479,21 @@ pub fn stop_from_shortcut() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_change_report_is_not_a_reply_and_an_old_snapshot_is_a_lost_resident() {
+        assert!(changed(&json!({"event":"changed"})));
+        assert!(!changed(&json!({"ok":true, "state":{"stateAgeMs":0}})));
+        assert!(!stalled(&json!({"ok":true, "state":{"stateAgeMs":1_900}})));
+        assert!(stalled(&json!({"ok":true, "state":{"stateAgeMs":30_001}})));
+    }
+    #[test]
+    fn a_repeated_startup_restore_does_not_wake_the_loop_that_sends_it() {
+        assert!(!wakes_loops(
+            &json!({"method":"access_startup_restore", "surface":"desktop"})
+        ));
+        assert!(!wakes_loops(&json!({"method":"state"})));
+        assert!(wakes_loops(&json!({"method":"surface.configure"})));
+    }
     #[test]
     fn silent_child_times_out_and_is_reaped_after_protocol_loss() {
         use std::os::fd::{AsRawFd, FromRawFd};

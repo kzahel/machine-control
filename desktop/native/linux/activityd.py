@@ -121,35 +121,100 @@ class Tracker:
         self.observed_through=time.monotonic()
 
 
+LOGIN='org.freedesktop.login1'
+
+
+def console_login(seat,fields):
+    """The active local graphical login as (uid, session, start), or refuse."""
+    session=seat[0]
+    if (not isinstance(session,str) or not re.fullmatch('[a-zA-Z0-9_.-]{1,128}',session)
+            or fields.get('Id')!=session or fields.get('Active') is not True or fields.get('Type')!='wayland'
+            or fields.get('Class')!='user' or fields.get('Remote') is not False or fields['Seat'][0]!='seat0'):
+        raise ValueError('console_unavailable')
+    uid,stamp=fields['User'][0],fields['TimestampMonotonic']
+    if type(uid) is not int or type(stamp) is not int or uid<=0 or stamp<=0:raise ValueError('console_unavailable')
+    return uid,session,stamp
+
+
+class Login:
+    """Reads logind in process. Method calls only: the service forbids
+    writable executable memory, which GLib signal callbacks may need."""
+    def __init__(self):self.bus=None
+
+    def call(self,path,method,arguments,signature):
+        from gi.repository import Gio,GLib
+        if self.bus is None or self.bus.is_closed():
+            # A private connection: losing the shared one would end the process.
+            self.bus=Gio.DBusConnection.new_for_address_sync(
+                Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM,None),
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT|Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,None,None)
+        return self.bus.call_sync(LOGIN,path,'org.freedesktop.DBus.Properties',method,
+            GLib.Variant(*arguments),GLib.VariantType(signature),Gio.DBusCallFlags.NO_AUTO_START,600,None).unpack()[0]
+
+    def read(self):
+        seat=self.call('/org/freedesktop/login1/seat/seat0','Get',('(ss)',(LOGIN+'.Seat','ActiveSession')),'(v)')
+        if not seat[0]:raise ValueError('console_unavailable')
+        return console_login(seat,self.call(seat[1],'GetAll',('(s)',(LOGIN+'.Session',)),'(a{sv})'))
+
+
 class Console:
-    def __init__(self):self.uid=None;self.binding=None;self.observed=0.0
-    async def command(self,*args):
-        process=await asyncio.create_subprocess_exec('/usr/bin/loginctl',*args,
-            stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
-        try:
-            data=await asyncio.wait_for(process.stdout.read(8193),.7)
-            await asyncio.wait_for(process.wait(),.2)
-            if process.returncode or len(data)>8192:raise ValueError('console_unavailable')
-            return data.decode().strip()
-        finally:
-            if process.returncode is None:
-                process.kill();await process.wait()
-    async def refresh(self):
-        try:
-            session=await self.command('show-seat','seat0','--property=ActiveSession','--value')
-            if not re.fullmatch('[a-zA-Z0-9_.-]{1,128}',session):raise ValueError('console_unavailable')
-            text=await self.command('show-session',session,*('--property='+name for name in
-                ('Id','User','Active','Type','Class','Remote','Seat','TimestampMonotonic')))
-            fields=dict(line.split('=',1) for line in text.splitlines())
-            if fields.get('Id')!=session or fields.get('Active')!='yes' or fields.get('Type')!='wayland' or fields.get('Class')!='user' or fields.get('Remote')!='no' or fields.get('Seat')!='seat0':
-                raise ValueError('console_unavailable')
-            uid=int(fields['User']);stamp=int(fields['TimestampMonotonic'])
-            if uid<=0 or stamp<=0:raise ValueError('console_unavailable')
-            self.uid=uid
-            self.binding=hashlib.sha256(json.dumps([session,stamp],separators=(',',':')).encode()).hexdigest()
-            self.observed=time.monotonic()
-        except (OSError,ValueError,KeyError,asyncio.TimeoutError):
-            self.uid=None;self.binding=None;self.observed=0.0
+    def __init__(self,read=None):
+        self.uid=None;self.binding=None;self.observed=0.0
+        self.read=read or Login().read;self.reading=asyncio.Lock()
+
+    async def refresh(self,maximum_age=0.0):
+        async with self.reading:
+            if self.uid is not None and time.monotonic()-self.observed<=maximum_age:return
+            started=time.monotonic()
+            try:
+                uid,session,stamp=await asyncio.get_running_loop().run_in_executor(None,self.read)
+                self.uid=uid
+                self.binding=hashlib.sha256(json.dumps([session,stamp],separators=(',',':')).encode()).hexdigest()
+                self.observed=started
+            except Exception:
+                # Every failure, including a missing GLib, is an unknown console.
+                self.uid=None;self.binding=None;self.observed=0.0
+
+
+class Observer:
+    """Sleeps until a client asks. Devices are open and the console is read
+    repeatedly only while a client keeps watching."""
+    INTERVAL=.5
+    def __init__(self,tracker,console):
+        self.tracker,self.console=tracker,console
+        self.previous=None
+        self.watched=asyncio.Event()
+
+    async def refresh(self,maximum_age=0.0):
+        await self.console.refresh(maximum_age)
+        if self.console.binding!=self.previous:
+            self.tracker.close('console_generation_changed');self.tracker.watch_until=0
+            self.previous=self.console.binding
+
+    async def sample(self,uid,watch):
+        # Every answer rests on a console read made for it or just before it.
+        await self.refresh(self.INTERVAL)
+        now=time.monotonic();tracker,console=self.tracker,self.console
+        if console.uid!=uid or now-console.observed>1.5:raise ValueError('active_console_required')
+        if watch:
+            started=now>=tracker.watch_until
+            tracker.watch_until=now+4
+            if started:tracker.reconcile(now)
+            self.watched.set()
+        if tracker.healthy:tracker.sample_boundary()
+        return dict(schema=SCHEMA,accepted=True,generation=tracker.generation,
+                    consoleBinding=console.binding,healthy=tracker.healthy and now-tracker.observed_through<=1.5,
+                    activityToken=tracker.activity,motionToken=tracker.motion,
+                    observedThroughUptime=tracker.observed_through,problem=tracker.problem)
+
+    async def run(self):
+        while True:
+            await self.watched.wait()
+            await asyncio.sleep(self.INTERVAL)
+            await self.refresh()
+            now=time.monotonic()
+            self.tracker.reconcile(now)
+            if now>=self.tracker.watch_until:self.watched.clear()
 
 
 async def main():
@@ -165,7 +230,7 @@ async def main():
             except ConnectionRefusedError:pass
             else:raise SystemExit('Activity observer already running')
         SOCKET.unlink()
-    loop=asyncio.get_running_loop();tracker=Tracker(loop);console=Console();clients=0
+    tracker=Tracker(asyncio.get_running_loop());observer=Observer(tracker,Console());clients=0
     async def sample(reader,writer):
         nonlocal clients
         if clients>=8:writer.close();return
@@ -178,14 +243,7 @@ async def main():
             request=json.loads(body)
             if not isinstance(request,dict) or set(request)!={'schema','operation','watch'} or request['schema']!=SCHEMA or request['operation']!='sample' or type(request['watch']) is not bool:
                 raise ValueError('invalid_activity_request')
-            now=time.monotonic()
-            if console.uid!=uid or now-console.observed>1.5:raise ValueError('active_console_required')
-            if request['watch']:tracker.watch_until=now+4
-            if tracker.healthy:tracker.sample_boundary()
-            value=dict(schema=SCHEMA,accepted=True,generation=tracker.generation,
-                       consoleBinding=console.binding,healthy=tracker.healthy and now-tracker.observed_through<=1.5,
-                       activityToken=tracker.activity,motionToken=tracker.motion,
-                       observedThroughUptime=tracker.observed_through,problem=tracker.problem)
+            value=await observer.sample(uid,request['watch'])
             writer.write(json.dumps(value,separators=(',',':')).encode()+b'\n')
             await asyncio.wait_for(writer.drain(),1)
         except Exception:
@@ -199,14 +257,9 @@ async def main():
             except OSError:pass
     server=await asyncio.start_unix_server(sample,path=str(SOCKET),limit=1024)
     SOCKET.chmod(0o666)
-    previous=None
     try:
-        while True:
-            await console.refresh()
-            if console.binding!=previous:
-                tracker.close('console_generation_changed');tracker.watch_until=0;previous=console.binding
-            tracker.reconcile(time.monotonic())
-            await asyncio.sleep(.5)
+        await observer.refresh()  # Load GLib before a client waits for it.
+        await observer.run()
     finally:
         server.close();await server.wait_closed();tracker.close('stopped');SOCKET.unlink(missing_ok=True)
 

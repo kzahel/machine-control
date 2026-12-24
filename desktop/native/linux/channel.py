@@ -80,8 +80,7 @@ class Channel:
     def writer(self):
         try:
             while not self.closed.is_set():
-                try:body=self.outgoing.get(timeout=.1)
-                except queue.Empty:continue
+                body=self.outgoing.get()
                 if body is None:self.close();return
                 try:
                     offset=0;deadline=time.monotonic()+3
@@ -100,6 +99,9 @@ class Channel:
     def close(self):
         if self.closed.is_set():return
         self.closed.set()
+        # Wake an idle writer. A full queue already keeps it awake.
+        try:self.outgoing.put_nowait(None)
+        except queue.Full:pass
         if self.covered is not None:self.covered.stop()
         if self.ticket:self.ticket.cancelled.set()
         try:self.client.shutdown(socket.SHUT_RDWR)
