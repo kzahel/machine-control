@@ -231,6 +231,28 @@ and the commit body rather than leaving it as a silent follow-up. Windows-first
 sequencing governs where new capability is proven first; it does not permit
 leaving a known defect in the other implementations.
 
+## Idle and power behavior
+
+Idle residents sleep. This applies to every resident, helper, tray, and
+settings process on every platform.
+
+- **Off or idle:** wake only for an OS event, an incoming request, or one timer
+  set for the next real deadline. Having access enabled is not active use.
+- **Active use:** repeated safety polling (lock, console, takeover, input-guard
+  health) starts when a control request is admitted and stops when it ends,
+  however it ends. Covered or locked use counts as active until its relock
+  finishes. Check all of these facts fresh before admitting a request;
+  never admit on a cached idle observation.
+- **OS gaps:** when an OS offers no usable event, a slow idle check is allowed
+  only with a comment stating the gap, the rate, and the stop condition.
+- Never launch a process, call the policy host, serialize full state, or redraw
+  UI from an idle timer. Read OS state in-process when an API exists. Publish
+  on change, and skip updates that change nothing.
+- Observer loss still fails closed. Do not weaken a safety check to save power;
+  move it to the event or the admission that needs it.
+- A new repeating timer or sleep loop in resident code needs a test showing
+  that it stops when idle. Retries need a delay and a bound.
+
 ## Implementation workflow
 
 The Windows runtime owns the reusable target-resident facade, provider adapter

@@ -21,6 +21,8 @@ commits with no expected follow-up do not need a trailer or registry entry.
   uncertainty, reference, lease, and lifecycle result vocabulary.
 - `provider-landscape` — common-provider versus platform-depth decisions,
   exact-window requirements, fixture design, and evidence-driven selection.
+- `resident-idle-power` — event-driven idle behavior, use-scoped safety polling,
+  and idle CPU budgets for residents, helpers, trays, and Settings.
 - `target-lifecycle-and-readiness` — logical target selection, portable
   lifecycle verbs, normalized doctor state, and authoritative testbed adapters.
 - `target-use-claims` — coordinator-neutral exclusive target-use leases,
