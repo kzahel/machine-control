@@ -50,6 +50,7 @@ target_id() {
     local target_name="${1:-$WINVM_UTM_NAME}"
     local expected_id=""
     if [[ $# -eq 0 ]]; then expected_id="$WINVM_EXPECTED_UTM_ID"; fi
+    winvm_open_closed_utm || return 1
     "$WINVM_OSASCRIPT" - "$target_name" "$expected_id" <<'APPLESCRIPT'
 on run argv
     set vmName to item 1 of argv

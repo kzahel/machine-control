@@ -21,6 +21,10 @@ even where listing is denied, so the Linux and Windows adapters now detect
 and the factory reopen UTM in the background (`open -g`, never `-j`) before
 failing with the same advice. The login-time trigger was not reproduced.
 
+Since 2026-12-24, both adapters also open a closed UTM with `open -g` before
+their first Apple Event. Otherwise that event launches UTM hidden and the next
+VM start hangs. See the [Windows notes](../../windows/docs/problems.md).
+
 ### Clipboard text could paste stale contents
 
 Status: **resolved.** On a freshly built appliance the resident pasted the

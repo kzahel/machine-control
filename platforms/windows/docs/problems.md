@@ -4,6 +4,35 @@ This is a living record of concrete gaps encountered while using WinVM
 Testbed. Keep observed behavior, effect, workaround, and a likely improvement
 direction together so later work can reproduce the problem.
 
+## Observed 2026-12-24 on UTM 4.7.5
+
+### Clean shutdown hung after Windows had stopped
+
+Status: **open; cause unknown.** Windows logged the power-off request, then
+event-log shutdown nine minutes later, but UTM still reported `started` over
+30 minutes after that. The QEMU process stayed near 580% CPU. SSH, ping and
+the guest agent did not answer. An agent then used `force-stop` without first
+asking the operator, which the Windows guide requires. The next boot was
+ready in 36 seconds, the volume was clean, and an ordinary shutdown took nine
+seconds.
+
+To tell this from slow servicing, sample disk I/O of the exact VM's QEMU
+process on the host for about a minute. Disk reads or writes mean Windows may
+still be installing updates, so keep waiting. High CPU with no disk traffic
+and no inner route, well after the shutdown timeout, matches this hang.
+Neither pattern authorizes a power cut: report it and get the operator's
+permission before `force-stop`, then check event IDs 1074 and 6006 and the
+volume dirty bit after the next boot.
+
+### A VM start hung when automation had launched UTM
+
+Status: **mitigated 2026-12-24.** An Apple Event or `utmctl` call that
+launches a closed UTM leaves its window hidden. The next VM start then throws
+an AppKit exception inside UTM and never answers. The Windows and Linux
+adapters now open a closed UTM with `open -g` before their first Apple Event.
+Opening an already hidden instance again does not repair it. That instance
+must be quit and reopened, which is safe only when no VM is running.
+
 ## Investigated 2026-11-26 after a disposable shutdown stalled
 
 The original overlay lost SSH and resident access. The retained controller

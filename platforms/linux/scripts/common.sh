@@ -288,6 +288,19 @@ linuxvm_utm_library_unloaded() {
     esac
 }
 
+# Apple Events launch a closed UTM without showing its window. UTM 4.7 then
+# throws when it starts a VM and never answers, so open it normally first.
+linuxvm_open_closed_utm() {
+    [[ "$(linuxvm_utm_automation_state)" == not_running ]] || return 0
+    /usr/bin/open -g -a UTM >/dev/null 2>&1 || return 1
+    local remaining=20
+    while (( remaining > 0 )); do
+        remaining=$((remaining - 1))
+        sleep 1
+        [[ "$(linuxvm_utm_automation_state)" != ready ]] || return 0
+    done
+}
+
 linuxvm_load_utm_library() {
     if ! linuxvm_utm_library_unloaded; then
         if [[ "$LINUXVM_UTM_AUTOMATION_STATE" == unavailable ]]; then

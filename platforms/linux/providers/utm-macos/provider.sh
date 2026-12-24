@@ -372,6 +372,7 @@ target_id() {
     local target_name="${1:-$LINUXVM_UTM_NAME}"
     local expected_id=""
     if [[ $# -eq 0 ]]; then expected_id="$LINUXVM_EXPECTED_UUID"; fi
+    linuxvm_open_closed_utm || return 1
     /usr/bin/osascript - "$target_name" "$expected_id" <<'APPLESCRIPT'
 on run argv
     set vmName to item 1 of argv
