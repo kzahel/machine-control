@@ -849,6 +849,45 @@ class ResidentTests(unittest.TestCase):
         self.assertFalse(self.owner.cadence.polling)
         self.assertLessEqual(len(self.observations), 6)
 
+    def test_a_late_browser_profile_wakes_startup_restore(self):
+        def bind_browser():
+            self.owner.browser.profiles = lambda: self.owner.policy.browser_state().get('profiles', [])
+            self.owner.browser.configure = lambda profiles, duration, enabled: self.owner.policy.call(
+                dict(method='operator.configure', scopes=['browser', 'devtools'] if enabled else [],
+                     profileIds=profiles, durationMs=duration))
+        def attach():
+            return self.owner.policy.call(dict(
+                method='browser.attach', extensionId='a' * 32,
+                hello=dict(protocolVersion=1, extensionVersion='fixture', profile=dict(
+                    protocolVersion=1, installationId='00000000-0000-4000-8000-000000000001',
+                    name='Chrome', enabled=True))))['profileId']
+        bind_browser()
+        profile = attach()
+        self.assertEqual(self.command(method='surface.configure', surface='browser', mode='automatic',
+                     lifetime='until_stopped', browserProfileIds=[profile]), [{'ok': True}])
+        self.command(method='access_startup', enabled=True)
+        self.owner.shutdown()
+        self.start()
+        bind_browser()
+        self.assertIn('browser', self.owner.grants.view['startup']['pending'])
+        # Chrome is not connected yet; the resident retries and then sleeps.
+        self.supervise(15, 'browser')
+        self.assertFalse(self.owner.cadence.polling)
+        self.observations.clear()
+        self.supervise(30, 'browser')
+        self.assertFalse(self.owner.cadence.polling)
+        self.assertIn('browser', self.owner.grants.view['startup']['pending'])
+        # Chrome connects late while the resident is idle.
+        self.assertEqual(attach(), profile)
+        observed = len(self.observations)
+        replies = self.command(method='access_startup_restore', surface='browser')
+        self.assertEqual(replies, [], 'an idle observation restores nothing')
+        self.scheduler.run(.3)
+        self.assertEqual(replies, [{'ok': True}])
+        self.assertGreater(len(self.observations), observed)
+        self.assertNotIn('browser', self.owner.grants.view['startup']['pending'])
+        self.assertEqual(self.owner.grants.view['surfaces']['browser']['mode'], 'automatic')
+
     def test_reads_do_not_count_as_use(self):
         self.sleep()
         self.command(method='state')

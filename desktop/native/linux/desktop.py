@@ -1174,9 +1174,14 @@ class Desktop:
 
     def restore_facts(self):
         """What decides whether startup access can be restored."""
+        profiles = tuple(sorted(
+            (row.get('profileId'), bool(row.get('connected')), bool(row.get('enabled')))
+            for row in self.browser.profiles() if isinstance(row, dict)
+        ))
         return (self.session_known, self.unlocked, self.locked, self.session_identity,
                 self.notice_healthy, self.journal.health['available'], self.inhibit.is_set(),
-                self.grants.updating, self.covered is not None, bool(self.locked_use.setup_process))
+                self.grants.updating, self.covered is not None, bool(self.locked_use.setup_process),
+                profiles)
 
     def run_restore(self, act):
         """The supervisor repeats a restore at each of its polls until it
