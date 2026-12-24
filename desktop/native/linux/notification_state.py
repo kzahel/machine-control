@@ -1,6 +1,8 @@
 """Native notification identity/actions only; all access policy stays in Node."""
-import uuid
 import json
+import os
+import select
+import uuid
 
 
 class Notification:
@@ -88,3 +90,36 @@ def other_announcements(requests,selected):
 def can_continue(row):
     reasons=row.get('blockingReasons',[])
     return row.get('state')=='paused' and bool(reasons) and set(reasons)<={'task_held','scheduled','physical_takeover'}
+
+
+class Heartbeat:
+    """Prove liveness repeatedly only while the resident is in use. Otherwise
+    each status answers once; process exit is reported by the kernel."""
+    def __init__(self,add,remove,beat):
+        self.add,self.remove,self.beat=add,remove,beat
+        self.timer=None
+    def status(self,polling):
+        if polling and self.timer is None:self.timer=self.add(500,self.tick)
+        elif not polling and self.timer is not None:self.remove(self.timer);self.timer=None
+        elif polling:return
+        self.beat()
+    def tick(self):
+        self.beat();return True
+
+
+def read_statuses(descriptor,stop,received):
+    """Deliver each status line until end of input, an invalid line, or a byte
+    on `stop`. Blocks without a timeout."""
+    os.set_blocking(descriptor,False);buffer=bytearray()
+    while stop not in select.select([descriptor,stop],[],[])[0]:
+        try:chunk=os.read(descriptor,8192)
+        except BlockingIOError:continue
+        if not chunk:return
+        buffer.extend(chunk)
+        while b'\n' in buffer:
+            line,_,remaining=buffer.partition(b'\n');buffer=bytearray(remaining)
+            if len(line)>65535:return
+            value=json.loads(line)
+            if not isinstance(value,dict) or value.get('schema')!='machine-control-admission/v2':return
+            received(value)
+        if len(buffer)>65535:return

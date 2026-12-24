@@ -1519,13 +1519,37 @@ class Service:
         self.stopping = threading.Event()
         self.slots = threading.BoundedSemaphore(8)
         self.threads = set()
+        self.waker = None
+
+    def stop(self):
+        """End `serve`. Safe in a signal handler."""
+        self.stopping.set()
+        if self.waker is not None:
+            with contextlib.suppress(OSError):
+                self.waker.send(b'\0')
 
     def serve(self, listener):
-        listener.settimeout(0.5)
+        listener.setblocking(False)
+        receiver, waker = socket.socketpair()
+        with receiver, waker:
+            waker.setblocking(False)
+            # A stop before this line is seen by the loop's own check.
+            self.waker = waker
+            try:
+                self.accept(listener, receiver)
+            finally:
+                self.waker = None
+        deadline = time.monotonic() + self.timing.teardown + self.timing.relock + 2
+        for thread in list(self.threads):
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+    def accept(self, listener, receiver):
         while not self.stopping.is_set():
+            if receiver in select.select([listener, receiver], [], [])[0]:
+                break
             try:
                 conn, _ = listener.accept()
-            except (socket.timeout, InterruptedError):
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
                 if self.stopping.is_set():
@@ -1539,9 +1563,6 @@ class Service:
             self.threads.add(thread)
             thread.start()
             self.threads = {item for item in self.threads if item.is_alive()}
-        deadline = time.monotonic() + self.timing.teardown + self.timing.relock + 2
-        for thread in list(self.threads):
-            thread.join(max(0.0, deadline - time.monotonic()))
 
     def slot(self, conn):
         try:
@@ -2200,7 +2221,7 @@ def serve():
     listener = bind_listener()
     service = Service(store, Sealer(), Host(), Provenance())
     for number in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(number, lambda *_: service.stopping.set())
+        signal.signal(number, lambda *_: service.stop())
     try:
         service.serve(listener)
     finally:

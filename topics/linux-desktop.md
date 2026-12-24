@@ -120,3 +120,9 @@ profiles expiring on Restart pass x64 GNOME Wayland candidate acceptance.
 [Tactical 111](../docs/tactical/111-linux-runtime-presentation.md) owns exact-byte
 qualification and open ARM64, publisher, installer/updater and physical gates.
 No publication or installed replacement occurred.
+
+**Current, development source:** an idle resident runs its safety checks every
+ten seconds and on lock, switch and resume signals. A request that arrives while
+idle waits for fresh checks. Automated tests pass; Linux measurement and live
+acceptance are open. [Tactical 174](../docs/tactical/174-linux-idle-polling.md)
+owns the details.

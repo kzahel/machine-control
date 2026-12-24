@@ -153,10 +153,9 @@ class Policy:
     def _writer(self):
         try:
             while self.alive:
-                try:
-                    frame = self.outgoing.get(timeout=.1)
-                except queue.Empty:
-                    continue
+                frame = self.outgoing.get()
+                if frame is None:
+                    return
                 offset, deadline = 0, time.monotonic() + 3
                 while offset < len(frame):
                     if not self.alive:
@@ -265,6 +264,12 @@ class Policy:
             self.closed = reason
             pending, self.pending = self.pending, {}
             self.snapshot = {}
+            # Wake an idle writer. A full queue already keeps it awake, and
+            # nothing is queued once `closed` is set.
+            try:
+                self.outgoing.put_nowait(None)
+            except queue.Full:
+                pass
         for finish, timer in pending.values():
             timer.cancel()
             finish(None, reason)

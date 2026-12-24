@@ -39,6 +39,7 @@ class LockedUse:
         self.extension_ready = False
         self.probe_pending = False
         self.probe_observed = 0.0
+        self.probe_started = 0.0  # of the last probe that answered
         self.setup_process = None
         self.cancel_setup = threading.Event()
         self.error = None
@@ -49,7 +50,7 @@ class LockedUse:
     def permission_ready(self):
         return (self.supported and self.enrolled and self.extension_ready
                 and self.owner.activity.installed and self.owner.activity.motion_supported
-                and time.monotonic() - self.probe_observed < 3)
+                and time.monotonic() - self.probe_observed < self.owner.cadence.lifetime(3))
 
     @property
     def ready(self):
@@ -58,10 +59,16 @@ class LockedUse:
     def refresh(self):
         if self.probe_pending:
             return
+        # Called by the resident's paced checks and after setup or covered use;
+        # one thread at a time, and none between idle checks.
         self.probe_pending = True
-        threading.Thread(target=self.probe, daemon=True, name="mc-locked-use-status").start()
+        threading.Thread(target=self.probe, args=(time.monotonic(),), daemon=True,
+                         name="mc-locked-use-status").start()
 
-    def probe(self):
+    def answered(self, since):
+        return not (self.enabled or self.supported) or self.probe_started >= since
+
+    def probe(self, started):
         supported = enrolled = extension_ready = False
         blocker = "gnome_covered_setup_unavailable"
         try:
@@ -106,17 +113,19 @@ class LockedUse:
         def apply():
             self.probe_pending = False
             self.probe_observed = time.monotonic()
+            self.probe_started = started
             self.supported, self.enrolled, self.extension_ready = supported, enrolled, extension_ready
             self.blocker = blocker
             if not self.owner.stopped:
                 self.owner.refresh_availability()
                 self.owner.changed()
+                self.owner.cadence.observed()
             return False
         self.owner.scheduler.post(apply)
 
     def require_settings(self):
         if (not self.owner.unlocked or self.owner.covered is not None or self.owner.grants.updating
-                or time.monotonic() - self.owner.session_observed > 2 or self.setup_process
+                or not self.owner.session_known or self.setup_process
                 or any(surface.get("mode", "off") != "off" and not surface.get("expired")
                        for surface in self.owner.grants.view.get("surfaces", {}).values())):
             raise ValueError("Unlock the console and turn access Off before changing covered access")

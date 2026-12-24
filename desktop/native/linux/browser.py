@@ -156,8 +156,9 @@ class Browser:
     def writer(self,peer):
         try:
             while not peer.closed.is_set():
-                try:data,authority,generation=peer.outgoing.get(timeout=.1)
-                except queue.Empty:continue
+                item=peer.outgoing.get()
+                if item is None:break
+                data,authority,generation=item
                 try:
                     offset=0;deadline=time.monotonic()+3
                     while offset<len(data):
@@ -177,9 +178,10 @@ class Browser:
         except (OSError,ValueError):self.owner.scheduler.post(self.disconnect,peer.client)
         finally:
             while True:
-                try:data,_,_=peer.outgoing.get_nowait()
+                try:item=peer.outgoing.get_nowait()
                 except queue.Empty:break
-                with self.lock:self.output_bytes-=len(data)
+                if item is not None:
+                    with self.lock:self.output_bytes-=len(item[0])
 
     def message(self,client,frame,completed=lambda:None):
         peer=self.peers.get(client)
@@ -218,6 +220,9 @@ class Browser:
         peer=self.peers.pop(client,None)
         if peer is None or peer.closed.is_set():return
         peer.closed.set()
+        # Wake an idle writer. A full queue already keeps it awake.
+        try:peer.outgoing.put_nowait(None)
+        except queue.Full:pass
         try:client.shutdown(socket.SHUT_RDWR)
         except OSError:pass
         if self.policy.alive and peer.attach_submitted:

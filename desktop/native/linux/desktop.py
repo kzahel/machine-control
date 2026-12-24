@@ -35,6 +35,7 @@ from gi.repository import Gio, GLib
 from operations import OBSERVE, CONTROL, BROWSER
 from work import Work, Ticket, Cancelled
 from presentation import Presentation, runtime_directory
+from cadence import Cadence
 from coordinator import Coordinator
 from one_shot import read_reply
 from journal import Journal
@@ -58,6 +59,34 @@ from locked_use import LockedUse
 from gnome_unlock import UnlockRefused
 import notice_environment
 
+# Operator commands that never wait for the checks. Reads do not count as use.
+# The others take access away or do not concern it.
+READS = frozenset({'state', 'update_sync', 'presentation.status', 'logs.query', 'logs.debug',
+                   'logs.preview', 'logs.export', 'logs.location', 'logs.diagnostic'})
+AT_ONCE = frozenset({'stop', 'stop_for_update', 'prepare_exit', 'quit', 'permission.disconnect',
+                     'presentation'})
+
+
+class ProviderEvents:
+    """The process's default GLib context, which AT-SPI delivers to and only
+    the provider thread runs."""
+    def __init__(self):
+        self.context = GLib.MainContext.default()
+
+    def wait(self):
+        self.context.iteration(True)
+
+    def pump(self):
+        # One bounded event batch keeps queued provider admission progressing.
+        for _ in range(16):
+            if not self.context.pending():
+                break
+            self.context.iteration(False)
+
+    def wake(self):
+        self.context.wakeup()
+
+
 class Desktop:
     def __init__(self, operator_pid, executable, instance="desktop", override=None):
         self.scheduler = Coordinator()
@@ -71,21 +100,22 @@ class Desktop:
         self.safety_condition = threading.Condition()
         self.safety_state = None
         self.journal = Journal()
-        def pump():
-            context = GLib.MainContext.default()
-            # One bounded event batch keeps queued provider admission progressing.
-            for _ in range(16):
-                if not context.pending():
-                    break
-                context.iteration(False)
-        self.work = Work(self.scheduler.post, linuxui.Atspi.init, pump)
+        self.work = Work(self.scheduler.post, linuxui.Atspi.init, ProviderEvents())
+        self.cadence = Cadence(self.scheduler, in_use=self.in_use, check=self.check,
+                               answered=self.checks_answered, woke=self.woke,
+                               settle=self.refresh_availability)
+        self.monitored = 0.0
+        self.clients = set()
+        self.client_lock = threading.Lock()
+        self.operator_lock = threading.Lock()
+        self.operator_changes = False
         self.stopped=False;self.channels=set();self.inhibit=threading.Event()
         self.configuration_sessions={'desktop':None,'browser':None}
         self.covered = None
         self.covered_owner = None
         self.covered_session = None
         self.notice_pending=False;self.notice_seconds=10
-        self.operator_state=None
+        self.operator_state=None;self.operator_refresh=None
         # Stops counted where they arrive, so the supervisor can tell that a
         # person stopped access even while the coordinator is busy.
         self.stops=0
@@ -102,8 +132,9 @@ class Desktop:
         self.grants.browser_while_locked = self.browser_preference.enabled
         self.locked = False
         self.session_identity = None
-        self.session_pending = False
+        self.session_pending = False;self.session_again = False
         self.session_observed = 0.0
+        self.session_started = 0.0  # of the last observation that answered
         self.updates = Updates()
         self.provider = Provider(self)
         self.last_portal_state = "off"
@@ -115,6 +146,7 @@ class Desktop:
         except (OSError,ValueError):self.journal.diagnostic('browser.setup','browser_registration_invalid')
         self.activity=Activity(self.scheduler.post,self.activity_changed)
         self.activity_status = None
+        self.activity_ready = False  # when last in use
         self.activity_setup=None;self.activity_setup_error=None
         self.locked_use = LockedUse(self)
         self.dialog = None
@@ -148,10 +180,56 @@ class Desktop:
         self.recovery_slots = threading.BoundedSemaphore(4)
         threading.Thread(target=self.accept_recovery, daemon=True).start()
         self.start_safety()
-        self.monitor()
+        desktop_session.subscribe(self.portal.bus, self.session_event)
+        self.cadence.keep_fast()
+
+    def in_use(self):
+        """Work that has not ended. A connection whose task ended is not."""
+        return bool(self.grants.view.get('requests') or self.covered is not None or self.work.active
+                    or self.locked_use.setup_process or self.activity_setup or self.portal.state == 'pending')
+
+    def check(self, fast):
+        """The checks due at this tick. Idle ticks run all of them."""
         self.poll_activity()
-        self.scheduler.timer(250, self.poll_activity)
-        self.scheduler.timer(1000, self.monitor)
+        if not fast or time.monotonic() - self.monitored >= .95:
+            self.monitor()
+
+    def checks_answered(self, since):
+        return (self.session_started >= since
+                and (not self.safety_available or self.safety_observed >= since)
+                and (not self.access_on or self.activity.answered(since))
+                and self.locked_use.answered(since))
+
+    def woke(self):
+        self.observe_session(again=True)
+        self.check(False)
+        self.operator_changed()
+
+    def session_event(self):
+        """Lock, unlock, switch or wake: look now, not at the next check."""
+        if self.cadence.polling:self.observe_session(again=True)
+        self.cadence.keep_fast()
+
+    @property
+    def access_on(self):
+        return any(row.get('mode', 'off') != 'off' and not row.get('expired')
+                   for row in self.grants.view.get('surfaces', {}).values())
+
+    @property
+    def session_known(self):
+        return (self.session_identity is not None and
+                time.monotonic() - self.session_observed <= self.cadence.lifetime(2))
+
+    @property
+    def notice_healthy(self):
+        return self.safety_available and time.monotonic() - self.safety_observed <= self.cadence.lifetime(2)
+
+    def activity_state(self):
+        """Input is not observed while idle, which is not a fault to show."""
+        value = self.activity.state(self.session_identity)
+        if self.access_on and not self.cadence.settled and value['installed'] and self.activity_ready:
+            value.update(healthy=True, problem=None)
+        return value
 
     def policy_changed(self,desktop_changed):
         if desktop_changed:self.work.cancel()
@@ -211,6 +289,8 @@ class Desktop:
         value={**value,'requests':[{**row,'caller':callers.get(row.get('intentId'),'Local process (identity unverified)'),
             'profileNames':[profiles.get(identifier,'Unavailable profile · '+identifier[-8:]) for identifier in row.get('profileIds',[])]}
             for row in value.get('requests',[])]}
+        # The notice proves liveness repeatedly only while this is set.
+        value['polling']=self.cadence.polling
         with self.safety_condition:
             self.safety_state=value;self.safety_condition.notify()
         return False
@@ -236,11 +316,9 @@ class Desktop:
 
     def poll_activity(self):
         if self.stopped or not self.policy.alive:
-            return False
-        watch = any(row.get('mode', 'off') != 'off' and not row.get('expired')
-                    for row in self.grants.view.get('surfaces', {}).values())
-        self.activity.refresh(watch, self.session_identity)
-        return True
+            return
+        # An idle sample only asks whether the observer is there.
+        self.activity.refresh(self.cadence.polling and self.access_on, self.session_identity)
 
     def activity_changed(self, generation, deliberate):
         if not self.policy.alive:
@@ -254,16 +332,21 @@ class Desktop:
             self.activity_status = status
             self.refresh_availability()
             self.changed()
+        self.cadence.observed()
 
     def refresh_availability(self):
         if not self.policy.alive:return
         state=self.grants.view
         self.grants.locked=self.locked;self.grants.session=self.session_identity
         self.grants.browser_while_locked=self.browser_preference.enabled
-        known=self.session_identity is not None and time.monotonic()-self.session_observed<=2
+        known=self.session_known
         self.grants.browser_bound=known and desktop_session.same_logon(self.configuration_sessions['browser'],self.session_identity)
-        self.grants.fact('input',known and self.activity.healthy(self.session_identity))
-        notice_health=self.safety_available and time.monotonic()-self.safety_observed<=2
+        # Input is unknown while idle and until the first checks after it.
+        settled=self.cadence.settled
+        input_ready=settled and known and self.activity.healthy(self.session_identity)
+        if settled:self.activity_ready=input_ready
+        self.grants.fact('input',input_ready)
+        notice_health=self.notice_healthy
         healthy=notice_health and self.journal.health['available'] and not self.grants.updating
         self.grants.ready=bool(self.unlocked and healthy)
         # Presentability is true before the first request; a hidden idle window
@@ -306,22 +389,33 @@ class Desktop:
         if not unlocked and self.portal.state!='off':self.portal.close()
         self.refresh_availability()
 
+    def observe_session(self,again=False):
+        """`again`: an observation already under way began too early to count."""
+        if self.stopped:return
+        if self.session_pending:
+            self.session_again=self.session_again or again;return
+        self.session_pending=True;self.session_again=False
+        started=time.monotonic()
+        def observed(unlocked,locked,identity,elsewhere=False):
+            self.session_pending=False;self.session_started=started
+            try:self.apply_session(unlocked,locked,identity,elsewhere)
+            finally:
+                if self.session_again:self.observe_session()
+                self.cadence.observed()
+        try:desktop_session.observe(self.portal.bus,observed)
+        except GLib.Error:observed(False,False,None)
+
     def monitor(self):
-        if self.stopped:return False
-        if time.monotonic()-self.session_observed>2:
+        if self.stopped:return
+        self.monitored=time.monotonic()
+        if time.monotonic()-self.session_observed>self.cadence.lifetime(2):
             self.unlocked=False;self.locked=False;self.session_identity=None
-        if not self.session_pending:
-            self.session_pending=True
-            def observed(unlocked,locked,identity,elsewhere=False):
-                self.session_pending=False;self.apply_session(unlocked,locked,identity,elsewhere)
-            try:desktop_session.observe(self.portal.bus,observed)
-            except GLib.Error:observed(False,False,None)
+        self.observe_session()
         if self.policy.alive:
             self.locked_use.refresh()
             self.refresh_availability();self.grants.refresh()
             self.refresh_cover()
         self.changed()
-        return True
 
     def desktop_state(self):
         """Common desktopState from the bound GNOME/logind observation."""
@@ -435,7 +529,7 @@ class Desktop:
     def configure_surface(self, surface, mode, duration_ms, profiles, *, restoring=False):
         if restoring and (self.inhibit.is_set() or not self.notice_capability()['available']):
             raise ValueError('Native safety controls are unavailable')
-        known = self.session_identity is not None and time.monotonic() - self.session_observed <= 2
+        known = self.session_known
         console_ready = self.unlocked or restoring and self.locked
         if mode != 'off' and (not known or not console_ready or self.grants.updating
                 or self.locked_use.setup_process or self.covered is not None or not self.journal.health['available']):
@@ -463,9 +557,10 @@ class Desktop:
             manualUntilStoppedSupported=True,pauseSupported=True,
             providerWork=dict(busy=self.work.active is not None),
             sessionObservation=dict(ageSeconds=time.monotonic()-self.session_observed,refreshing=self.session_pending),
-            safetyAvailable=self.safety_available,physicalActivity=self.activity.state(self.session_identity),
+            polling=self.cadence.polling,
+            safetyAvailable=self.safety_available,physicalActivity=self.activity_state(),
             nativeNotice=self.notice_capability(),
-            activityObserver={**self.activity.state(self.session_identity),
+            activityObserver={**self.activity_state(),
                 'setupState':'authorizing' if self.activity_setup else 'idle','setupError':self.activity_setup_error},
             permissions=dict(accessibility=self.unlocked,screenRecording=self.portal.ready),
             portal=dict(state=self.portal.state,error=self.portal.error,pointer=bool(self.portal.devices&2),keyboard=bool(self.portal.devices&1)),
@@ -476,7 +571,7 @@ class Desktop:
 
     def notice_capability(self):
         return dict(route='freedesktop_notifications_wayland_controls',requiresNotificationActions=True,
-            available=self.safety_available and time.monotonic()-self.safety_observed<=2)
+            available=self.notice_healthy)
 
     def operator(self, command):
         method = command.get("method")
@@ -659,7 +754,7 @@ class Desktop:
                 'semanticState':'ready' if self.unlocked and (self.covered is None or covered) else 'unavailable',
                 'captureState':'ready' if covered or self.portal.ready else 'unavailable',
                 'inputState':'ready' if covered or self.provider.input_ready() else 'unavailable',
-                'browser':self.browser.state(),'physicalActivity':self.activity.state(self.session_identity),
+                'browser':self.browser.state(),'physicalActivity':self.activity_state(),
                 'nativeNotice':self.notice_capability(),
                 'admissionChannel':dict(schema='machine-control-admission-channel/v2',
                     ownerBinding='live_same_user_transport',callerAssurance='unverified_same_user')}
@@ -668,7 +763,7 @@ class Desktop:
                 operations=sorted(OBSERVE|CONTROL|BROWSER|{'browser.profiles','update.check','update.status'}),
                 browser=self.browser.state(),capture=dict(route='user/linux.portal-pipewire',state=self.portal.state,scope='shared_screen'),
                 input=dict(route='user/linux.portal-notify',authorization='portal_consent',coordinateSpace='portal_shared_screen'),
-                physicalActivity=self.activity.state(self.session_identity),nativeNotice=self.notice_capability(),
+                physicalActivity=self.activity_state(),nativeNotice=self.notice_capability(),
                 protectedDesktop=False,hostInterference='none',
                 operatorProtection=dict(processTree=True,approvalPrompt='physical_input_and_gnome_shell_semantics_withheld_while_pending'))
             if covered:
@@ -790,7 +885,8 @@ class Desktop:
                     if value and value.get("method")=="stop":self.emergency_fence()
                     if value is None:
                         break
-                    def intent(value=value):
+                    stops = self.stops
+                    def intent(value=value, stops=stops):
                         method = value.get("method")
                         if method == "ready":
                             self.safety_available = True;self.safety_observed=time.monotonic()
@@ -798,10 +894,10 @@ class Desktop:
                         elif method == "alive":
                             self.notice_alive(value)
                         elif method in {"stop", "pause", "resume", "surface.pause", "surface.resume", "intent.approve", "intent.start", "intent.deny", "intent.defer", "intent.hold", "intent.postpone"}:
-                            try:
-                                self.operator(value)
-                            except ValueError:
-                                pass
+                            def act():
+                                try:self.perform(value, stops)
+                                except ValueError:pass
+                            self.run_operator(method, act)
                         elif method == "settings":
                             subprocess.Popen([self.executable, "--instance", self.instance, "--settings"],
                                              stdout=subprocess.DEVNULL, stderr=sys.stderr)
@@ -820,14 +916,14 @@ class Desktop:
 
     def notice_alive(self, value):
         now = time.monotonic()
-        previous = (self.safety_available and now - self.safety_observed <= 2,
-                    self.notice_visible)
+        previous = (self.notice_healthy, self.notice_visible)
         self.safety_observed = now
         self.safety_available = value.get('available') is True
         self.notice_visible = value.get('visible') is True
         if (self.safety_available, self.notice_visible) != previous:
             self.refresh_availability()
             self.changed()
+        self.cadence.observed()
 
     def accept_recovery(self):
         while not self.stopped:
@@ -856,14 +952,13 @@ class Desktop:
             cancelled = threading.Event()
             def run():
                 if cancelled.is_set():
-                    return False
+                    return
                 try:
                     reply.append(self.operator(request))
                 except Exception as error:
                     reply.append({"ok": False, "error": str(error)})
                 event.set()
-                return False
-            self.scheduler.post(run)
+            self.scheduler.post(lambda: self.run_operator(request["method"], run) or False)
             if event.wait(3):
                 client.sendall(encode(reply[0]))
             else:
@@ -957,6 +1052,9 @@ class Desktop:
         try:
             pid,uid,_gid=struct.unpack('3i',client.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if uid!=os.getuid():return
+            with self.client_lock:
+                if self.stopped:return
+                self.clients.add(client)
             start=process_token(pid)
             if start is None:return
             client.settimeout(3);reader=SocketFrames(client);request=read_frame(reader)
@@ -969,7 +1067,8 @@ class Desktop:
                 if not event.wait(5) or not result or result[0] is None:return
                 peer=result[0]
                 while not self.stopped and not peer.closed.is_set():
-                    if not reader.buffer and not select.select([client],[],[],.5)[0]:continue
+                    # Disconnecting or stopping shuts the socket down, which ends this wait.
+                    if not reader.buffer:select.select([client],[],[])
                     value=read_frame(reader,16*1024*1024)
                     if value is None:break
                     if not peer.inbound.acquire(timeout=1):break
@@ -981,17 +1080,21 @@ class Desktop:
                 while not self.stopped and not channel.closed.is_set():
                     if not channel.incoming.acquire(timeout=1):break
                     def delivered(value=request):
-                        try:return channel.handle(value)
-                        finally:channel.incoming.release()
+                        def serve():
+                            try:channel.handle(value)
+                            finally:channel.incoming.release()
+                        self.cadence.fresh(serve)
+                        return False
                     self.scheduler.post(delivered)
-                    while not reader.buffer and not select.select([client],[],[],.5)[0]:
-                        if channel.closed.is_set() or self.stopped:return
+                    # Closing the channel or stopping shuts the socket down.
+                    if not reader.buffer:select.select([client],[],[])
                     request=read_frame(reader)
                     if request is None:break
                 return
             result=[]
             def complete(value):result.append(value);event.set()
-            self.scheduler.post(lambda:self.handle(request,'local process',complete,caller_pid=pid) or False)
+            def serve():self.handle(request,'local process',complete,caller_pid=pid)
+            self.scheduler.post(lambda:self.cadence.fresh(serve) or False)
             deadline=time.monotonic()+55
             while not event.wait(.1):
                 if time.monotonic()>=deadline or select.select([client],[],[],0)[0]:return
@@ -1000,7 +1103,51 @@ class Desktop:
         finally:
             if channel:channel.close()
             if peer:self.scheduler.post(self.browser.disconnect,client)
+            with self.client_lock:self.clients.discard(client)
             client.close();self.slots.release()
+
+    def operator_changed(self):
+        """Wake a supervisor that asked for it; it then reads the state."""
+        if self.operator_changes:
+            try:self.write_operator(b'{"event":"changed"}\n')
+            except (OSError, ValueError):pass
+
+    def write_operator(self, frame):
+        with self.operator_lock:
+            sys.stdout.buffer.write(frame)
+            sys.stdout.buffer.flush()
+
+    def perform(self, command, stops):
+        """`stops` was read when the command arrived. A Stop never waits, so
+        it may overtake a waiting command, which must not undo it."""
+        if self.stops != stops and command.get("method") not in READS | AT_ONCE:
+            raise ValueError("Access was stopped before this command ran")
+        return self.operator(command)
+
+    def run_operator(self, method, act):
+        """Run an operator command on the coordinator, waiting for fresh
+        checks where it depends on them."""
+        if method in READS:act()
+        elif method in AT_ONCE:
+            act();self.cadence.keep_fast()
+        else:self.cadence.fresh(act)
+
+    def current_operator_state(self):
+        """The last published state. An idle coordinator publishes seldom, so
+        ask it to publish again before the answer gets old. If it does not
+        answer, the old state is returned with its true, growing age."""
+        cached = self.operator_state
+        if cached is not None and time.monotonic() - cached[0] > 1.5:
+            if self.operator_refresh is None or self.operator_refresh.is_set():
+                self.operator_refresh = done = threading.Event()
+                def refresh():
+                    try:self.publish_operator_state()
+                    finally:done.set()
+                    return False
+                self.scheduler.post(refresh)
+            self.operator_refresh.wait(.5)
+            cached = self.operator_state
+        return cached
 
     def operator_reader(self):
         while not self.stopped:
@@ -1009,22 +1156,22 @@ class Desktop:
                 if command and command.get("method")=="stop":self.emergency_fence()
                 if command is None:
                     break
-                cached = self.operator_state
+                polled = command.get("method") == "state" and command.get("fresh") is not True
+                cached = self.current_operator_state() if polled else None
                 # A reply built under an older generation is never served: the
                 # supervisor would see its generation go backwards.
-                if (command.get("method") == "state" and command.get("fresh") is not True and
-                        cached is not None and cached[2] == self.grants.generation):
+                if cached is not None and cached[2] == self.grants.generation:
                     published, prefix, _ = cached
                     age = int((time.monotonic() - published) * 1000)
-                    sys.stdout.buffer.write(prefix + b',"stateAgeMs":%d,"stops":%d}}\n' % (age, self.stops))
-                    sys.stdout.buffer.flush()
+                    self.write_operator(prefix + b',"stateAgeMs":%d,"stops":%d}}\n' % (age, self.stops))
                     continue
                 complete = threading.Event()
                 replies = []
+                stops = self.stops
 
-                def run(command=command):
+                def run(command=command, replies=replies, complete=complete, stops=stops):
                     try:
-                        reply = self.operator(command)
+                        reply = self.perform(command, stops)
                     except Exception as error:
                         reply = {"ok": False, "error": str(error)}
                     reply["coordinatorGeneration"] = self.grants.generation
@@ -1035,12 +1182,12 @@ class Desktop:
                         self.publish_operator_state()
                     replies.append(reply)
                     complete.set()
-                    return False
 
-                self.scheduler.post(run)
+                # A caller asking for fresh state gets it after fresh checks.
+                method = None if command.get("fresh") is True else command.get("method")
+                self.scheduler.post(lambda method=method, run=run: self.run_operator(method, run) or False)
                 complete.wait()
-                sys.stdout.buffer.write(encode(replies[0]))
-                sys.stdout.buffer.flush()
+                self.write_operator(encode(replies[0]))
             except (ValueError, OSError):
                 break
         self.scheduler.post(lambda: self.shutdown() or False)
@@ -1059,14 +1206,23 @@ class Desktop:
                 try:self.journal.diagnostic('resident.cleanup',name)
                 except Exception:pass
         if self.covered is not None:close('cover',self.covered.stop)
+        close('cadence',self.cadence.stop)
         close('locked-use-setup',self.locked_use.cancel_setup.set)
         close('audit',lambda:self.journal.event('resident.stop'))
-        close('work',self.work.cancel)
+        close('work',self.work.stop)
         close('access',lambda:self.grants.stop('operator_disconnected',preserve_startup=True))
         close('policy',self.policy.stop)
         close('portal',self.portal.close)
         close('browser',self.browser.close)
         for channel in list(self.channels):close('channel',channel.close)
+        close('media',self.portal.media_work.stop)
+        def clients():
+            # A reader that blocked before its channel or peer was recorded.
+            with self.client_lock:
+                for client in self.clients:
+                    try:client.shutdown(socket.SHUT_RDWR)
+                    except OSError:pass
+        close('clients',clients)
         close('activity',self.activity.close)
         close('listener',self.socket.close)
         close('endpoint',lambda:self.endpoint.unlink(missing_ok=True))
@@ -1103,8 +1259,9 @@ def main():
         desktop.scheduler.signal(sig, lambda: desktop.shutdown() or False)
     threading.Thread(target=desktop.accept, daemon=True).start()
     threading.Thread(target=desktop.operator_reader, daemon=True).start()
-    sys.stdout.buffer.write(encode({"ok": True}))
-    sys.stdout.buffer.flush()
+    desktop.write_operator(encode({"ok": True}))
+    # Only for a supervisor that asked: others expect one line per command.
+    desktop.operator_changes = hello.get("changes") is True
     try:
         desktop.loop.run()
     finally:
