@@ -1,5 +1,9 @@
 # Implementation Tacticals
 
+- [172 — macOS idle polling](172-macos-idle-polling.md)
+  slows the existing safety checks while nothing uses the Mac; Windows and
+  Linux follow.
+
 - [171 — Keep Settings usable when access policy is unavailable](171-policy-unavailable-settings.md)
   records the 0.7.6 blank window, fail-closed UI repair and bounded policy
   diagnostics; packaged fault acceptance remains open.

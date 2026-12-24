@@ -125,17 +125,24 @@ export class PolicyHost {
 
   close(): void {
     if (this.#closed) return;
-    // Revoke before native cleanup. EOF never restores or serializes consent.
-    this.#consume(this.core.stop());
-    this.access.stop();
-    this.#accessOwners.clear();
-    this.#approval = undefined;
-    this.#synchronize();
-    this.#cdp?.close();
+    // First, so that streams closed below ask nothing more of the parent. It
+    // records their unfinished commands as unknown when this process ends.
     this.#closed = true;
-    for (const resolve of this.#nativeWaiters.values()) resolve(false);
-    this.#nativeWaiters.clear();
-    this.#providers.clear();
+    // Revoke before native cleanup. EOF never restores or serializes consent.
+    try {
+      this.#consume(this.core.stop());
+      this.access.stop();
+      this.#accessOwners.clear();
+      this.#approval = undefined;
+      this.#synchronize();
+    } finally {
+      // Sending the revocation throws once the parent is gone. The endpoint
+      // listener must still close, or it keeps this process alive forever.
+      try { this.#cdp?.close(); } catch { /* The waiters below still end. */ }
+      for (const resolve of this.#nativeWaiters.values()) resolve(false);
+      this.#nativeWaiters.clear();
+      this.#providers.clear();
+    }
   }
 
   #provider(value: unknown): ExtensionProvider {
@@ -682,14 +689,22 @@ export class PolicyHost {
         clearTimeout(timer);
         resolve(accepted);
       });
-      this.#send({
-        type: "native.check",
-        nativeId,
-        phase,
-        authorityId,
-        auditId,
-        ...(delivery ? { delivery } : {}),
-      });
+      try {
+        this.#send({
+          type: "native.check",
+          nativeId,
+          phase,
+          authorityId,
+          auditId,
+          ...(delivery ? { delivery } : {}),
+        });
+      } catch {
+        // A parent that cannot be asked has not allowed anything. Callers do
+        // not all wait for this result, so it must not become a rejection.
+        this.#nativeWaiters.delete(nativeId);
+        clearTimeout(timer);
+        resolve(false);
+      }
     });
   }
 

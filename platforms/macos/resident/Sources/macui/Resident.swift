@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
 import SystemConfiguration
 
 // Public libSystem notify.h functions are not exposed by Swift's Darwin module.
@@ -10,6 +11,11 @@ import SystemConfiguration
 func mcNotifyRegister(_ name: UnsafePointer<CChar>, _ token: UnsafeMutablePointer<Int32>) -> UInt32
 @_silgen_name("notify_check")
 func mcNotifyCheck(_ token: Int32, _ changed: UnsafeMutablePointer<Int32>) -> UInt32
+@_silgen_name("notify_register_dispatch")
+func mcNotifyDispatch(_ name: UnsafePointer<CChar>, _ token: UnsafeMutablePointer<Int32>,
+                      _ queue: DispatchQueue, _ handler: @escaping @convention(block) (Int32) -> Void) -> UInt32
+@_silgen_name("notify_cancel")
+func mcNotifyCancel(_ token: Int32) -> UInt32
 
 enum MacUIError: Error, CustomStringConvertible {
     case usage(String)
@@ -421,84 +427,39 @@ struct AuthorizationLease {
     var used: Bool
 }
 
-// Shared native observer also used by the privileged mechanism and doctor.
-// This runs during idle polling as well as requests. Own an autorelease pool
-// here: Foundation's autoreleased pipe read handles otherwise survive the
-// server's request-only pool and consume one descriptor on every idle poll.
-func nativeSessionObservation(probeURL: URL? = nil,
-                              timeout: TimeInterval = 2,
-                              cancelled: () -> Bool = { false }) -> [String: Any] {
+/// The console facts, from the two I/O Registry properties that the root helper
+/// reads (`sessionState()` in unlock/Session.h; keep the rules identical).
+/// Read in process: this runs on every poll, and launching a probe for each one
+/// cost as much CPU as the rest of the resident. Never cache a good state here.
+func nativeSessionObservation() -> [String: Any] {
     autoreleasepool {
-        func unavailable(_ reason: String, code: Int? = nil) -> [String: Any] {
-            var result: [String: Any] = ["desktopState": "unknown", "probeFailure": reason]
-            if let code { result["probeErrorCode"] = code }
-            return result
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return ["desktopState":"unknown", "probeFailure":"read_failed"] }
+        defer { IOObjectRelease(root) }
+        func property(_ name: String) -> Any? {
+            IORegistryEntryCreateCFProperty(root, name as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
         }
-        let probe = probeURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Resources/mc-session-probe")
-        if cancelled() { return unavailable("cancelled") }
-        let process = Process()
-        let pipe = Pipe()
-        // A private handle permits explicit close without relying on the
-        // lifetime of Foundation's autoreleased nullDevice object.
-        guard let errors = FileHandle(forWritingAtPath: "/dev/null") else {
-            return unavailable("stderr_unavailable", code: Int(errno))
-        }
-        defer {
-            try? pipe.fileHandleForReading.close()
-            try? pipe.fileHandleForWriting.close()
-            try? errors.close()
-        }
-        process.executableURL = probe
-        process.standardOutput = pipe
-        process.standardError = errors
-        do { try process.run() }
-        catch { return unavailable("launch_failed", code: (error as NSError).code) }
-        // The known probe has no descendants. Always reap it, including on
-        // timeout/cancellation/output refusal. Never cache the last good state.
-        defer {
-            if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
-        }
-        try? pipe.fileHandleForWriting.close()
-        let fd = pipe.fileHandleForReading.fileDescriptor
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        var data = Data()
-        var eof = false
-        while !eof || process.isRunning {
-            if cancelled() { return unavailable("cancelled") }
-            if ProcessInfo.processInfo.systemUptime >= deadline {
-                return unavailable("timeout")
-            }
-            if eof { usleep(1_000); continue }
-            var pending = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pending, 1, 10)
-            if ready < 0 {
-                if errno == EINTR { continue }
-                return unavailable("read_failed", code: Int(errno))
-            }
-            if ready == 0 { continue }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            let count = Darwin.read(fd, &buffer, buffer.count)
-            if count < 0 {
-                if errno == EINTR { continue }
-                return unavailable("read_failed", code: Int(errno))
-            }
-            if count == 0 { eof = true; continue }
-            data.append(buffer, count: count)
-            if data.count > 16_384 { return unavailable("output_limit") }
-        }
-        guard process.terminationStatus == 0 else {
-            return unavailable("nonzero_exit", code: Int(process.terminationStatus))
-        }
-        guard let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let state = result["desktopState"] as? String,
-              ["unlocked", "locked", "no_session", "unknown"].contains(state) else {
-            return unavailable("invalid_response")
-        }
-        return result
+        return consoleSessionState(locked:property("IOConsoleLocked"), users:property("IOConsoleUsers"))
     }
+}
+
+func consoleSessionState(locked: Any?, users: Any?) -> [String: Any] {
+    let unknown: [String: Any] = ["desktopState":"unknown"]
+    guard let locked = locked as? NSNumber, let users = users as? [Any] else { return unknown }
+    var active: [[String: Any]] = []
+    for user in users {
+        guard let session = user as? [String: Any] else { return unknown }
+        if (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue == true,
+           (session["kCGSessionLoginDoneKey"] as? NSNumber)?.boolValue == true { active.append(session) }
+    }
+    if active.isEmpty { return ["desktopState":"no_session"] }
+    guard active.count == 1, let uuid = active[0]["CGSSessionUniqueSessionUUID"] as? String,
+          let uid = active[0]["kCGSSessionUserIDKey"] as? NSNumber, uid.uint32Value != 0 else { return unknown }
+    var boot = timeval(), length = MemoryLayout<timeval>.size
+    var name = [CTL_KERN, KERN_BOOTTIME]
+    guard sysctl(&name, 2, &boot, &length, nil, 0) == 0 else { return unknown }
+    return ["desktopState":locked.boolValue ? "locked" : "unlocked", "locked":locked,
+            "uuid":uuid, "uid":uid, "boot":NSNumber(value:Int64(boot.tv_sec))]
 }
 
 // Pure projection: permission/preflight evidence is not an observed UI effect.
@@ -545,7 +506,7 @@ final class ResidentService {
     var referencesInvalidated: (() -> Void)?
 
     lazy var sessionObservation = BackgroundObservation<[String:Any]>(
-        label:"machine-control.session-observation", interval:0, timeout:2.5, lifetime:1,
+        label:"machine-control.session-observation", interval:0, timeout:2.5, lifetime:1, inline:true,
         unknown:{ ["desktopState":"unknown", "probeFailure":"observation_unavailable"] },
         read:{ nativeSessionObservation() })
     lazy var helperObservation = BackgroundObservation<[String:Any]>(

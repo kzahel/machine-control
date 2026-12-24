@@ -34,9 +34,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
         statusItem.button?.toolTip = "Machine Control"
         hotKey = StopShortcut { [weak self] in self?.stopFromHotKey() }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.updateIcon()
-        }
         updateIcon()
     }
 
@@ -62,6 +59,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         let image = NSImage(systemSymbolName:symbol, accessibilityDescription:"Machine Control — " + label)
         image?.isTemplate = true
         button.image = image; button.title = " " + label; button.toolTip = "Machine Control — " + label
+        // Changes also call this. Redraw each second only while a task shows.
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval:requests.isEmpty ? 10 : 1, repeats:false) { [weak self] _ in
+            self?.updateIcon()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

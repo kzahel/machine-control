@@ -324,16 +324,11 @@ fixtures do not authorize use of the controller desktop. See
 
 ## Resident resource reliability
 
-`session-probe-resources.py` compiles the production session observer with a
-synthetic probe and a 128-FD limit. It needs no UI consent and never queries a
-desktop. Always-on Swift preconditions check repeated completion, launch and
-parse errors, bounded output, timeout, cancellation, recovery, FD counts, and
-child reaping. `--idle-only --source FILE` accepts the old no-argument observer
-for a before/after reproduction; `--caller-pool` isolates the missing pool.
-The opt-in `--spawn-boundary` diagnostic retains at most 12,000 pipe readers
-in an isolated process and checks the actual Darwin spawn boundary separately
-from configured FD limits. It requires already sufficient limits and is not
-part of the ordinary native check suite.
+`session-probe-resources.py` compiles the resident's in-process console read and
+the bundled `mc-session-probe`. It reads session state only. It checks that
+repeated reads keep no descriptor or Mach port and start no process, and that
+both report the same state. `IdlePollingTests` covers the state rules and the
+switch between fast and idle checks.
 `maintenance-projection.py` checks the actual audit's consent/readiness
 projection. Both run in the native static suite.
 
@@ -349,12 +344,10 @@ framework queues or claim that sampled RSS is a strict memory bound.
 
 `resident-recovery.py --evidence-dir PRIVATE_DIRECTORY` runs on the controller
 under the same claimed task. It refuses an inherited fixture, owns its setup
-and removal, tests common capture/artifact round trips, temporarily removes
-execute permission from the deployed session probe with `finally` restoration,
-and verifies unknown-state refusal while an independent probe sees unlocked.
-It then uses supported resident stop, maintenance audit/repair, and fresh AX
-effects to check recovery and stale references. This is a deliberate fault
-injection for a dedicated test appliance, not a personal-workstation command.
+and removal, and tests common capture/artifact round trips. It then uses
+supported resident stop, maintenance audit/repair, and fresh AX effects to
+check recovery and stale references. It is for a dedicated test appliance, not
+a personal workstation.
 The caller owns initial power-state restoration and claim release.
 
 [Tactical 047](../../docs/tactical/047-macos-resident-resource-reliability.md)

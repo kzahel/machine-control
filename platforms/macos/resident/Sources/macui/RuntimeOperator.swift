@@ -75,11 +75,14 @@ extension ResidentRuntime {
                     throw MacUIError.action("control_generation_changed")
                 }
                 try self.server.broker.resume(surface:resumeDesktop ? "desktop" : "all")
+                // The pause clears once the helper status is read again.
+                self.server.keepFast()
             }, completion:completion)
     }
     /// Status poll projection; admission reads come from the cached view.
     private func operatorState(_ server: ResidentServer) -> [String: Any] {
         let setup = currentSetupState(browserConnected: server.browser.connected, probeScreen: false)
+        let admission = server.admissionPresentation
         var state: [String: Any] = ["deployment": server.broker.statusJSON,
             "accessChoices":NSNull(),
             "permissions": ["accessibility": setup.accessibility, "screenRecording": setup.screen == .allowed],
@@ -88,8 +91,8 @@ extension ResidentRuntime {
             "stopShortcutAvailable": stopShortcutAvailable(),
             "manualUntilStoppedSupported": true,
             "pauseSupported": true,
-            "admission": server.admissionPresentation,
-            "accessPolicy":server.admissionPresentation,
+            "admission": admission,
+            "accessPolicy":admission,
             "controlPolicy": ["supported":true, "mode":"announce", "noticeSeconds":server.noticeSeconds],
             "physicalActivity": server.activity.status,
             "observations": ["session":server.service.sessionObservation.metadata,
@@ -98,6 +101,7 @@ extension ResidentRuntime {
             "callerVerification": server.callerGate.operatorStatus,
             "browserWhileLocked": server.browserWhileLockedStatus,
             "presentation":presentationJSON, "nativeApproval":true, "stops": server.broker.stops,
+            "polling": server.polling,
             "socket": server.socketPath, "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "development"]
         if let pending = approver.request {
             state["pending"] = ["id": pending.id, "reason": pending.reason, "caller": pending.caller.summary,
@@ -115,6 +119,7 @@ extension ResidentRuntime {
                     throw MacUIError.action("Resident is unavailable")
                 }
                 let server = self.server
+                if !["state", "update_sync"].contains(method) { server.keepFast() }
                 switch method {
                 case "update_sync":
                     guard let state = command["state"] as? [String: Any] else {

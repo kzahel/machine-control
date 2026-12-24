@@ -157,7 +157,7 @@ final class MacLockedUsePermission: LockedUsePermissionManaging {
         return approvalObservation.value
     }
     private lazy var approvalObservation = BackgroundObservation<String>(
-        label:"machine-control.helper-approval", unknown:{ "unknown" }, read:{ [daemon] in
+        label:"machine-control.helper-approval", lifetime:ResidentServer.idleLifetime, unknown:{ "unknown" }, read:{ [daemon] in
         switch daemon.status {
         case .enabled: return "granted"
         case .requiresApproval: return "requires_approval"

@@ -48,7 +48,7 @@ static ino_t consoleLockInode;
 #define PAUSE_PATH STATE_DIR "/locked-use-paused.plist"
 #define FAULT_PATH STATE_DIR "/locked-use-faults.plist"
 
-static void stopSignal(int value) { (void)value; stopping = 1; }
+static void stopSignal(int value) { (void)value; stopping = 1; wakeFromSignal(); }
 static BOOL sameSession(NSDictionary *a, NSDictionary *b) { return sameConsoleIdentity(a, b); }
 
 static NSDictionary *readPlist(NSString *path) {
@@ -577,6 +577,9 @@ static BOOL handle(int fd) {
     if (covered) { coveredFD = fd; requestRelock(@"owner_disconnected"); return YES; }
     return NO;
 }
+static int loopTimeout(BOOL notified) {
+    return brokerPollMilliseconds(coveredState != nil, relocking, consoleLockPID > 1, stopping, notified);
+}
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "--lock-console")) return runConsoleLock(argc, argv);
@@ -602,6 +605,7 @@ int main(int argc, char **argv) {
         int lock = open(STATE_DIR "/broker.lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
         if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) return 4;
         signal(SIGPIPE, SIG_IGN);
+        openStopPipe();
         signal(SIGTERM, stopSignal); signal(SIGINT, stopSignal);
         unlink(GRANT_PATH);
         epoch = NSUUID.UUID.UUIDString;
@@ -618,12 +622,13 @@ int main(int argc, char **argv) {
         strlcpy(address.sun_path, SOCKET_PATH, sizeof(address.sun_path));
         unlink(SOCKET_PATH);
         if (bind(server, (struct sockaddr *)&address, sizeof(address)) || chmod(SOCKET_PATH, 0666) || listen(server, 8)) return 6;
+        ConsoleEvents console;
+        startConsoleEvents(&console, "com.apple.screenIsLocked", "com.apple.screenIsUnlocked");
         while (YES) { @autoreleasepool {
             tickCovered();
-            if (stopping && !coveredState) { stopConsoleLockChild(); break; }
+            if (stopping && !coveredState) { stopConsoleLockChild(); stopConsoleEvents(&console); break; }
             observe();
-            struct pollfd p = {server, POLLIN, 0};
-            if (poll(&p, 1, 100) <= 0) continue;
+            if (!brokerWait(server, &console, loopTimeout(console.fd >= 0 && stopPipe[0] >= 0))) continue;
             int fd = accept(server, NULL, NULL);
             if (fd < 0) continue;
             struct timeval timeout = {2, 0};

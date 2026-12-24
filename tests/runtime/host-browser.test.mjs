@@ -10,8 +10,9 @@ const WebSocket = createRequire(new URL("../../runtime/package.json", import.met
 async function endpointFixture(t, nativeCheck = () => true) {
   const replies = new Map();
   const beginnings = [];
-  let sequence = 0;
+  let sequence = 0, parentGone = false;
   const host = new PolicyHost(message => {
+    if (parentGone) throw new Error("native_output_unavailable");
     if (message.type === "reply") {
       const { resolve, reject } = replies.get(message.id);
       replies.delete(message.id);
@@ -74,7 +75,7 @@ async function endpointFixture(t, nativeCheck = () => true) {
       close: () => call("access.close", { owner }),
     };
   }
-  return { openOwner, otherProfile: profiles[1], beginnings };
+  return { openOwner, otherProfile: profiles[1], beginnings, host, loseParent: () => { parentGone = true; } };
 }
 
 test("released owners free endpoint capacity while another profile keeps its stream", { timeout: 5_000 }, async t => {
@@ -399,3 +400,25 @@ test(
     }
   },
 );
+
+test("closing a stream after the parent is gone rejects nothing", { timeout: 5_000 }, async t => {
+  // The parent leaves the begin check of one stream unanswered.
+  let hold = false;
+  const { openOwner, host, loseParent } = await endpointFixture(t, () => hold ? new Promise(() => {}) : true);
+  const { data } = await (await openOwner("owner")).endpoint();
+  const live = new WebSocket(data.browserEndpoint);
+  await once(live, "open");
+  hold = true;
+  const waiting = new WebSocket(data.browserEndpoint);
+  const refused = once(waiting, "error"), closed = once(live, "close");
+  live.send(JSON.stringify({ id: 1, method: "Page.enable" }));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const rejections = [], record = reason => rejections.push(reason);
+  process.on("unhandledRejection", record);
+  t.after(() => process.off("unhandledRejection", record));
+  loseParent();
+  assert.throws(() => host.close(), /native_output_unavailable/);
+  await Promise.all([refused, closed]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(rejections, []);
+});

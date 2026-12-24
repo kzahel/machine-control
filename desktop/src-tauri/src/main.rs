@@ -18,6 +18,7 @@ mod mac_instance;
 mod native_queue;
 mod recovery;
 mod restart;
+mod state_poll;
 mod update_resume;
 mod updates;
 #[cfg(target_os = "windows")]
@@ -28,6 +29,7 @@ mod windows_cli;
 #[cfg(target_os = "macos")]
 extern "C" {
     fn mc_desktop_mode(input: *const libc::c_char) -> i32;
+    fn mc_desktop_on_change(callback: extern "C" fn());
     fn mc_desktop_start(path: *const libc::c_char) -> *mut libc::c_char;
     fn mc_desktop_command(input: *const libc::c_char) -> *mut libc::c_char;
     fn mc_desktop_command_async(
@@ -472,6 +474,8 @@ fn show_settings(app: &tauri::AppHandle, page: Option<&str>) -> Result<(), Strin
             .build()
             .map_err(|error| error.to_string())?
     };
+    // Only now: the loops look whether this window exists.
+    state_poll::changed();
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     if let Some(page) = page {
@@ -649,6 +653,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             {
                 let path = CString::new(socket.clone())?;
+                unsafe { mc_desktop_on_change(state_poll::resident_changed) };
                 let start = decode(unsafe { mc_desktop_start(path.as_ptr()) })
                     .map_err(std::io::Error::other)?;
                 if start["ok"] != true {
@@ -699,8 +704,13 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let mut previous_pending = String::new();
+                let mut pace = state_poll::Pace::default();
+                let mut fast = true;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    pace.report(fast);
+                    pace.wait(fast);
+                    // Any poll that ends early is retried after a second.
+                    fast = true;
                     let ticket = recovery::ticket();
                     let (send, receive) = std::sync::mpsc::channel();
                     if schedule_native(&handle, move || {
@@ -758,6 +768,10 @@ fn main() {
                     let show = !pending.is_empty() && pending != previous_pending;
                     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                     let has_pending = !pending.is_empty();
+                    fast = state_poll::needs_fast(
+                        &value["state"],
+                        handle.get_webview_window("main").is_some(),
+                    );
                     previous_pending = pending;
                     let ui = handle.clone();
                     let _ = handle.run_on_main_thread(move || {
@@ -895,6 +909,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == "main" {
+                state_poll::changed();
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 if window.label() == "main" {

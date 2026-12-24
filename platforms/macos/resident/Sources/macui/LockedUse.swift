@@ -220,9 +220,9 @@ final class LockedUseSafety {
         return true
     }
     static func physical(sourcePID: Int64) -> Bool { sourcePID <= 0 }
-    static func deliberate(_ type: CGEventType) -> Bool {
-        [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type)
-    }
+    static let deliberateTypes: [CGEventType] =
+        [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+    static func deliberate(_ type: CGEventType) -> Bool { deliberateTypes.contains(type) }
 }
 
 private func lockedUseEventTap(_ proxy: CGEventTapProxy, _ type: CGEventType,
@@ -245,16 +245,50 @@ private func lockedUseEventTap(_ proxy: CGEventTapProxy, _ type: CGEventType,
     return Unmanaged.passUnretained(event)
 }
 
-final class PhysicalInputGuard {
+final class PhysicalInputGuard: PhysicalInputTap {
+    enum Mode {
+        /// Covered use: sees every event first, and can swallow it.
+        case blocking
+        /// Ordinary use: sees deliberate input only, and always passes it on.
+        case observing
+
+        /// Both modes see an event before macOS delivers it, so a takeover is
+        /// recorded before its effect. A listen-only tap would not, and would
+        /// need Input Monitoring, which Setup does not ask for.
+        static let options = CGEventTapOptions.defaultTap
+        var types: [CGEventType] {
+            guard self == .blocking else { return LockedUseSafety.deliberateTypes }
+            return [.keyDown, .keyUp, .flagsChanged, .mouseMoved,
+                .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
+                .otherMouseDragged, .scrollWheel]
+        }
+        var mask: CGEventMask { types.reduce(0) { $0 | (CGEventMask(1) << $1.rawValue) } }
+    }
+    /// The system calls behind a tap. Tests replace them, so that they never
+    /// hook a person's real input.
+    struct Calls {
+        var create: (PhysicalInputGuard) -> CFMachPort? = { target in
+            CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
+                options: Mode.options, eventsOfInterest: target.mode.mask, callback: lockedUseEventTap,
+                userInfo: Unmanaged.passUnretained(target).toOpaque())
+        }
+        var enable: (CFMachPort, Bool) -> Void = { CGEvent.tapEnable(tap: $0, enable: $1) }
+        var isEnabled: (CFMachPort) -> Bool = { CGEvent.tapIsEnabled(tap: $0) }
+    }
     let safety: LockedUseSafety
+    let mode: Mode
+    private let calls: Calls
     var activity: (() -> Void)?
     var session: [String:Any]?
-    private var thread: Thread?
+    private let stateLock = NSLock()
     private var runLoop: CFRunLoop?
     private var tap: CFMachPort?
-    private let stateLock = NSLock()
+    private var stopped = false
 
-    init(safety: LockedUseSafety) { self.safety = safety }
+    init(safety: LockedUseSafety, mode: Mode = .blocking, calls: Calls = Calls()) {
+        self.safety = safety; self.mode = mode; self.calls = calls
+    }
     func interrupt(_ reason: String) {
         if safety.interrupt(reason) {
             // Never run an OS probe on the event-tap callback: a blocked
@@ -264,44 +298,66 @@ final class PhysicalInputGuard {
             }
         }
     }
+    /// Covered use must not continue before its tap works, so this waits.
     func start() throws {
         let ready = DispatchSemaphore(value: 0)
-        let worker = Thread { [self] in
-            let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved,
-                .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-                .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
-                .otherMouseDragged, .scrollWheel]
-            let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
-            let port = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
-                options: .defaultTap, eventsOfInterest: mask, callback: lockedUseEventTap,
-                userInfo: Unmanaged.passUnretained(self).toOpaque())
-            stateLock.lock(); tap = port; runLoop = CFRunLoopGetCurrent(); stateLock.unlock()
-            guard let port, let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
-                ready.signal(); return
-            }
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
-            ready.signal()
-            CFRunLoopRun()
-            CGEvent.tapEnable(tap: port, enable: false)
-            CFMachPortInvalidate(port)
-            stateLock.lock(); tap = nil; runLoop = nil; stateLock.unlock()
-        }
-        worker.name = "Machine Control physical-presence guard"
-        thread = worker; worker.start()
+        begin { ready.signal() }
         guard ready.wait(timeout: .now() + 2) == .success, healthy else {
             stop(); throw MacUIError.permission("locked_use_input_guard_unavailable")
         }
     }
-    var healthy: Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        return tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+    /// Starts without waiting. `finished` runs once on the tap's own thread,
+    /// whether or not it started; `healthy` then says which.
+    func begin(_ finished: @escaping () -> Void) {
+        // The thread owns this object until its run loop ends.
+        let worker = Thread { [self] in run(finished) }
+        worker.name = "Machine Control physical-presence guard"
+        worker.start()
     }
+    private func run(_ finished: () -> Void) {
+        let loop = CFRunLoopGetCurrent()!
+        guard locked({ if !stopped { runLoop = loop }; return !stopped }) else { finished(); return }
+        let port = calls.create(self)
+        let source = port.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
+        // `stop` may have come while the system created the tap.
+        let running = locked { () -> Bool in
+            guard !stopped, let port, let source else { return false }
+            CFRunLoopAddSource(loop, source, .commonModes)
+            calls.enable(port, true)
+            tap = port
+            return true
+        }
+        finished()
+        if running {
+            // Stopping a run loop that is not running yet has no effect. This
+            // block runs inside it, so an earlier `stop` still ends it.
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { [self] in
+                if locked({ stopped }) { CFRunLoopStop(loop) }
+            }
+            CFRunLoopWakeUp(loop)
+            CFRunLoopRun()
+        }
+        locked { retireTap(); runLoop = nil }
+        if let port { CFMachPortInvalidate(port) }
+    }
+    var healthy: Bool { locked { tap.map(calls.isEnabled) ?? false } }
+    /// Final: a stopped guard never starts again.
     func stop() {
-        stateLock.lock(); let loop = runLoop; stateLock.unlock()
-        if let loop { CFRunLoopStop(loop); CFRunLoopWakeUp(loop) }
-        thread = nil
+        locked {
+            stopped = true
+            retireTap()
+            if let runLoop { CFRunLoopStop(runLoop); CFRunLoopWakeUp(runLoop) }
+        }
     }
+    /// Call with the lock held.
+    private func retireTap() {
+        guard let port = tap else { return }
+        tap = nil
+        calls.enable(port, false)
+        CFMachPortInvalidate(port)
+    }
+    @discardableResult
+    private func locked<T>(_ body: () -> T) -> T { stateLock.lock(); defer { stateLock.unlock() }; return body() }
 }
 
 private final class LockedUseCover: NSPanel {

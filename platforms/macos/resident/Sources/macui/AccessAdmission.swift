@@ -21,9 +21,11 @@ final class AccessAdmission {
     private var sessions: [String: String] = [:]
     private var readiness: [String: (Bool, Bool)] = [:]
     private var pauses: [String: [String: Double?]] = [:]
-    private var inputReady = false
+    private(set) var inputReady = false
     private var refreshing = false
     private var desktopFingerprint: Data?
+    /// Whether the last policy reply listed a task that has not ended.
+    private(set) var hasRequests = false
     private(set) var revision = 0
     private(set) var availabilityRevision = 0
     // Operator status presentation reads the last full projection and never
@@ -75,6 +77,7 @@ final class AccessAdmission {
     }
     func invalidate() {
         invoke = nil; request = nil; cachedStatus = nil; polling = false; binding += 1
+        hasRequests = false
         let ended = sessions; sessions.removeAll()
         for (id, session) in ended {
             if let requirement = requirements[id], requirement.surfaces.contains("desktop") {
@@ -138,6 +141,7 @@ final class AccessAdmission {
             }
         }
         if let requests = result["requests"] as? [[String: Any]] {
+            hasRequests = !requests.isEmpty
             let live = Set(requests.compactMap { $0["intentId"] as? String })
             for id in Array(sessions.keys) where !live.contains(id) {
                 // Status omits terminal intents. Its synchronous reply can

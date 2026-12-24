@@ -51,7 +51,7 @@ final class ResidentRuntime {
         self.presentationOverride = presentationOverride
         let saved = store.load()
         presentation = PresentationPreference(profile:presentationOverride ?? saved.profile, diagnostic:saved.diagnostic)
-        presentationObservation = BackgroundObservation(label:"machine-control.presentation", interval:1, timeout:1, lifetime:3,
+        presentationObservation = BackgroundObservation(label:"machine-control.presentation", interval:1, timeout:1, lifetime:ResidentServer.idleLifetime,
             unknown:{ PresentationPreference(profile:.personal, diagnostic:"presentation_observation_unavailable") }, read:{ store.load() })
         let broker = GrantBroker(policy:policy)
         broker.journal = journal
@@ -93,7 +93,8 @@ final class ResidentRuntime {
         server.notice = AdmissionNotice(server:server)
         server.activity.enable()
         let timer = DispatchSource.makeTimerSource(queue:.main)
-        timer.schedule(deadline:.now() + 1, repeating:.seconds(1))
+        // Only notices a hand-edited file; the app's own changes apply at once.
+        timer.schedule(deadline:.now() + 1, repeating:.seconds(10), leeway:.seconds(1))
         timer.setEventHandler { [weak self] in self?.refreshPresentation() }
         presentationTimer = timer; timer.resume()
         running = true

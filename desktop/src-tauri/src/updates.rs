@@ -115,6 +115,7 @@ pub fn check(app: &tauri::AppHandle, reason: &str) -> Result<Value, String> {
         return Err("Invalid check reason".into());
     }
     if state().begin_check(reason) {
+        crate::state_poll::changed();
         let app = app.clone();
         let reason = reason.to_owned();
         tauri::async_runtime::spawn(async move {
@@ -139,6 +140,7 @@ pub fn check(app: &tauri::AppHandle, reason: &str) -> Result<Value, String> {
             });
             state().finish_check(result, now());
             let _ = app.emit("update-state", status());
+            crate::state_poll::changed();
         });
     }
     Ok(status())
@@ -203,6 +205,7 @@ pub fn start(app: &tauri::AppHandle, menu: MenuItem<tauri::Wry>) {
     std::thread::spawn(move || {
         let mut schedule = Schedule::new(now());
         let mut previous = Value::Null;
+        let mut pace = crate::state_poll::Pace::default();
         loop {
             let snapshot = status();
             let (send, receive) = std::sync::mpsc::channel();
@@ -233,7 +236,8 @@ pub fn start(app: &tauri::AppHandle, menu: MenuItem<tauri::Wry>) {
                 let _ = app.emit("update-state", &snapshot);
                 previous = snapshot;
             }
-            std::thread::sleep(Duration::from_secs(1));
+            let working = previous["checking"] == true || previous["installing"] == true;
+            pace.wait(working || crate::state_poll::in_use());
         }
     });
 }

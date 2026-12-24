@@ -559,6 +559,10 @@ fi
     "$REPO_DIR/../../tests/macos/screen-unlock-rule.m" \
     -framework Foundation -o "$temporary/screen-unlock-rule"
 "$temporary/screen-unlock-rule"
+/usr/bin/xcrun clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function \
+    "$REPO_DIR/../../tests/macos/quiet-resume.m" \
+    -framework Foundation -framework IOKit -o "$temporary/quiet-resume"
+"$temporary/quiet-resume"
 
 python3 "$REPO_DIR/../../tests/macos/doctor-state.py"
 python3 "$REPO_DIR/../../tests/macos/lock-screen-projection.py"

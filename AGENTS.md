@@ -236,22 +236,22 @@ leaving a known defect in the other implementations.
 Idle residents sleep. This applies to every resident, helper, tray, and
 settings process on every platform.
 
-- **Off or idle:** wake only for an OS event, an incoming request, or one timer
-  set for the next real deadline. Having access enabled is not active use.
-- **Active use:** repeated safety polling (lock, console, takeover, input-guard
-  health) starts when a control request is admitted and stops when it ends,
-  however it ends. Covered or locked use counts as active until its relock
-  finishes. Check all of these facts fresh before admitting a request;
-  never admit on a cached idle observation.
-- **OS gaps:** when an OS offers no usable event, a slow idle check is allowed
-  only with a comment stating the gap, the rate, and the stop condition.
-- Never launch a process, call the policy host, serialize full state, or redraw
-  UI from an idle timer. Read OS state in-process when an API exists. Publish
-  on change, and skip updates that change nothing.
+- **In use:** repeated safety polling (lock, console, takeover, input-guard
+  health) runs fast from the moment a request arrives until its task ends,
+  however it ends. Covered or locked use counts as in use until its relock
+  finishes. Having access enabled, or a connection whose task has ended, does
+  not count.
+- **Idle:** wake for an OS event or an incoming request. The same checks may
+  also run about every ten seconds, as a backstop for a missed event. Do not
+  add a faster idle timer.
+- Run the checks fresh when a request arrives, before serving it. Never admit
+  on an observation left over from idle.
+- Never launch a process from a repeating timer. Read OS state in-process when
+  an API exists. Publish on change, and skip updates that change nothing.
 - Observer loss still fails closed. Do not weaken a safety check to save power;
-  move it to the event or the admission that needs it.
+  move it to the event or the request that needs it.
 - A new repeating timer or sleep loop in resident code needs a test showing
-  that it stops when idle. Retries need a delay and a bound.
+  that it slows down or stops when idle. Retries need a delay and a bound.
 
 ## Implementation workflow
 

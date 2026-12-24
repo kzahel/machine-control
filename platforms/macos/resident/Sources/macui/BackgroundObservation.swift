@@ -9,7 +9,8 @@ final class BackgroundObservation<Value> {
     private let unknown: () -> Value
     private let interval: TimeInterval
     private let timeout: TimeInterval
-    private let lifetime: TimeInterval
+    var lifetime: TimeInterval
+    private let inline: Bool
     private var generation = UUID()
     private var inFlight = false
     private var stopped = false
@@ -21,10 +22,11 @@ final class BackgroundObservation<Value> {
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     init(label: String, interval: TimeInterval = 1, timeout: TimeInterval = 2,
-         lifetime: TimeInterval = 3, unknown: @escaping () -> Value,
+         lifetime: TimeInterval = 3, inline: Bool = false, unknown: @escaping () -> Value,
          read: @escaping () -> Value) {
         queue = DispatchQueue(label:label, qos:.utility)
         self.interval = interval; self.timeout = timeout; self.lifetime = lifetime
+        self.inline = inline
         self.unknown = unknown; self.read = read
     }
 
@@ -38,6 +40,8 @@ final class BackgroundObservation<Value> {
     }
     func refresh() {
         guard !stopped, !inFlight, now() >= nextRead else { return }
+        // A read that cannot block needs no worker, and is fresh on return.
+        if inline { replace(with:autoreleasepool { read() }); return }
         inFlight = true
         let token = generation
         let expiry = DispatchWorkItem { [weak self] in

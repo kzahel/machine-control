@@ -5,9 +5,12 @@ import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { PolicyHost } from "../../runtime/node/policy-host.ts";
 import { FrameDecoder, encodeFrame } from "../../runtime/node/framing.ts";
+
+const WebSocket = createRequire(new URL("../../runtime/package.json", import.meta.url))("ws");
 
 test("trusted host fences references across profiles, consent and process epochs", () => {
   const frames = [];
@@ -243,4 +246,74 @@ test("executable deadline wakes revoke authority without a state polling client"
   const done = once(actor.child, "close");
   actor.child.stdin.end();
   assert.deepEqual(await done, [0, null]);
+});
+
+async function openEndpoint(actor) {
+  await actor.call("hello", { protocolVersion: 2 });
+  const { profileId } = await actor.call("browser.attach", {
+    extensionId: "a".repeat(32),
+    hello: { protocolVersion: 1, extensionVersion: "fixture", profile: {
+      protocolVersion: 1, installationId: "00000000-0000-4000-8000-000000000001", name: "Fixture", enabled: true,
+    } },
+  });
+  const profileIds = [profileId], owner = "owner";
+  await actor.call("access.configure", { surface: "browser", configuration: { mode: "automatic", durationMs: null, profileIds } });
+  await actor.call("access.ready", { surface: "browser", ready: true });
+  await actor.call("operator.configure", { scopes: ["browser", "devtools"], profileIds, durationMs: null });
+  await actor.call("access.open", { owner });
+  const { intentId } = await actor.call("access.submit", { owner, request: {
+    requestId: owner, surfaces: ["browser"], profileIds, reason: "Orphan fixture", waitMs: 30_000, durationMs: 30_000,
+  } });
+  await actor.call("access.start", { intentId });
+  const { offerGeneration } = await actor.call("access.inspect", { owner, intentId });
+  const { sessionId } = await actor.call("access.accept", { owner, intentId, offerGeneration });
+  const endpoint = await actor.call("browser.call", { requestId: "endpoint", authorityId: "native",
+    ownerSession: `${owner}:${sessionId}`, ownerProfileIds: profileIds, request: { operation: "browser.endpoint" } });
+  assert.equal(endpoint.accepted, true, "The endpoint's listener is open");
+  return endpoint.data.browserEndpoint;
+}
+
+test("a parent that dies with a browser endpoint open leaves no process behind", { timeout: 45_000 }, async (t) => {
+  const actor = child();
+  t.after(() => actor.child.kill("SIGKILL"));
+  await openEndpoint(actor);
+  // A killed parent closes every pipe at once, so revocation cannot be written.
+  const exited = once(actor.child, "exit");
+  actor.child.stdout.destroy(); actor.child.stderr.destroy(); actor.child.stdin.destroy();
+  const late = new Promise((resolve) => setTimeout(resolve, 10_000, "still running").unref());
+  assert.notEqual(await Promise.race([exited, late]), "still running");
+});
+
+// Input ending first is an orderly exit; output failing first is an error exit.
+for (const [first, code] of [["input", 0], ["output", 1]])
+test(`a parent that dies during a browser stream, ${first} first, causes no crash`, { timeout: 45_000 }, async (t) => {
+  const actor = child();
+  t.after(() => actor.child.kill("SIGKILL"));
+  let errors = "";
+  actor.child.stderr.on("data", (chunk) => { errors += chunk; });
+  const sent = async (match) => {
+    const deadline = performance.now() + 10_000;
+    while (!actor.frames.some(match)) {
+      assert.ok(performance.now() < deadline, "Expected frame is missing");
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    return actor.frames.find(match);
+  };
+  const socket = new WebSocket(await openEndpoint(actor));
+  t.after(() => socket.terminate());
+  const closed = once(socket, "close");
+  const { nativeId } = await sent((frame) => frame.type === "native.check" && frame.phase === "begin");
+  await actor.call("native.reply", { nativeId, accepted: true });
+  // The provider never confirms the stream, so its audit record stays open.
+  await sent((frame) => frame.type === "provider.send" && frame.frame.type === "session.open");
+  // Unanswered, this check holds back later ones, so nothing is written until
+  // the process notices that its parent is gone.
+  await sent((frame) => frame.type === "native.check" && frame.phase === "check");
+  const exited = once(actor.child, "close");
+  actor.child.stdout.destroy();
+  if (first === "input") actor.child.stdin.destroy();
+  else actor.child.stdin.write(encodeFrame({ id: "unanswerable", method: "state" }));
+  assert.deepEqual(await exited, [code, null], errors);
+  assert.equal(errors, "");
+  await closed;
 });

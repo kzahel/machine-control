@@ -8,6 +8,7 @@ private var launchPresentation: PresentationProfile?
 private var desktopRuntime: ResidentRuntime?
 private var desktopMenuTracking = false
 private var desktopHotKey: StopShortcut?
+private var desktopChanged: (@convention(c) () -> Void)?
 
 private func stopDesktopAccess() { desktopRuntime?.stopAccess() }
 
@@ -41,6 +42,11 @@ public func mcDesktopMode(_ input: UnsafePointer<CChar>) -> Int32 {
     return 0
 }
 
+/// Set before starting. Called on the main thread when the resident turns
+/// active or its access changes, so the menu bar need not poll while idle.
+@_cdecl("mc_desktop_on_change")
+public func mcDesktopOnChange(_ callback: @escaping @convention(c) () -> Void) { desktopChanged = callback }
+
 @_cdecl("mc_desktop_start")
 public func mcDesktopStart(_ path: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
     precondition(Thread.isMainThread)
@@ -57,6 +63,8 @@ public func mcDesktopStart(_ path: UnsafePointer<CChar>) -> UnsafeMutablePointer
             let reference = (request["reference"] as? String).flatMap { server?.referencedProcess($0) }
             return selfTargetRefusal(request, own: own, referencedProcess: reference)
         }
+        server.becameActive = { desktopChanged?() }
+        server.broker.observe { desktopChanged?() }
         try runtime.start()
         desktopRuntime = runtime
         runtime.stopShortcutAvailable = { desktopHotKey?.available == true }

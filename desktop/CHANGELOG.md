@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- On macOS, reduce idle CPU use. The app and its helper check lock and safety
+  state less often when no task is running, and no longer start a separate
+  program for each check. The app watches for your input only while in use.
+- Fix a background policy process that could keep running after the app crashed
+  while a browser endpoint was open.
+
 ## [0.7.6]
 
 - Windows desktop updates refresh an already approved UAC helper. Existing

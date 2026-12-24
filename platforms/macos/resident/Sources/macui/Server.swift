@@ -185,6 +185,11 @@ final class ResidentServer {
                 return result
             }
         }
+        // The policy treats a sleeping input tap as not ready, so that nothing
+        // is admitted without a running one. That is not a fault to show.
+        if activity.enabled, status["humanInputReady"] != nil {
+            status["humanInputReady"] = activity.displayedReady(broker.admission.inputReady)
+        }
         return status
     }
     func approveTask(_ intent: String, seconds: Int = 0) throws {
@@ -216,7 +221,7 @@ final class ResidentServer {
         try broker.admission.cancel(owner:channel.owner, id:intent)
     }
     func removeChannel(_ descriptor: Int32) { channels.removeValue(forKey:descriptor) }
-    func refreshAdmission() { tick() }
+    func refreshAdmission() { keepFast(); tick() }
     lazy var preparedConsoleReady: () -> Bool = { [weak self] in self?.lockedUse.enabled == true }
     lazy var admittedPreparedRouteReady: () -> Bool = { [weak self] in self?.lockedUse.admittedRouteReady == true }
     func activateCovered(_ channel: AdmissionChannel, view: [String:Any]) throws {
@@ -445,6 +450,9 @@ final class ResidentServer {
         browser.respond = { [weak self] client, request, response, caller, claimID in
             self?.respond(client, request, response, caller: caller, claimID: claimID)
         }
+        // Admission opens as soon as input is observed, not at the next check.
+        // This does not count as use, so it never prolongs the fast checks.
+        activity.started = { [weak self] in self?.tick() }
         // Bind synchronously when approval is issued, including a lock that
         // follows before the next timer tick. Never adopt an unbound grant later.
         broker.authorityChanged = { [weak service] in service?.invalidateReferences() }
@@ -487,6 +495,10 @@ final class ResidentServer {
         service.stopObservations()
         browser.stop()
         ticker?.cancel(); ticker = nil
+        for token in consoleTokens { _ = mcNotifyCancel(token) }
+        consoleTokens.removeAll()
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        workspaceObservers.removeAll()
         acceptSource?.cancel(); acceptSource = nil
         for channel in Array(channels.values) { channel.close() }
         for handshake in Array(handshakes.values) { handshake.cancel() }
@@ -540,6 +552,7 @@ final class ResidentServer {
         do { try broker.configureSurface(surface, mode: mode, seconds: seconds, profiles: profiles, restoring:restoring) }
         catch { if surface == "browser" { browser.stopAccess() }; throw error }
         bindApprovedConsole()
+        keepFast()
         reconcileObservedSession()
     }
 
@@ -564,11 +577,79 @@ final class ResidentServer {
         source.resume()
         acceptSource = source
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(250))
-        timer.setEventHandler { [weak self] in self?.tick() }
-        timer.resume()
+        timer.setEventHandler { [weak self] in self?.timerFired() }
         ticker = timer
+        keepFast()
+        timer.resume()
+        observeConsoleEvents()
         started = true
+    }
+
+    // The same checks run at two speeds. A request, an operator action or a
+    // console change makes them fast; ten seconds after the last use they slow
+    // down. Every request still runs one check before it is served.
+    static let fastInterval = 0.25, idleInterval = 10.0, linger = 10.0
+    /// How long a background reading stays valid when only idle checks renew it.
+    static let idleLifetime = idleInterval + 5
+    static let consoleNotifications = ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"]
+    var consoleNotifications = ResidentServer.consoleNotifications
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs when the checks turn fast, so the menu bar can follow.
+    var becameActive: (() -> Void)?
+    private var fastSince = 0.0, fastUntil = -Double.infinity
+    private var consoleTokens: [Int32] = [], workspaceObservers: [NSObjectProtocol] = []
+    var polling: Bool { clock() < fastUntil }
+    // A connection may outlive its ended task; only an unfinished one counts.
+    private var inUse: Bool {
+        !channels.isEmpty && broker.admission.hasRequests || lockedUse.lease != nil || lockedUse.isCovered || lockedUse.setupState != "idle"
+    }
+
+    func keepFast() {
+        let now = clock(), idle = now >= fastUntil
+        fastUntil = now + Self.linger
+        guard idle else { return }
+        fastSince = now
+        schedule(fast:true)
+        becameActive?()
+    }
+
+    func timerFired() {
+        if inUse { keepFast() }
+        tick()
+        // Decide once. When the fast period ended during the check, the input
+        // tap must not stay on until the next check.
+        let active = inUse
+        let fast = polling || active
+        if !fast && !activity.sleeping { observeActivity(inUse:false) }
+        schedule(fast:fast)
+    }
+
+    private func observeActivity(inUse: Bool) {
+        if activity.enabled { activity.tick(broker, helper:service.displayedUnlockStatus, inUse:inUse) }
+    }
+
+    private func schedule(fast: Bool) {
+        // An idle helper status is as old as the last slow check. Keep showing
+        // it until the first fast reads arrive. Covered control never relies on
+        // it: `MacLockedUse.begin` asks the helper directly.
+        service.helperObservation.lifetime = fast && clock() - fastSince >= 1 ? 3 : Self.idleLifetime
+        ticker?.schedule(deadline:.now() + (fast ? Self.fastInterval : Self.idleInterval),
+                         leeway:fast ? .milliseconds(10) : .seconds(1))
+    }
+
+    /// Lock, unlock, user switch and wake are checked at once, even when idle.
+    private func observeConsoleEvents() {
+        for name in consoleNotifications {
+            var token: Int32 = 0
+            if mcNotifyDispatch(name, &token, .main, { [weak self] _ in self?.refreshAdmission() }) == 0 {
+                consoleTokens.append(token)
+            }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
+                              NSWorkspace.sessionDidResignActiveNotification].map {
+            workspace.addObserver(forName:$0, object:nil, queue:.main) { [weak self] _ in self?.refreshAdmission() }
+        }
     }
 
     private func tick() {
@@ -607,7 +688,7 @@ final class ResidentServer {
         broker.admission.setReady("desktop", broker.desktopRouteReady, noticeVisible:unlocked && !lockedUse.isCovered)
         broker.admission.setReady("browser", broker.browserRouteReady, noticeVisible:unlocked && !lockedUse.isCovered)
         lockedUse.tick()
-        if activity.enabled { activity.tick(broker, helper:service.displayedUnlockStatus) }
+        observeActivity(inUse:polling || inUse)
         broker.refreshAvailability()
         browser.synchronizeSafety()
         for channel in Array(channels.values) { channel.tick() }
@@ -706,8 +787,8 @@ final class ResidentServer {
             return
         }
         // Observe transitions before authorization, rather than leaving a
-        // quarter-second gap in the timer's lock-revocation policy.
-        tick()
+        // gap until the next timed check.
+        refreshAdmission()
 
         if operation == "control.open" {
             guard channels.count < 64, channels.values.filter({ $0.caller.pid == caller.pid }).count < 4 else {
