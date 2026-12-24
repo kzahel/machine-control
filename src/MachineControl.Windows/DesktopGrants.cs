@@ -6,6 +6,11 @@ namespace MachineControl.Windows;
 
 internal sealed record GrantReply(bool Accepted, string? ErrorCode = null, object? Data = null);
 
+/// What a command that enables access knew when it began: how often access had
+/// been withdrawn, and when the person gave it, on the system-wide monotonic
+/// clock, if the desktop app said so.
+internal readonly record struct GrantTicket(long Withdrawals, long? IssuedAt = null);
+
 /// Native safety ceilings and effects. Surface consent, task approval and
 /// admission belong to the shared policy, never to the WebView or public pipe.
 internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? journal = null)
@@ -14,6 +19,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     internal DesktopJournal? Journal { get; } = journal;
     internal DesktopPace Pace { get; } = new(time);
     /// Reads the lock, console and input desktop from Windows, never a cache.
+    /// May run with `Gate` held, so it must not wait for anything else.
     internal Action? ObserveConsole { get; set; }
     /// Waits a bounded time for input hooks that were only just started.
     internal Action? AwaitInput { get; set; }
@@ -27,9 +33,49 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     internal void Enter()
     {
         Pace.KeepFast();
-        ObserveConsole?.Invoke();
-        Admission.Refresh();
+        Observe();
         AwaitInput?.Invoke();
+    }
+
+    /// Reads the console and human activity and publishes both, as one step.
+    internal void Observe()
+    {
+        lock (Gate) { ObserveConsole?.Invoke(); Admission.Refresh(); }
+    }
+
+    /// Decides on what is true now. `Enter` may have waited a second since its
+    /// own reading, and a guardian or another caller longer.
+    internal T Decide<T>(Func<T> decision)
+    {
+        lock (Gate) { Observe(); return decision(); }
+    }
+
+    private long _withdrawals;
+    private long _withdrawnAt = long.MinValue;
+    /// Reductions of access so far: Stop, a pause, anything turned off, a
+    /// cancelled task. Counted before waiting for `Gate`.
+    internal long Withdrawals => Interlocked.Read(ref _withdrawals);
+    private void Withdraw()
+    {
+        Interlocked.Exchange(ref _withdrawnAt, _time.GetTimestamp());
+        Interlocked.Increment(ref _withdrawals);
+    }
+
+    /// Take this when a command arrives, before it waits for anything.
+    internal GrantTicket Ticket(long? issuedAt = null) => new(Withdrawals, issuedAt);
+
+    /// Refuses a command that a withdrawal overtook, whether while it waited
+    /// here or on its way from the desktop app. Call with `Gate` held.
+    internal void RequireCurrent(GrantTicket ticket)
+    {
+        if (ticket.Withdrawals != Withdrawals || ticket.IssuedAt <= Interlocked.Read(ref _withdrawnAt))
+            throw new InvalidOperationException("Access was stopped or reduced in the meantime; try again if you still want this");
+    }
+
+    /// The only way for a person's command to enable or approve access.
+    internal void Grant(GrantTicket ticket, Action apply)
+    {
+        lock (Gate) { Observe(); RequireCurrent(ticket); apply(); }
     }
 
     internal readonly object Gate = new();
@@ -132,6 +178,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     };
     internal void ConfigureBrowserWhileLocked(bool enabled, bool loading = false)
     {
+        if (!loading && !enabled) Withdraw();
         lock (Gate)
         {
             if (!loading && enabled && (!_ready || _consoleIdentity is null)) throw new InvalidOperationException("Enable browser access on the current unlocked console");
@@ -139,9 +186,15 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
             PublishReady();
         }
     }
-    internal void PrepareConsole(bool enabled)
+    /// `loading`, the saved choice at start, withdraws nothing: no access exists
+    /// yet, and a command may be what started this resident.
+    internal void PrepareConsole(bool enabled, bool loading = false)
     {
-        lock (Gate) { Stop("locked_use_preference_changed"); _preparedConsole = enabled; PublishReady(); }
+        lock (Gate)
+        {
+            if (!loading) Stop("locked_use_preference_changed");
+            _preparedConsole = enabled; PublishReady();
+        }
     }
     private void PublishReady()
     {
@@ -152,13 +205,21 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
         Admission.SetReady("desktop", healthy && (_ready || LockedDesktopAdmissible), healthy && _ready);
         Admission.SetReady("browser", healthy && (_ready || BrowserOnlyWhileLocked), healthy && _ready);
     }
+    private long _observations, _published;
+    /// Take this before reading the console and pass it to `SetReady`. The
+    /// safety loop reads without `Gate`; what it began to read before the last
+    /// published reading is dropped, so it never replaces a decision's own.
+    internal long BeginObservation() => Interlocked.Increment(ref _observations);
     /// Whether another logon session holds the console. Access is paused,
     /// never revoked, and resumes when the approving logon returns.
     internal bool ConsoleElsewhere { get { lock (Gate) return _consoleElsewhere; } }
-    internal void SetReady(bool ready, bool lockedConsole = false, string? consoleIdentity = null, bool consoleElsewhere = false)
+    internal void SetReady(bool ready, bool lockedConsole = false, string? consoleIdentity = null, bool consoleElsewhere = false, long? observation = null)
     {
         lock (Gate)
         {
+            var order = observation ?? BeginObservation();
+            if (order < _published) return;
+            _published = order;
             // An observation never revokes consent. A different logon on the
             // console (positively reported, or a complete identity unlike the
             // browser binding) pauses both surfaces; an unknown identity is
@@ -186,6 +247,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     }
     internal void ConfigureStartupAccess(bool enabled)
     {
+        if (!enabled) Withdraw();
         lock (Gate)
         {
             if (enabled && (!_ready || _updating || _consoleIdentity is null))
@@ -193,19 +255,30 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
             Admission.SetStartupAccess(enabled);
         }
     }
-    internal void RestoreStartupAccess(string surface)
+    /// False if no saved choice for this surface is waiting.
+    internal bool RestoreStartupAccess(string surface)
     {
         lock (Gate)
         {
-            var choice = Admission.StartupAccessChoices().FirstOrDefault(entry => entry?["surface"]?.GetValue<string>() == surface);
-            if (choice is null) return;
+            if (StartupChoice(surface) is not { } choice) return false;
             ConfigureSurface(surface, choice["mode"]!.GetValue<string>(), 0, "until_stopped",
                 choice["profileIds"]!.Deserialize<string[]>(), restoring: true);
+            return true;
         }
+    }
+    internal JsonNode? StartupChoice(string surface) =>
+        Admission.StartupAccessChoices().FirstOrDefault(entry => entry?["surface"]?.GetValue<string>() == surface);
+    /// Everything that decides whether a saved choice can be restored now.
+    internal string StartupFacts(string surface)
+    {
+        lock (Gate) return string.Join('|', _ready, _lockedConsole, _consoleIdentity, _consoleElsewhere, _updating,
+            ApprovalPresentationAvailable, Journal?.Available != false, Admission.Bound,
+            surface == "browser" ? BrowserPolicy?.UsableProfiles : null);
     }
     internal void ConfigureSurface(string surface, string mode, int duration, string lifetime,
         string[]? browserProfileIds = null, bool restoring = false)
     {
+        if (mode == "off") Withdraw();
         lock (Gate)
         {
             if (surface is not ("desktop" or "browser") || mode is not ("off" or "ask" or "automatic")) throw new ArgumentException("Choose a surface and access mode");
@@ -280,7 +353,22 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     };
     internal Task<GrantReply> RequestAsync(Request request, string caller) => Task.FromResult(new GrantReply(false,
         request.Scopes?.Any(scope => Admission.Enabled(SurfaceFor(scope))) == true ? "legacy_grant_request_unsupported" : "surface_disabled"));
-    internal void Pause(int? seconds = null) { lock (Gate) { Admission.Pause("all", "manual", seconds); Journal?.QueueEvent("access.paused"); } }
+    internal void Pause(int? seconds = null)
+    {
+        Withdraw();
+        lock (Gate) { Admission.Pause("all", "manual", seconds); Journal?.QueueEvent("access.paused"); }
+    }
+    internal void PauseSurface(string surface, string reason, int? seconds = null)
+    {
+        if (surface is not ("desktop" or "browser")) throw new ArgumentException("Choose a surface");
+        Withdraw();
+        Admission.Pause(surface, reason, seconds);
+    }
+    internal void CancelRequest(string id)
+    {
+        Withdraw();
+        Admission.CancelFromOperator(id);
+    }
     internal void Resume()
     {
         lock (Gate)
@@ -291,7 +379,8 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     }
     internal void PauseRequest(string id, int? seconds)
     {
-        lock (Gate) Admission.Defer(id, seconds);
+        Withdraw();
+        Admission.Defer(id, seconds);
     }
     internal void ResumeSurface(string surface)
     {
@@ -307,6 +396,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     {
         if (reason is not ("resident_policy_disconnected" or "operator_disconnected" or "operator_quit"))
             Interlocked.Increment(ref _stops);
+        Withdraw();
         Pace.KeepFast();
         lock (Gate)
         {

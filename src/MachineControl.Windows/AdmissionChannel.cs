@@ -12,7 +12,7 @@ internal static class AdmissionChannel
     internal const string Schema = "machine-control-admission-channel/v2";
     internal static async Task RunAsync(Stream stream, StreamReader reader, JsonObject open,
         DesktopGrants grants, Func<Request, ControlOwnership, CancellationToken, Task<Result>> dispatch,
-        CancellationToken stop, Action? refreshConsole = null, Func<bool>? preparedUnlockAvailable = null,
+        CancellationToken stop, Func<bool>? preparedUnlockAvailable = null,
         IPreparedRenewal? preparedRenewal = null)
     {
         var owner = Guid.NewGuid().ToString("n");
@@ -96,20 +96,24 @@ internal static class AdmissionChannel
             // flag is a no-op for Browser-only work and for an unlocked console.
             var desktop = surfaces.Contains("desktop");
             prepared = open["preparedConsole"]?.GetValue<bool>() == true && desktop;
-            // Only a Desktop request on a locked console refuses here; a
-            // transiently unready console or locked Browser-only work queues.
-            if (desktop && grants.ConsoleLocked && !prepared) throw new InvalidOperationException("prepared_console_required");
-            if (desktop && grants.ConsoleLocked && !grants.PreparedConsole) throw new InvalidOperationException("prepared_console_unavailable");
-            // The shared host classifies impact from this enforced operation
-            // set. Callers cannot assert that arbitrary effects are background.
-            var initial = admission.Submit(owner, Required(open, "requestId").GetValue<string>(), surfaces,
-                Required(open, "waitSeconds").GetValue<int>(), Required(open, "durationSeconds").GetValue<int>(),
-                Required(open, "reason").GetValue<string>(),
-                profileIds, operations);
-            intentId = JsonSerializer.SerializeToElement(initial).GetProperty("intentId").GetString()!;
-            // A plain Desktop owner admitted while unlocked must pause, not be
-            // offered a locked desktop, while its intent remains live.
-            if (desktop && !prepared) { grants.TrackPlainDesktop(intentId, true); plainDesktop = true; }
+            var initial = grants.Decide(() =>
+            {
+                // Only a Desktop request on a locked console refuses here; a
+                // transiently unready console or locked Browser-only work queues.
+                if (desktop && grants.ConsoleLocked && !prepared) throw new InvalidOperationException("prepared_console_required");
+                if (desktop && grants.ConsoleLocked && !grants.PreparedConsole) throw new InvalidOperationException("prepared_console_unavailable");
+                // The shared host classifies impact from this enforced operation
+                // set. Callers cannot assert that arbitrary effects are background.
+                var submitted = admission.Submit(owner, Required(open, "requestId").GetValue<string>(), surfaces,
+                    Required(open, "waitSeconds").GetValue<int>(), Required(open, "durationSeconds").GetValue<int>(),
+                    Required(open, "reason").GetValue<string>(),
+                    profileIds, operations);
+                intentId = JsonSerializer.SerializeToElement(submitted).GetProperty("intentId").GetString()!;
+                // A plain Desktop owner admitted while unlocked must pause, not be
+                // offered a locked desktop, while its intent remains live.
+                if (desktop && !prepared) { grants.TrackPlainDesktop(intentId, true); plainDesktop = true; }
+                return submitted;
+            });
             await Reply(Required(open, "requestId").GetValue<string>(), initial);
             while (!lifetime.IsCancellationRequested)
             {
@@ -127,8 +131,9 @@ internal static class AdmissionChannel
                 if (!order.Accept(request)) throw new ArgumentException("invalid_request_sequence");
                 try
                 {
-                    grants.Enter();
                     var operation = request["operation"]?.GetValue<string>() ?? "";
+                    // Ending a task never waits for the input hooks.
+                    if (operation == "control.cancel") grants.Pace.KeepFast(); else grants.Enter();
                     Keys(request, operation == "control.accept" ? ["operation", "requestId", "offerGeneration", "requestSequence"] :
                         operation == "control.renew" ? ["operation", "requestId", "sessionId", "resourceGenerations", "durationSeconds", "requestSequence"] :
                         operation == "control.dispatch" ? ["operation", "requestId", "sessionId", "resourceGenerations", "request", "requestSequence"] : ["operation", "requestId", "requestSequence"]);
@@ -136,15 +141,15 @@ internal static class AdmissionChannel
                     {
                         case "control.status":
                         case "control.heartbeat":
-                            await Reply(id, admission.Inspect(owner, intentId, operation == "control.heartbeat")); break;
+                            await Reply(id, grants.Decide(() => admission.Inspect(owner, intentId!, operation == "control.heartbeat"))); break;
                         case "control.accept":
                             object accepted;
                             var unlockNow = false;
                             lock (grants.Gate)
                             {
-                                refreshConsole?.Invoke();
+                                grants.Observe();
                                 var initialLock = grants.TaskStartLocked;
-                                accepted = admission.Accept(owner, intentId, Required(request, "offerGeneration").GetValue<long>());
+                                accepted = admission.Accept(owner, intentId!, Required(request, "offerGeneration").GetValue<long>());
                                 var session = JsonSerializer.SerializeToElement(accepted, Contract.Json).GetProperty("sessionId").GetString();
                                 if (initialSession != session)
                                 {
@@ -158,7 +163,7 @@ internal static class AdmissionChannel
                                 // session.unlock, started here so the accepted owner is
                                 // usable without a separate unlock dispatch.
                                 var view = JsonSerializer.SerializeToElement(accepted, Contract.Json);
-                                var unlockFence = new ControlOwnership(owner, intentId, view.GetProperty("sessionId").GetString()!,
+                                var unlockFence = new ControlOwnership(owner, intentId!, view.GetProperty("sessionId").GetString()!,
                                     view.GetProperty("resourceGenerations").Deserialize<Dictionary<string, long>>()!, true);
                                 var unlockRequest = new Request { Operation = "session.unlock", RequestId = "accept-" + id };
                                 consoleUnlock = Task.Run(async () =>
@@ -183,21 +188,23 @@ internal static class AdmissionChannel
                                 // guardian acknowledged the same finite extension.
                                 // A refusal leaves the original deadline in force.
                                 if (preparedRenewal?.Supported(owner) != true) throw new InvalidOperationException("control_renewal_unavailable");
-                                var stale = admission.Authorize(owner, intentId, renewSession, renewGenerations);
+                                var stale = grants.Decide(() => admission.Authorize(owner, intentId!, renewSession, renewGenerations));
                                 if (stale is not null) throw new InvalidOperationException(stale);
                                 if (!await preparedRenewal!.ExtendAsync(owner, seconds, lifetime.Token)) throw new InvalidOperationException("control_renewal_unavailable");
                             }
-                            await Reply(id, admission.Renew(owner, intentId, renewSession, renewGenerations, seconds));
+                            // Read again: the guardian may have taken seconds, and
+                            // the console may have changed hands meanwhile.
+                            await Reply(id, grants.Decide(() => admission.Renew(owner, intentId!, renewSession, renewGenerations, seconds)));
                             break;
                         case "control.cancel":
-                            admission.Cancel(owner, intentId); await Reply(id, admission.Inspect(owner, intentId)); break;
+                            admission.Cancel(owner, intentId!); await Reply(id, admission.Inspect(owner, intentId!)); break;
                         case "control.dispatch":
                             if (Volatile.Read(ref activeAction) is not null) throw new InvalidOperationException("control_action_in_progress");
                             if (actions.Count >= 128) throw new InvalidOperationException("control_response_capacity");
-                            var fence = new ControlOwnership(owner, intentId, Required(request, "sessionId").GetValue<string>(),
+                            var fence = new ControlOwnership(owner, intentId!, Required(request, "sessionId").GetValue<string>(),
                                 Required(request, "resourceGenerations").Deserialize<Dictionary<string, long>>()!, startedLocked);
                             var effect = Contract.ParseRequest(Required(request, "request").ToJsonString()) with { RequestId = id };
-                            var denied = admission.Authorize(owner, intentId, fence.Session, fence.Generations, effect.Operation);
+                            var denied = grants.Decide(() => admission.Authorize(owner, intentId!, fence.Session, fence.Generations, effect.Operation));
                             if (denied is not null) throw new InvalidOperationException(denied);
                             var scope = DesktopGrants.ScopeFor(effect.Operation);
                             if (effect.Operation is not ("capabilities" or "browser.profiles") && (scope is null || !scopes.Contains(scope))) throw new InvalidOperationException("operation_not_permitted_by_control_channel");
@@ -236,7 +243,7 @@ internal static class AdmissionChannel
                                         }
                                     }
                                     var result = await dispatch(effect, fence, lifetime.Token);
-                                    var stale = admission.Authorize(owner, intentId, fence.Session, fence.Generations);
+                                    var stale = admission.Authorize(owner, intentId!, fence.Session, fence.Generations);
                                     if (stale is not null) result = result with { Accepted = false, ErrorCode = stale, Uncertainty = "interrupted_after_possible_dispatch", RetrySafety = "unsafe" };
                                     if (grants.Journal?.Record(result) == false) result = result with { Accepted = false, ErrorCode = "audit_storage_unavailable", Uncertainty = "audit_result_not_persisted" };
                                     await Reply(id, result, completedAction: actionToken);

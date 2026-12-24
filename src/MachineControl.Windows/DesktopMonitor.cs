@@ -6,7 +6,7 @@ namespace MachineControl.Windows;
 /// poll reads the snapshot, so a slow policy process cannot hold it up for long.
 internal sealed class DesktopMonitor(DesktopPace pace, Func<JsonObject> build, Action<Exception> failed, TimeProvider? time = null)
 {
-    private sealed record Snapshot(JsonObject State, long At, long Sequence);
+    private sealed record Snapshot(JsonObject State, long At);
     internal static readonly TimeSpan PublishInterval = TimeSpan.FromSeconds(1);
     /// Older than a busy loop ever leaves it: the loop is idle, or stuck.
     internal static readonly TimeSpan CurrentFor = TimeSpan.FromMilliseconds(1500);
@@ -17,8 +17,11 @@ internal sealed class DesktopMonitor(DesktopPace pace, Func<JsonObject> build, A
     internal static readonly TimeSpan TooOld = TimeSpan.FromMilliseconds(2500);
     internal static readonly TimeSpan LongPatience = TimeSpan.FromSeconds(2);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private readonly long _started = (time ?? TimeProvider.System).GetTimestamp();
     private Snapshot? _snapshot;
     private long _requested;
+    /// The last request that a build has answered, even by failing.
+    private long _answered = -1;
     private long? _built;
 
     /// Runs until `alive` is false. Any exception ends the resident.
@@ -44,18 +47,13 @@ internal sealed class DesktopMonitor(DesktopPace pace, Func<JsonObject> build, A
     private void Publish(bool due)
     {
         var sequence = Volatile.Read(ref _requested);
-        if (sequence == (Volatile.Read(ref _snapshot)?.Sequence ?? -1) && !due) return;
+        if (sequence == Volatile.Read(ref _answered) && !due) return;
         _built = _time.GetTimestamp();
-        try { Volatile.Write(ref _snapshot, new Snapshot(build(), _time.GetTimestamp(), sequence)); }
-        catch (Exception error)
-        {
-            // Keep the previous state and its age, which reaches the
-            // supervisor; it restarts a resident that stops publishing.
-            // Commands waiting for this sequence no longer wait.
-            if (Volatile.Read(ref _snapshot) is { } previous)
-                Volatile.Write(ref _snapshot, previous with { Sequence = sequence });
-            failed(error);
-        }
+        // On failure, keep the previous state and its age, which reaches the
+        // supervisor; it restarts a resident that stops publishing.
+        try { Volatile.Write(ref _snapshot, new Snapshot(build(), _time.GetTimestamp())); }
+        catch (Exception error) { failed(error); }
+        Volatile.Write(ref _answered, sequence);
     }
 
     /// Asks the loop itself for a new snapshot and waits a bounded time for it.
@@ -64,20 +62,28 @@ internal sealed class DesktopMonitor(DesktopPace pace, Func<JsonObject> build, A
         var needed = Interlocked.Increment(ref _requested);
         pace.Wake();
         var started = System.Diagnostics.Stopwatch.StartNew();
-        while ((Volatile.Read(ref _snapshot)?.Sequence ?? -1) < needed && started.Elapsed < patience)
+        while (Volatile.Read(ref _answered) < needed && started.Elapsed < patience)
             await Task.Delay(20, stop);
     }
 
     /// The state and its true age. An idle loop is asked for a current one, so
-    /// only a loop that does not answer leaves an old age. `fresh` (update and
-    /// restore flows) builds here instead, and may wait for the policy process.
+    /// only a loop that does not answer leaves an old age. Until the first build
+    /// there is only that age, counted from the start, and `unpublished`: a poll
+    /// that built one here would hide a loop which never got that far. `fresh`
+    /// (update and restore flows) does build here, and may wait for the policy.
     internal async Task<JsonObject> ReadAsync(bool fresh, CancellationToken stop)
     {
-        if (!fresh && Volatile.Read(ref _snapshot) is { } known && _time.GetElapsedTime(known.At) >= CurrentFor)
-            await RefreshAsync(_time.GetElapsedTime(known.At) + Patience < TooOld ? Patience : LongPatience, stop);
-        var current = fresh ? null : Volatile.Read(ref _snapshot);
-        var state = current is null ? build() : current.State.DeepClone().AsObject();
-        state["stateAgeMs"] = current is null ? 0 : (long)_time.GetElapsedTime(current.At).TotalMilliseconds;
+        TimeSpan Age() => _time.GetElapsedTime(Volatile.Read(ref _snapshot)?.At ?? _started);
+        if (!fresh && (Volatile.Read(ref _snapshot) is null || Age() >= CurrentFor))
+            await RefreshAsync(Volatile.Read(ref _snapshot) is null || Age() + Patience < TooOld ? Patience : LongPatience, stop);
+        JsonObject state;
+        if (fresh) { state = build(); state["stateAgeMs"] = 0; }
+        else
+        {
+            var current = Volatile.Read(ref _snapshot);
+            state = current?.State.DeepClone().AsObject() ?? new JsonObject { ["unpublished"] = true };
+            state["stateAgeMs"] = (long)_time.GetElapsedTime(current?.At ?? _started).TotalMilliseconds;
+        }
         state["polling"] = pace.Polling;
         return state;
     }

@@ -37,10 +37,14 @@ internal static class DesktopUacClient
             hostInterference = "none",
         };
     }
+    /// Can wait for the file system and services: never with the lock held.
+    internal static void RequireInstalled()
+    {
+        if (!DesktopUacNative.Installed() || !DesktopUacNative.IsActiveImage(Environment.ProcessPath))
+            throw new InvalidOperationException("Set up or update the UAC helper in Permissions first");
+    }
     internal static void Enable(bool enabled, DesktopGrants grants)
     {
-        if (enabled && (!DesktopUacNative.Installed() || !DesktopUacNative.IsActiveImage(Environment.ProcessPath)))
-            throw new InvalidOperationException("Set up or update the UAC helper in Permissions first");
         lock (grants.Gate)
         {
             if (_enabled == enabled) return;
@@ -128,9 +132,8 @@ internal static class DesktopUacClient
                 // across it; revalidate the exact authority before replying.
                 var preflight = DesktopSafety.Check(request, generation, pid);
                 timeout.Token.ThrowIfCancellationRequested();
-                string? error;
-                lock (grants.Gate) error = !Enabled ? "uac_access_disabled" :
-                    grants.Authorize(request, generation) ?? preflight;
+                var error = grants.Decide(() => !Enabled ? "uac_access_disabled" :
+                    grants.Authorize(request, generation) ?? preflight);
                 await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
                 await writer.WriteLineAsync(Contract.Serialize(new { error }).AsMemory(), timeout.Token);
             }

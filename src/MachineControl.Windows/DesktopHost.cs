@@ -27,7 +27,7 @@ internal static class DesktopHost
             preferenceDirectory, instance + "-covered-desktop.json"),
             "machine-control-covered-desktop/v1");
         var lockedUse = new DesktopLockedUse(broker, stop.Token);
-        if (lockedPreference.Enabled && DesktopLockedUse.Prepared()) lockedUse.Enable(true);
+        if (lockedPreference.Enabled && DesktopLockedUse.Prepared()) lockedUse.Enable(true, loading: true);
         DesktopLockedUse.Current = lockedUse;
         var updates = new DesktopUpdates();
         DesktopSafety.Broker = broker;
@@ -40,6 +40,8 @@ internal static class DesktopHost
         if (hello["method"]?.GetValue<string>() != "hello") throw new InvalidDataException("Operator handshake required");
         DesktopSafety.OperatorProcessId = hello["processId"]!.GetValue<int>();
         broker.ObserveConsole = () => DesktopSafety.RefreshAvailability(broker);
+        var restore = new DesktopStartupRestore(broker);
+        var operators = new DesktopOperator(broker);
         DesktopSafety.RefreshAvailability(broker);
         using var activity = new DesktopActivityMonitor(broker);
         using var shortcut = new DesktopStopShortcut(broker);
@@ -103,6 +105,7 @@ internal static class DesktopHost
                 lockedUse.Tick();
                 broker.Refresh();
                 browser.SynchronizeSafety();
+                restore.Look();
             }
             catch (Exception ex) when (!browser.PolicyAvailable && (ex is IOException or TimeoutException or OperationCanceledException))
             {
@@ -159,13 +162,13 @@ internal static class DesktopHost
                 var line = await read;
                 if (line is null) break;
                 object reply;
-                string? method = null;
+                var publish = false;
                 try
                 {
                     var command = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Object required");
-                    method = command["method"]?.GetValue<string>();
-                    // Stop never waits for a check, nor for input hooks to start.
-                    if (!ReadsOnly(method) && method is not ("stop" or "stop_for_update" or "prepare_exit" or "quit")) broker.Enter();
+                    var method = command["method"]?.GetValue<string>();
+                    publish = !DesktopOperator.ReadsOnly(method);
+                    var ticket = operators.Begin(command);
                     switch (method)
                     {
                         case "presentation":
@@ -182,7 +185,9 @@ internal static class DesktopHost
                         case "state":
                             var state = await published.ReadAsync(command["fresh"]?.GetValue<bool>() == true, stop.Token);
                             state["stops"] = broker.Stops;
-                            reply = new { ok = true, state };
+                            // Without a first state yet, the desktop app keeps what it
+                            // shows, but still restarts a resident that stays so.
+                            reply = new { ok = true, busy = state.ContainsKey("unpublished"), state };
                             break;
                         case "logs.query":
                             reply = new { ok = true, history = journal.Query(command["offset"]?.GetValue<int>() ?? 0, command["operation"]?.GetValue<string>() ?? "", command["outcome"]?.GetValue<string>() ?? "", command["stream"]?.GetValue<string>() ?? "audit") }; break;
@@ -197,66 +202,34 @@ internal static class DesktopHost
                             BrowserRegistration.Install(command["bundled"]?.GetValue<bool>() == true);
                             reply = new { ok = true }; break;
                         case "uac.enable":
-                            DesktopUacClient.Enable(command["enabled"]?.GetValue<bool>() == true, broker);
+                            var uacEnabled = command["enabled"]?.GetValue<bool>() == true;
+                            if (uacEnabled) DesktopUacClient.RequireInstalled();
+                            operators.Apply(command, ticket, () => DesktopUacClient.Enable(uacEnabled, broker));
                             reply = new { ok = true }; break;
                         case "locked_use":
                             var lockedEnabled = command["enabled"]?.GetValue<bool>() == true;
-                            lockedUse.Enable(lockedEnabled);
+                            if (lockedEnabled) DesktopLockedUse.RequirePrepared();
+                            operators.Apply(command, ticket, () => lockedUse.Enable(lockedEnabled));
                             lockedPreference.Set(lockedEnabled);
                             reply = new { ok = true }; break;
                         case "browser_while_locked":
-                            DesktopSafety.RefreshAvailability(broker);
                             var browserEnabled = command["enabled"]?.GetValue<bool>() ?? throw new ArgumentException("Choose browser access while locked");
-                            lock (broker.Gate)
+                            operators.Apply(command, ticket, () =>
                             {
                                 if (browserEnabled && !broker.CanEnableBrowserWhileLocked) throw new InvalidOperationException("Use the unlocked console before enabling browser access");
-                                browserPreference.Set(browserEnabled);
+                                // Saving can fail; turning it off takes effect first.
+                                if (browserEnabled) browserPreference.Set(true);
                                 broker.ConfigureBrowserWhileLocked(browserEnabled);
-                            }
-                            reply = new { ok = true }; break;
-                        case "surface.configure":
-                            broker.ConfigureSurface(command["surface"]!.GetValue<string>(), command["mode"]!.GetValue<string>(),
-                                command["duration"]?.GetValue<int>() ?? 900, command["lifetime"]?.GetValue<string>() ?? "timed",
-                                command["browserProfileIds"]?.Deserialize<string[]>());
-                            reply = new { ok = true }; break;
-                        case "access_startup":
-                            DesktopSafety.RefreshAvailability(broker);
-                            broker.ConfigureStartupAccess(command["enabled"]!.GetValue<bool>());
+                                if (!browserEnabled) browserPreference.Set(false);
+                            });
                             reply = new { ok = true }; break;
                         case "access_startup_restore":
-                            DesktopSafety.RefreshAvailability(broker);
-                            broker.RestoreStartupAccess(command["surface"]!.GetValue<string>());
-                            reply = new { ok = true }; break;
-                        case "control_notice":
-                            var noticeSeconds = command["noticeSeconds"]!.GetValue<int>();
-                            if (noticeSeconds is < 0 or > 60) throw new ArgumentException("Choose a notice countdown between 0 and 60 seconds");
-                            broker.Admission.Notice(noticeSeconds); reply = new { ok = true }; break;
+                            // Restoring nothing changes nothing, and must not wake the checks.
+                            publish = false;
+                            publish = restore.Try(command["surface"]!.GetValue<string>(), ticket);
+                            reply = new { ok = true, restored = publish }; break;
                         case "access_preferences":
                             accessPreferences.Set(broker.Admission.Preferences(command["preferences"]!.AsObject())); reply = new { ok = true }; break;
-                        case "hold_control":
-                            broker.Admission.Hold(command["intentId"]!.GetValue<string>()); reply = new { ok = true }; break;
-                        case "postpone_control":
-                            broker.Admission.Postpone(command["intentId"]!.GetValue<string>(), command["duration"]!.GetValue<int>()); reply = new { ok = true }; break;
-                        case "approve_control":
-                        case "continue_control":
-                            broker.Activity.AcknowledgeOperatorInput();
-                            broker.Admission.Approve(command["intentId"]!.GetValue<string>(), command["duration"]?.GetValue<int>() ?? 0); reply = new { ok = true }; break;
-                        case "pause_request": broker.PauseRequest(command["intentId"]!.GetValue<string>(), command["duration"]?.GetValue<int>()); reply = new { ok = true }; break;
-                        case "pause_surface":
-                            var surface = command["surface"]!.GetValue<string>();
-                            if (surface is not ("desktop" or "browser")) throw new ArgumentException("Choose a surface");
-                            broker.Admission.Pause(surface, "manual", command["duration"]?.GetValue<int>()); reply = new { ok = true }; break;
-                        case "resume_surface": broker.ResumeSurface(command["surface"]!.GetValue<string>()); reply = new { ok = true }; break;
-                        case "stop": broker.Stop("stopped_by_person"); reply = new { ok = true }; break;
-                        case "stop_for_update": broker.Stop("update_in_progress"); reply = new { ok = true }; break;
-                        case "pause": broker.Pause(command["duration"]?.GetValue<int>()); reply = new { ok = true }; break;
-                        case "resume": broker.Resume(); reply = new { ok = true }; break;
-                        case "start_control":
-                            broker.Activity.AcknowledgeOperatorInput();
-                            broker.Admission.StartNow(command["intentId"]!.GetValue<string>()); reply = new { ok = true }; break;
-                        case "defer_control": broker.Admission.Pause("desktop", "operator_deferral", 60); reply = new { ok = true }; break;
-                        case "cancel_control": broker.Admission.CancelFromOperator(command["intentId"]!.GetValue<string>()); reply = new { ok = true }; break;
-                        case "prepare_exit": broker.Stop("operator_quit"); reply = new { ok = true }; break;
                         case "prepare_update":
                             lockedUse.RequireUpdateIdle();
                             broker.PrepareUpdate();
@@ -270,8 +243,10 @@ internal static class DesktopHost
                                 _ = await DesktopHelperHandoff.CancelAsync();
                             reply = new { ok = true };
                             break;
-                        case "quit": broker.Stop("operator_quit"); reply = new { ok = true }; stop.Cancel(); break;
-                        default: throw new ArgumentException("Unknown operator command");
+                        case "quit": reply = operators.Run(command, ticket)!; stop.Cancel(); break;
+                        default:
+                            reply = operators.Run(command, ticket) ?? throw new ArgumentException("Unknown operator command");
+                            break;
                     }
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or JsonException or
@@ -279,7 +254,7 @@ internal static class DesktopHost
                 { reply = new { ok = false, error = ex.Message }; }
                 // Let the next status poll observe this command's effect
                 // rather than a snapshot built before it.
-                if (!stop.IsCancellationRequested && !ReadsOnly(method))
+                if (!stop.IsCancellationRequested && publish)
                     await published.RefreshAsync(TimeSpan.FromSeconds(1), stop.Token);
                 await writes.WaitAsync();
                 try { await writer.WriteLineAsync(Contract.Serialize(reply)); }
@@ -302,10 +277,6 @@ internal static class DesktopHost
         }
         return 0;
     }
-
-    /// Status polls and log reads are not a use, and change nothing to publish.
-    private static bool ReadsOnly(string? method) => method is "state" or "update_sync" or "logs.query" or "logs.preview" or
-        "logs.location" or "logs.diagnostic" or "logs.export" or "logs.debug";
 
     private static async Task<string?> ReadCommandAsync(StreamReader reader, CancellationToken stop)
     {

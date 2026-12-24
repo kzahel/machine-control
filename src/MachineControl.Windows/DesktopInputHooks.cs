@@ -10,7 +10,12 @@ internal sealed class DesktopInputHooks(Func<bool> install, Action remove, TimeP
     private readonly ManualResetEventSlim _settled = new(true);
     private bool _wanted, _installed, _failed, _abandoned;
     private long _wantedAt, _pulse;
+    /// Counts starts, so that a slow installation answers only the start that
+    /// asked for it.
+    private long _start;
+    // Used only by the owned thread: when, and for which start, it installed.
     private long? _renewed;
+    private long _renewedFor;
 
     /// Returns whether the owned thread must run `Step` now.
     internal bool Want(bool wanted)
@@ -19,7 +24,7 @@ internal sealed class DesktopInputHooks(Func<bool> install, Action remove, TimeP
         {
             if (_wanted == wanted || _abandoned) return false;
             _wanted = wanted;
-            if (wanted) { _wantedAt = _time.GetTimestamp(); _settled.Reset(); }
+            if (wanted) { ++_start; _wantedAt = _time.GetTimestamp(); _settled.Reset(); }
             return true;
         }
     }
@@ -27,24 +32,36 @@ internal sealed class DesktopInputHooks(Func<bool> install, Action remove, TimeP
     /// Returns whether to call again while in use. Otherwise the thread sleeps.
     internal bool Step()
     {
-        bool wanted;
-        lock (_gate) wanted = _wanted && !_abandoned;
-        if (!wanted)
+        while (true)
         {
-            if (_renewed is not null) remove();
-            _renewed = null;
-            lock (_gate) _installed = false;
-            return false;
+            long start;
+            lock (_gate)
+            {
+                start = _wanted && !_abandoned ? _start : 0;
+                if (start == 0) _installed = false;
+            }
+            if (start == 0)
+            {
+                if (_renewed is not null) remove();
+                _renewed = null;
+                return false;
+            }
+            bool? installed = null;
+            // Windows can silently remove a timed-out low-level hook, so renew them.
+            if (_renewed is not { } renewed || _renewedFor != start || _time.GetElapsedTime(renewed) >= TimeSpan.FromSeconds(1))
+            {
+                _renewed = _time.GetTimestamp(); _renewedFor = start;
+                installed = install();
+            }
+            lock (_gate)
+            {
+                // Stopped or started again meanwhile: this result is not for that.
+                if (_start != start || !_wanted || _abandoned) continue;
+                if (installed is { } works) { _installed = works; _failed = !works; }
+                _pulse = _time.GetTimestamp(); _settled.Set();
+                return true;
+            }
         }
-        // Windows can silently remove a timed-out low-level hook, so renew them.
-        if (_renewed is not { } renewed || _time.GetElapsedTime(renewed) >= TimeSpan.FromSeconds(1))
-        {
-            _renewed = _time.GetTimestamp();
-            var installed = install();
-            lock (_gate) { _installed = installed; _failed = !installed; }
-        }
-        lock (_gate) { _pulse = _time.GetTimestamp(); _settled.Set(); }
-        return true;
     }
 
     /// The owned thread is gone; the hooks can never be healthy again.

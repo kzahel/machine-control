@@ -12,15 +12,15 @@ internal sealed class DesktopNativePresentation : IDisposable
 {
     private readonly Thread _thread;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private ApplicationContext? _context;
-    private Control? _dispatcher;
-    private readonly DesktopGrants _broker;
-    private Action? _update;
+    private readonly DesktopLoopLatch _loop = new();
+    private Action _update = () => { }, _end = () => { };
     private int _waking;
     internal bool Ready => _ready.Task.IsCompletedSuccessfully && _ready.Task.Result;
     internal DesktopNativePresentation(DesktopGrants broker)
     {
-        _broker = broker;
+        // Reading this property takes the admission lock, which `Wake` runs
+        // under, so the latch must never be the one to do it.
+        var admission = broker.Admission;
         _thread = new Thread(() =>
         {
             try
@@ -28,9 +28,8 @@ internal sealed class DesktopNativePresentation : IDisposable
                 using var dispatcher = new Control();
                 dispatcher.CreateControl();
                 _ = dispatcher.Handle;
-                _dispatcher = dispatcher;
                 using var context = new ApplicationContext();
-                _context = context;
+                _end = context.ExitThread;
                 using var timer = new System.Windows.Forms.Timer { Interval = 200 };
                 var failed = false;
                 Form? notice = null;
@@ -96,8 +95,8 @@ internal sealed class DesktopNativePresentation : IDisposable
                 }
                 timer.Tick += (_, _) => Update();
                 _update = Update;
-                broker.Admission.RequestsChanged += Wake;
                 timer.Start();
+                if (!_loop.Open(action => dispatcher.BeginInvoke(action), () => admission.RequestsChanged += Wake)) return;
                 _ready.TrySetResult(true);
                 Application.Run(context);
                 notice?.Dispose();
@@ -110,6 +109,7 @@ internal sealed class DesktopNativePresentation : IDisposable
                 broker.ApprovalPresentationAvailable = false;
                 broker.Stop("native_presentation_unavailable");
             }
+            finally { _loop.Ended(() => admission.RequestsChanged -= Wake); }
         })
         { IsBackground = true, Name = "MachineControlSafetyPresentation" };
         _thread.SetApartmentState(ApartmentState.STA);
@@ -187,9 +187,9 @@ internal sealed class DesktopNativePresentation : IDisposable
         {
             // Drain native input before activation so choosing this button
             // cannot immediately count as a later human takeover.
+            var ticket = broker.Ticket();
             broker.Activity.AcknowledgeOperatorInput();
-            broker.Admission.Refresh();
-            if (needsApproval) broker.Admission.Approve(id); else broker.Admission.StartNow(id);
+            broker.Grant(ticket, () => { if (needsApproval) broker.Admission.Approve(id); else broker.Admission.StartNow(id); });
             form.Close();
         });
         var delays = new ContextMenuStrip();
@@ -203,8 +203,9 @@ internal sealed class DesktopNativePresentation : IDisposable
             {
                 try
                 {
+                    var ticket = broker.Ticket();
                     broker.Activity.AcknowledgeOperatorInput();
-                    if (needsApproval) broker.Admission.Approve(id, seconds); else broker.Admission.Postpone(id, seconds);
+                    broker.Grant(ticket, () => { if (needsApproval) broker.Admission.Approve(id, seconds); else broker.Admission.Postpone(id, seconds); });
                     form.Close();
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -216,7 +217,7 @@ internal sealed class DesktopNativePresentation : IDisposable
             };
             delays.Items.Add(item);
         }
-        Button(form, needsApproval ? "Decline" : "Cancel", 294, 155 + extra, () => { broker.Admission.CancelFromOperator(id); form.Close(); });
+        Button(form, needsApproval ? "Decline" : "Cancel", 294, 155 + extra, () => { broker.CancelRequest(id); form.Close(); });
         Button(form, "Turn off access", 18, 200 + extra, () => { broker.Stop("stopped_by_person"); form.Close(); });
         var footer = Text("Desktop yields to your clicks, typing and scrolling. Browser work continues.", 245 + extra, 36);
         footer.Name = "notice-error"; form.Controls.Add(footer);
@@ -226,14 +227,11 @@ internal sealed class DesktopNativePresentation : IDisposable
     private void Wake()
     {
         if (Interlocked.Exchange(ref _waking, 1) != 0) return;
-        try { _dispatcher?.BeginInvoke(_update!); }
-        catch (InvalidOperationException) { }
+        _loop.Post(_update);
     }
     public void Dispose()
     {
-        _broker.Admission.RequestsChanged -= Wake;
-        if (_dispatcher is { } dispatcher && !dispatcher.IsDisposed)
-        { try { dispatcher.BeginInvoke(() => _context?.ExitThread()); } catch (InvalidOperationException) { } }
+        _loop.Close(() => _end());
         _thread.Join(TimeSpan.FromSeconds(3));
     }
     private sealed class SafetyForm(bool withoutActivation) : Form

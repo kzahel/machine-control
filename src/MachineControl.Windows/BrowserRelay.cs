@@ -46,13 +46,16 @@ internal sealed class BrowserRelay : IBrowserPolicy, IDisposable
     internal BrowserRelay(DesktopGrants grants)
     {
         _grants = grants;
-        _host = new SharedBrowserHost(SharedBrowserHost.Packaged(), Receive, NativeCheck, Failed);
+        // A profile that connects can complete a saved choice. Look now, not at
+        // the next idle check.
+        _host = new SharedBrowserHost(SharedBrowserHost.Packaged(), Receive, NativeCheck, Failed, grants.Pace.Wake);
         grants.BrowserPolicy = this;
         grants.Admission.Bind(frame => _host.Call(frame));
     }
     public bool Allows(string scope) => _stopped == 0 && _host.Alive &&
         (_host.State["effectiveScopes"] as JsonArray)?.Any(value => value?.GetValue<string>() == scope) == true;
     public object Profiles => _host.State["profiles"]?.DeepClone() ?? new JsonArray();
+    public string UsableProfiles => _host.UsableProfiles;
     internal bool PolicyAvailable => _host.Alive;
     internal object State => new
     {

@@ -24,21 +24,26 @@ internal static class DesktopSafety
 
     internal static void RefreshAvailability(DesktopGrants broker)
     {
+        var observation = broker.BeginObservation();
         var active = NativeMethods.WTSGetActiveConsoleSessionId();
         var sameConsole = active == (uint)RuntimeProfile.SessionId;
         // 0xFFFFFFFF is a console transition with no attached session; it is
         // unavailability, not proof that another logon holds the screen.
         broker.SetReady(Ready(), sameConsole && SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) == true,
             sameConsole ? SessionStateInspector.ConsoleIdentity((uint)RuntimeProfile.SessionId) : null,
-            consoleElsewhere: !sameConsole && active != uint.MaxValue);
+            consoleElsewhere: !sameConsole && active != uint.MaxValue, observation: observation);
     }
 
     internal static string? Check(Request request, string generation, int? resolvedProcess = null)
     {
         if (ExternalCheck is { } external) return external(request, generation, resolvedProcess);
         if (Broker is not { } broker) return null;
-        RefreshAvailability(broker);
-        var refusal = broker.Authorize(request, generation);
+        string? refusal;
+        lock (broker.Gate)
+        {
+            RefreshAvailability(broker);
+            refusal = broker.Authorize(request, generation);
+        }
         if (refusal is not null) return refusal;
         if (DesktopGrants.ScopeFor(request.Operation) != "control") return null;
         if (OwnProcess(resolvedProcess ?? request.ProcessId) || OwnWindow(new IntPtr(request.Hwnd ?? 0)))

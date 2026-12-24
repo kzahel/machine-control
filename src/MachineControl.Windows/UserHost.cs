@@ -85,7 +85,6 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
                 if (!GetNamedPipeClientProcessId(server.SafePipeHandle, out _)) throw new InvalidDataException("Unknown channel peer");
                 await AdmissionChannel.RunAsync(server, reader, opening, grants,
                     (request, fence, cancellation) => ExecuteAsync(request, caller, cancellation, fence), stop.Token,
-                    refreshConsole: () => DesktopSafety.RefreshAvailability(grants),
                     preparedUnlockAvailable: () => DesktopLockedUse.Current?.LocallyEnrolled() == true,
                     preparedRenewal: DesktopLockedUse.Current);
                 return;
@@ -172,11 +171,11 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
     private async Task<Result> ExecuteAsync(Request request, string caller, CancellationToken cancellationToken, ControlOwnership? ownership = null)
     {
         request = request with { ControlOwnership = ownership };
-        if (grants is not null) DesktopSafety.RefreshAvailability(grants);
-        var admittedGeneration = grants?.GenerationFor(request.Operation) ?? Generation;
-        var result = Envelope(request);
+        T Decide<T>(Func<T> decision) => grants is null ? decision() : grants.Decide(decision);
         string? OwnershipRefusal() => ownership is null ? null : grants!.Admission.Authorize(ownership.Owner, ownership.Intent, ownership.Session, ownership.Generations);
-        if (OwnershipRefusal() is { } ownerDenied) return result with { ErrorCode = ownerDenied };
+        var (admittedGeneration, ownerRefusal) = Decide(() => (grants?.GenerationFor(request.Operation) ?? Generation, OwnershipRefusal()));
+        var result = Envelope(request);
+        if (ownerRefusal is { } ownerDenied) return result with { ErrorCode = ownerDenied };
         if (request.ExpectedGeneration is not null && request.ExpectedGeneration != admittedGeneration)
             return result with { ErrorCode = "stale_generation", Message = "Runtime generation changed" };
         if (!Operations.Contains(request.Operation, StringComparer.Ordinal) &&
@@ -209,7 +208,7 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
         }
         if (grants is not null)
         {
-            DesktopSafety.RefreshAvailability(grants);
+            grants.Observe();
             if (request.Operation == "grant.revoke")
             {
                 var (revoked, retained) = grants.RevokeFromCaller();
@@ -294,13 +293,13 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
         }
         if (browser is not null && BrowserWire.Operations.Contains(request.Operation, StringComparer.Ordinal))
         {
-            if (request.Operation != "browser.profiles" && grants?.Authorize(request, request.ExpectedGeneration) is { } denied)
+            if (request.Operation != "browser.profiles" && Decide(() => grants?.Authorize(request, request.ExpectedGeneration)) is { } denied)
                 return Envelope(request) with { ErrorCode = denied, Data = DesktopGrants.RefusalData(request.Operation, denied) };
             return await browser.ExecuteAsync(request, Envelope(request), cancellationToken, ownership is not null);
         }
         // Report disabled access or required task negotiation before physical
         // unavailability. The worker rechecks the same authority before effects.
-        if (grants?.Authorize(request, admittedGeneration) is { } accessDenied)
+        if (Decide(() => grants?.Authorize(request, admittedGeneration)) is { } accessDenied)
             return result with
             {
                 ErrorCode = accessDenied,
@@ -313,8 +312,7 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
         {
             var generation = admittedGeneration;
             token.ThrowIfCancellationRequested();
-            if (grants is not null) DesktopSafety.RefreshAvailability(grants);
-            var refusal = OwnershipRefusal() ?? grants?.Authorize(request, generation);
+            var refusal = Decide(() => OwnershipRefusal() ?? grants?.Authorize(request, generation));
             if (refusal is not null) return Envelope(request) with
             {
                 ErrorCode = refusal,

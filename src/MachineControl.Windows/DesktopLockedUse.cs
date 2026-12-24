@@ -24,6 +24,9 @@ internal sealed class DesktopLockedUse(DesktopGrants grants, CancellationToken s
         internal bool Unlocked;
         internal bool Complete;
         internal bool ServiceStarted;
+        /// The guardian as Windows listed it when the service reported it.
+        internal (int Id, string? Name)? Guardian;
+        internal readonly CoveredRelock Relock = new();
         internal readonly ResidentExtensions Extensions = new();
     }
 
@@ -103,13 +106,18 @@ internal sealed class DesktopLockedUse(DesktopGrants grants, CancellationToken s
         };
     }
 
-    internal void Enable(bool enabled)
+    /// Can wait for the file system and services: never with the lock held.
+    internal static void RequirePrepared()
     {
-        if (enabled && !Prepared()) throw new InvalidOperationException("Set up covered desktop access for this account first");
+        if (!Prepared()) throw new InvalidOperationException("Set up covered desktop access for this account first");
+    }
+
+    internal void Enable(bool enabled, bool loading = false)
+    {
         lock (grants.Gate)
         {
             if (_lease is not null) throw new InvalidOperationException("Finish the locked-screen task and relock before changing setup");
-            grants.PrepareConsole(enabled);
+            grants.PrepareConsole(enabled, loading);
         }
     }
 
@@ -155,14 +163,29 @@ internal sealed class DesktopLockedUse(DesktopGrants grants, CancellationToken s
                 lease.Extensions.Fail();
                 grants.Admission.Pause("desktop", "relock_pending");
             }
-            if (lease.Ending && (lease.Complete || !lease.ServiceStarted) && locked)
+            if (lease.Ending && lease.Relock.Over(lease.Complete, lease.ServiceStarted, locked, () => Gone(lease.Guardian)))
             {
+                if (lease.Relock.Lost) grants.Journal?.Diagnostic("locked_use.guardian", "completion_report_lost");
                 _lease = null;
                 lease.Done.Cancel();
                 DesktopSafety.CoverProcessId = 0;
                 grants.Admission.Resume("desktop", "relock_pending");
             }
         }
+    }
+
+    /// A process ID can be reused, but hardly by the same program while this
+    /// lease lasts; that would only prolong it. The list needs no access to the
+    /// SYSTEM process, which this resident could not open.
+    private static bool Gone((int Id, string? Name)? guardian) => guardian is not { } reported || ProcessName(reported.Id) is not { } name ||
+        reported.Name is not null && name != reported.Name;
+
+    private static string? ProcessName(int id)
+    {
+        string? name = null;
+        foreach (var process in System.Diagnostics.Process.GetProcesses())
+            using (process) if (process.Id == id) name = process.ProcessName;
+        return name;
     }
 
     internal Result Prepare(Request request, string generation, CancellationToken cancellation = default)
@@ -373,14 +396,19 @@ internal sealed class DesktopLockedUse(DesktopGrants grants, CancellationToken s
                     if (frame.RootElement.TryGetProperty("complete", out var completed) && completed.ValueKind == JsonValueKind.True &&
                         frame.RootElement.TryGetProperty("guardianExitCode", out var exit) && exit.ValueKind == JsonValueKind.Number && exit.TryGetInt32(out var code))
                         grants.Journal?.Diagnostic("locked_use.guardian", RelockExit.Reason(code));
+                    (int Id, string? Name)? reported = frame.RootElement.TryGetProperty("guardianPid", out var guardian) &&
+                        guardian.ValueKind == JsonValueKind.Number ? (guardian.GetInt32(), ProcessName(guardian.GetInt32())) : null;
                     object reply;
                     phase = "authorization";
                     lock (grants.Gate)
                     {
                         if (frame.RootElement.TryGetProperty("attemptStarted", out var started) && started.GetBoolean())
                             lease.ServiceStarted = true;
-                        if (frame.RootElement.TryGetProperty("guardianPid", out var guardian) && guardian.ValueKind == JsonValueKind.Number)
-                            DesktopSafety.CoverProcessId = guardian.GetInt32();
+                        if (reported is { } launched)
+                        {
+                            lease.Guardian = launched;
+                            DesktopSafety.CoverProcessId = launched.Id;
+                        }
                         if (frame.RootElement.TryGetProperty("physicalTakeover", out var takeover) && takeover.GetBoolean())
                             grants.Activity.CoveredTakeover();
                         if (frame.RootElement.TryGetProperty("complete", out var complete) && complete.GetBoolean())

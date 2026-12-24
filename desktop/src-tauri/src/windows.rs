@@ -35,6 +35,31 @@ pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
 
+/// The system-wide monotonic counter, which is the resident's clock too.
+pub fn now() -> i64 {
+    let mut now = 0;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+    }
+    now
+}
+
+/// Records when a person, or a restore on their behalf, gave this command. The
+/// resident refuses to enable access that was stopped or reduced since, also
+/// by its own Stop shortcut or notice, which this app learns of only later.
+pub fn stamp(command: &mut Value) {
+    if command.is_object() && command.get("issuedAt").is_none() {
+        command["issuedAt"] = json!(now());
+    }
+}
+
+/// Stop was used here after this command was given.
+fn overtaken(command: &Value) -> bool {
+    command["operatorEpoch"]
+        .as_u64()
+        .is_some_and(|value| value != epoch())
+}
+
 /// Private inherited handshake identifies the native Stop message window.
 /// Posting never waits for IPC, provider work, or a Tauri event-loop reply.
 pub fn stop() -> Result<Value, String> {
@@ -376,23 +401,38 @@ fn is_change_report(value: &Value) -> bool {
     value["event"] == "changed"
 }
 
-pub fn command(command: Value) -> Result<Value, String> {
-    let reads = reads_only(command["method"].as_str().unwrap_or(""));
+/// Whether the status loop has something new to show. It retries a saved choice
+/// itself at each poll, so one that restored nothing must not start the next.
+fn changes_status(method: &str, result: &Result<Value, String>) -> bool {
+    match method {
+        "access_startup_restore" => result.as_ref().is_ok_and(|reply| reply["restored"] == true),
+        _ => !reads_only(method),
+    }
+}
+
+pub fn command(mut command: Value) -> Result<Value, String> {
+    stamp(&mut command);
+    let method = command["method"].as_str().unwrap_or("").to_owned();
     let result = dispatch(command);
-    if !reads {
+    if changes_status(&method, &result) {
         crate::state_poll::changed();
     }
     result
+}
+
+/// How long the resident's monitor has not published. An idle one renews its
+/// snapshot for a poll, and one that never published counts from its start.
+fn monitor_lost(reply: &Value) -> bool {
+    reply["state"]["stateAgeMs"]
+        .as_u64()
+        .is_some_and(|age| age > 30_000)
 }
 
 fn dispatch(command: Value) -> Result<Value, String> {
     if command["method"] == "stop" {
         return stop();
     }
-    if command["operatorEpoch"]
-        .as_u64()
-        .is_some_and(|value| value != epoch())
-    {
+    if overtaken(&command) {
         return Err("Operator work cancelled by Stop".into());
     }
     // Reject overload instead of growing a queue behind a slow companion.
@@ -403,10 +443,7 @@ fn dispatch(command: Value) -> Result<Value, String> {
         // with operator/update work as a lost resident.
         return Ok(json!({"ok":true,"busy":true}));
     };
-    if command["operatorEpoch"]
-        .as_u64()
-        .is_some_and(|value| value != epoch())
-    {
+    if overtaken(&command) {
         return Err("Operator work cancelled by Stop".into());
     }
     let app = APP.get().ok_or("Operator unavailable")?;
@@ -497,6 +534,10 @@ fn dispatch(command: Value) -> Result<Value, String> {
     }
     let mut owner = RUNTIME.lock().map_err(|e| e.to_string())?;
     let runtime = owner.as_mut().ok_or("Resident unavailable")?;
+    // Waiting for the owner, or for setup to restart it, can take seconds.
+    if overtaken(&command) {
+        return Err("Operator work cancelled by Stop".into());
+    }
     let mut reply = match runtime.call(&command) {
         Ok(value) => value,
         Err(error) => {
@@ -516,13 +557,7 @@ fn dispatch(command: Value) -> Result<Value, String> {
             .unwrap_or("Native operation failed")
             .into());
     }
-    if command["method"] == "state"
-        && reply["state"]["stateAgeMs"]
-            .as_u64()
-            .is_some_and(|age| age > 30_000)
-    {
-        // Status polls read a snapshot from the resident's monitor, which an
-        // idle one renews for the poll. A monitor that does not answer is lost.
+    if command["method"] == "state" && monitor_lost(&reply) {
         crate::diagnostics::record("companion.state_timeout");
         STOP_WINDOW.store(0, Ordering::Release);
         owner.take();
@@ -530,7 +565,8 @@ fn dispatch(command: Value) -> Result<Value, String> {
         recover();
         return Err("Resident stopped responding; restarting it".into());
     }
-    if command["method"] == "state" {
+    // Before its first snapshot the resident has no state to show yet.
+    if command["method"] == "state" && reply["busy"] != true {
         reply["state"]["uac"]["setupError"] =
             json!(UAC_SETUP_ERROR.lock().map_err(|e| e.to_string())?.clone());
         reply["state"]["lockedUse"]["setupError"] =
@@ -643,6 +679,43 @@ mod tests {
         for method in ["pause", "surface.configure", "permission.uac", ""] {
             assert!(!reads_only(method));
         }
+    }
+
+    #[test]
+    fn a_saved_choice_that_restored_nothing_does_not_start_the_next_poll() {
+        let restore = "access_startup_restore";
+        assert!(!changes_status(restore, &Err("not ready".into())));
+        assert!(!changes_status(
+            restore,
+            &Ok(json!({"ok":true, "restored":false}))
+        ));
+        assert!(changes_status(
+            restore,
+            &Ok(json!({"ok":true, "restored":true}))
+        ));
+        assert!(changes_status("surface.configure", &Err("refused".into())));
+        assert!(!changes_status("state", &Ok(json!({"ok":true}))));
+    }
+
+    #[test]
+    fn a_monitor_that_never_published_is_lost_after_the_same_time() {
+        let first = |age: u64| json!({"ok":true, "busy":true, "state":{"unpublished":true, "stateAgeMs":age}});
+        assert!(!monitor_lost(&first(5_000)));
+        assert!(monitor_lost(&first(30_001)));
+        assert!(!monitor_lost(&json!({"ok":true, "busy":true})));
+    }
+
+    #[test]
+    fn a_command_keeps_the_time_it_was_first_given() {
+        let mut first = json!({"method":"surface.configure"});
+        stamp(&mut first);
+        let given = first["issuedAt"].as_i64().unwrap();
+        assert!(given > 0);
+        stamp(&mut first);
+        assert_eq!(first["issuedAt"], given);
+        let mut later = json!({"method":"surface.configure"});
+        stamp(&mut later);
+        assert!(later["issuedAt"].as_i64().unwrap() >= given);
     }
 
     #[test]

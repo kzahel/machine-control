@@ -22,6 +22,10 @@
     <Compile Include="../../src/MachineControl.Windows/DesktopInputHooks.cs" Link="DesktopInputHooks.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopUacEpoch.cs" Link="DesktopUacEpoch.cs" />
     <Compile Include="../../src/MachineControl.Windows/BoundedRetry.cs" Link="BoundedRetry.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopOperator.cs" Link="DesktopOperator.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopStartupRestore.cs" Link="DesktopStartupRestore.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopLoopLatch.cs" Link="DesktopLoopLatch.cs" />
+    <Compile Include="../../src/MachineControl.Windows/CoveredRelock.cs" Link="CoveredRelock.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopJournal.cs" Link="DesktopJournal.cs" />
     <Compile Include="../../src/MachineControl.Windows/CompanionBinaryIdentity.cs" Link="CompanionBinaryIdentity.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopHelperSignature.cs" Link="DesktopHelperSignature.cs" />

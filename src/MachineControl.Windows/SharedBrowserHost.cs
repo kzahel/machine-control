@@ -21,6 +21,8 @@ internal sealed class SharedBrowserHost : IDisposable
     private readonly Action _failed;
     private readonly Action<JsonObject> _receive;
     private readonly Func<JsonObject, bool> _native;
+    private readonly Action? _profilesChanged;
+    private string _usableProfiles = "";
     private JsonObject _state = new();
     private int _disposed;
     private int _faulted;
@@ -32,10 +34,14 @@ internal sealed class SharedBrowserHost : IDisposable
     internal string? Failure => Volatile.Read(ref _failure);
     internal bool Alive => _faulted == 0 && _disposed == 0 && !_process.HasExited;
     internal JsonObject State => (JsonObject)Volatile.Read(ref _state).DeepClone();
+    /// The connected, enabled profiles, for comparison only.
+    internal string UsableProfiles => Volatile.Read(ref _usableProfiles);
 
-    internal SharedBrowserHost(ProcessStartInfo start, Action<JsonObject> receive, Func<JsonObject, bool> native, Action failed)
+    /// `profilesChanged` runs on the thread that reads replies: never block it.
+    internal SharedBrowserHost(ProcessStartInfo start, Action<JsonObject> receive, Func<JsonObject, bool> native, Action failed,
+        Action? profilesChanged = null)
     {
-        _receive = receive; _native = native; _failed = failed;
+        _receive = receive; _native = native; _failed = failed; _profilesChanged = profilesChanged;
         start.UseShellExecute = false; start.CreateNoWindow = true;
         start.RedirectStandardInput = true; start.RedirectStandardOutput = true; start.RedirectStandardError = true;
         start.Environment.Clear();
@@ -213,7 +219,7 @@ internal sealed class SharedBrowserHost : IDisposable
                     else if (!id.StartsWith("native-reply:", StringComparison.Ordinal)) throw new IOException("Unknown shared runtime reply");
                 }
                 else if (type == "browser.state")
-                    Volatile.Write(ref _state, frame["state"]!.AsObject());
+                    Publish(frame["state"]!.AsObject());
                 else if (type == "native.check")
                 {
                     _ = Task.Run(async () =>
@@ -245,6 +251,17 @@ internal sealed class SharedBrowserHost : IDisposable
         catch (Exception ex) when (ex is IOException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or ObjectDisposedException)
         { Fault(ex is System.Text.Json.JsonException ? "ipc_invalid_json" : ex is IOException ? "ipc_read_failed" : "ipc_invalid_frame"); }
         finally { Fault("ipc_closed"); }
+    }
+
+    private void Publish(JsonObject state)
+    {
+        Volatile.Write(ref _state, state);
+        var usable = string.Join(',', (state["profiles"] as JsonArray ?? [])
+            .Where(profile => profile?["connected"]?.GetValue<bool>() == true && profile["enabled"]?.GetValue<bool>() == true)
+            .Select(profile => profile!["profileId"]!.GetValue<string>()).Order(StringComparer.Ordinal));
+        if (usable == _usableProfiles) return;
+        Volatile.Write(ref _usableProfiles, usable);
+        _profilesChanged?.Invoke();
     }
 
     private async Task EventsAsync()

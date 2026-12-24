@@ -29,6 +29,7 @@ internal sealed class AccessAdmission(object? gate = null)
     /// A task appeared, ended or changed state. Raised with `Gate` held, so a
     /// handler may only post work elsewhere.
     internal event Action? RequestsChanged;
+    internal bool Bound { get { lock (Gate) return _invoke is not null; } }
     internal void Invalidate()
     {
         lock (Gate)

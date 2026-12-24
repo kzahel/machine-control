@@ -8,4 +8,6 @@ internal interface IBrowserPolicy
     void Stop();
     void Refresh() { }
     object Profiles { get; }
+    /// The connected, enabled profiles, for comparison only.
+    string UsableProfiles => "";
 }

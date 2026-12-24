@@ -158,6 +158,13 @@ fn check_update(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<V
 /// other operator work held the resident (`busy`) is retried, never mistaken
 /// for a state without access.
 pub(crate) fn native_blocking(app: &tauri::AppHandle, command: Value) -> Result<Value, String> {
+    // Retries below keep the time of the first attempt.
+    #[cfg(target_os = "windows")]
+    let command = {
+        let mut command = command;
+        windows::stamp(&mut command);
+        command
+    };
     // Longer than one companion call, which may hold the resident for 15 s.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
@@ -300,6 +307,7 @@ async fn operator_dispatch(app: tauri::AppHandle, command: Value) -> Result<Valu
             return windows::stop();
         }
         command["operatorEpoch"] = json!(windows::epoch());
+        command["issuedAt"] = json!(windows::now());
     }
     #[cfg(target_os = "macos")]
     let state_request = command["method"] == "state";

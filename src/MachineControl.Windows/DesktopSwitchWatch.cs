@@ -4,28 +4,28 @@ using Forms = System.Windows.Forms;
 namespace MachineControl.Windows;
 
 /// Windows reports each input-desktop switch (UAC, lock) on an owned thread
-/// that otherwise sleeps. The callback receives the switch's own tick count.
+/// that otherwise sleeps.
 internal sealed class DesktopSwitchWatch : IDisposable
 {
     private readonly Thread _thread;
     private readonly ManualResetEventSlim _started = new();
-    private Forms.Control? _dispatcher;
+    private readonly DesktopLoopLatch _loop = new();
     private volatile bool _watching;
     /// False means that switches must be polled for.
     internal bool Watching => _watching;
 
-    internal DesktopSwitchWatch(Action<uint> switched)
+    internal DesktopSwitchWatch(Action switched)
     {
         _thread = new Thread(() =>
         {
             var hook = IntPtr.Zero;
-            Callback callback = (_, _, _, _, _, _, at) => switched(at);
+            Callback callback = (_, _, _, _, _, _, _) => switched();
             try
             {
                 using var dispatcher = new Forms.Control();
                 dispatcher.CreateControl();
                 _ = dispatcher.Handle;
-                _dispatcher = dispatcher;
+                if (!_loop.Open(action => dispatcher.BeginInvoke(action))) return;
                 // EVENT_SYSTEM_DESKTOPSWITCH, delivered to this thread's queue.
                 hook = SetWinEventHook(0x20, 0x20, IntPtr.Zero, callback, 0, 0, 0);
                 _watching = hook != IntPtr.Zero;
@@ -35,6 +35,7 @@ internal sealed class DesktopSwitchWatch : IDisposable
             finally
             {
                 _watching = false;
+                _loop.Ended();
                 if (hook != IntPtr.Zero) UnhookWinEvent(hook);
                 GC.KeepAlive(callback);
                 _started.Set();
@@ -48,8 +49,7 @@ internal sealed class DesktopSwitchWatch : IDisposable
 
     public void Dispose()
     {
-        try { _dispatcher?.BeginInvoke(Forms.Application.ExitThread); }
-        catch (InvalidOperationException) { }
+        _loop.Close(Forms.Application.ExitThread);
         _thread.Join(TimeSpan.FromSeconds(3));
     }
 

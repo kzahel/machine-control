@@ -47,10 +47,10 @@ internal static class DesktopUacWorker
         using var identity = WindowsIdentity.GetCurrent();
         if (!identity.IsSystem || RuntimeProfile.SessionId == 0) throw new UnauthorizedAccessException("UAC worker requires SYSTEM in a console session");
         var epoch = new DesktopUacEpoch();
-        string Observe() => epoch.Observe(DesktopController.GetInputDesktopName(), (uint)Environment.TickCount);
+        string Observe() => epoch.Observe(DesktopController.GetInputDesktopName());
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         var pace = new DesktopPace(fast: TimeSpan.FromMilliseconds(100));
-        using var switches = new DesktopSwitchWatch(at => { epoch.Switched(at); pace.Wake(); });
+        using var switches = new DesktopSwitchWatch(() => { epoch.Switched(); pace.Wake(); });
         var active = 0;
         Process? resident = null;
         // Between requests Windows reports each desktop switch and the
@@ -91,15 +91,15 @@ internal static class DesktopUacWorker
             Interlocked.Exchange(ref active, 1);
             pace.KeepFast();
             var desktop = DesktopController.GetInputDesktopName();
-            var requestEpoch = epoch.Observe(desktop, (uint)Environment.TickCount);
+            var requestEpoch = epoch.Observe(desktop);
             var generation = frame.Generation + ":uac:" + requestEpoch;
             var request = frame.Request with { ExpectedGeneration = null };
             DesktopSafety.OperatorProcessId = frame.OperatorPid;
-            DesktopSafety.ExternalCheck = (_, _, resolvedPid) =>
+            string? DesktopChanged() => NativeMethods.WTSGetActiveConsoleSessionId() != (uint)RuntimeProfile.SessionId ||
+                SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) != false ||
+                DesktopController.GetInputDesktopName() != desktop ? "desktop_changed" : null;
+            DesktopSafety.ExternalCheck = (_, _, resolvedPid) => epoch.Check(requestEpoch, DesktopChanged, () =>
             {
-                if (NativeMethods.WTSGetActiveConsoleSessionId() != (uint)RuntimeProfile.SessionId ||
-                    SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) != false || DesktopController.GetInputDesktopName() != desktop) return "desktop_changed";
-                if (epoch.Current != requestEpoch) return "desktop_changed";
                 var consentPid = desktop == "Winlogon" ? ConsentPid((uint)RuntimeProfile.SessionId) : 0;
                 var denial = DesktopUacPolicy.Refusal(frame.Request, true, true, desktop, consentPid > 0);
                 if (denial is not null) return denial;
@@ -117,7 +117,7 @@ internal static class DesktopUacWorker
                     return response.TryGetProperty("error", out var error) ? error.GetString() : null;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or JsonException) { return "uac_authority_lost"; }
-            };
+            });
             Result result;
             byte[]? capture = null;
             try

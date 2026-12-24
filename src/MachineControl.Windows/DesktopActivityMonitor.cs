@@ -15,11 +15,10 @@ internal sealed class DesktopActivityMonitor : IDisposable
     private readonly DesktopInputHooks _hooks;
     private IntPtr _keyboard, _mouse;
     private Hook? _keyCallback, _mouseCallback;
-    private Forms.Control? _dispatcher;
+    private readonly DesktopLoopLatch _loop = new();
     private long _physical;
     private long _injectedKeyboard;
     private long _injectedMouse;
-    private int _stopping;
     private uint? _idleEvent;
     private long _idleChanged;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -42,7 +41,7 @@ internal sealed class DesktopActivityMonitor : IDisposable
     internal void Refresh()
     {
         var activeDesktop = _grants.Admission.HasActiveDesktopSession;
-        if (_hooks.Want(_grants.Pace.Polling || activeDesktop)) Post(Step);
+        if (_hooks.Want(_grants.Pace.Polling || activeDesktop)) _loop.Post(_step);
         var same = NativeMethods.WTSGetActiveConsoleSessionId() == (uint)RuntimeProfile.SessionId;
         var locked = same ? SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) : null;
         var physical = Volatile.Read(ref _physical);
@@ -69,13 +68,8 @@ internal sealed class DesktopActivityMonitor : IDisposable
         unknownBlocksAdmission = true
     };
 
-    private Action? _step;
-    private void Step() => _step?.Invoke();
-    private void Post(Action action)
-    {
-        try { _dispatcher?.BeginInvoke(action); }
-        catch (InvalidOperationException) { } // The thread ended; the hooks report unhealthy.
-    }
+    /// Set before the loop opens. Runs only on the owned thread.
+    private Action _step = () => { }, _end = () => { };
 
     private bool Install()
     {
@@ -122,23 +116,23 @@ internal sealed class DesktopActivityMonitor : IDisposable
             using var dispatcher = new Forms.Control();
             dispatcher.CreateControl();
             _ = dispatcher.Handle;
-            _step = () =>
-            {
-                if (Volatile.Read(ref _stopping) != 0) { context.ExitThread(); return; }
-                // While in use this repeats, renewing the hooks and proving that
-                // this thread still pumps messages. Otherwise the thread sleeps.
-                timer.Enabled = _hooks.Step();
-            };
-            timer.Tick += (_, _) => Step();
-            _dispatcher = dispatcher;
+            // While in use this repeats, renewing the hooks and proving that
+            // this thread still pumps messages. Otherwise the thread sleeps.
+            _step = () => timer.Enabled = _hooks.Step();
+            timer.Tick += (_, _) => _step();
+            _end = context.ExitThread;
+            if (!_loop.Open(action => dispatcher.BeginInvoke(action))) return;
             _ready.TrySetResult(true);
+            _step(); // For a use that began before the loop opened.
             Forms.Application.Run(context);
         }
-        catch (Exception) { _ready.TrySetResult(false); }
+        catch (Exception) { }
         finally
         {
+            _loop.Ended();
             _hooks.Abandon();
             Remove();
+            _ready.TrySetResult(false);
         }
     }
 
@@ -162,8 +156,7 @@ internal sealed class DesktopActivityMonitor : IDisposable
     {
         _grants.Admission.RefreshAvailability = null;
         _grants.AwaitInput = null; _grants.DisplayedInputReady = null;
-        Volatile.Write(ref _stopping, 1);
-        Post(Step);
+        _loop.Close(() => _end());
         _thread.Join(TimeSpan.FromSeconds(3));
     }
     private delegate IntPtr Hook(int code, IntPtr message, IntPtr data);
