@@ -1,18 +1,13 @@
 //! Pace of the shared app's status and update loops.
 //!
 //! While the resident is in use, or Settings is open, the loops run each
-//! second. Otherwise the macOS resident reports changes itself, and the loops
-//! only look every ten seconds in case a report was lost. The Windows and
-//! Linux residents do not report changes yet, so there they stay at a second.
+//! second. Otherwise each platform's resident reports changes itself, and the
+//! loops only look every ten seconds in case a report was lost.
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 const FAST: Duration = Duration::from_secs(1);
-const IDLE: Duration = if cfg!(target_os = "macos") {
-    Duration::from_secs(10)
-} else {
-    FAST
-};
+const IDLE: Duration = Duration::from_secs(10);
 
 /// One lock for both values: what a loop read is only comparable with the
 /// changes counted at the same moment.

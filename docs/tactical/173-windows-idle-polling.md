@@ -111,28 +111,24 @@ in place of the desktop app. Windows of about 15 s and 20 s, one run each.
 | Every 1 s, as the app does now | 19.2% | 4.4% | 1.05 s |
 | Every 10 s | 18.4% | 1.2% | 0.03 s |
 
-`WindowsUnlock.Contracts --idle-live`, same build, in the VM's signed-in session:
+`WindowsUnlock.Contracts --idle-live` and `tests/windows/static.ps1` passed on
+the reworked commit `25b20824` in the Windows 11 ARM64 VM (2026-12-24):
 
-- Idle hooks receive no input. A request from idle had healthy hooks after 10
-  and 20 ms (two runs), and they stop again after it ends.
-- A lock woke the idle resident about 1 ms after Windows reported it locked.
-- Desktop switches, including the lock's, are reported to the watch that the
-  UAC worker uses. This ran as the signed-in user, not as SYSTEM.
-
-`WindowsDesktop.Contracts` covers the same rules with a controlled clock,
-including a stuck loop, hooks that fail to start, and bounded retries. For the
-rework it adds a lock while the hooks start, a console change during a renewal,
-withdrawals that overtake an enable, reductions that wait for nothing, a restore
-that keeps failing until Chrome connects, and disposal during startup. Its idle
-fixtures pass on macOS too.
+- `static.ps1`: all five .NET projects built with 0 warnings/errors and passed
+  `dotnet format --verify-no-changes`; `WindowsUnlock.Contracts`,
+  `WindowsDesktop.Contracts` (including `RetainedPipeProxyFixtures` and all
+  idle fixtures), and `admission.test.mjs` (49/49) passed.
+- `--idle-live` (signed-in session): request from idle opened as `announcing`,
+  both keyboard and mouse hooks were removed when idle, re-armed in 13 ms on
+  request, 0 checks ran in 9 s idle, desktop switch reported within 28 ms, and
+  lock woke the idle resident immediately.
+- Idle CPU at 10 s polling (44.7 s window): 1.3% of one core (1.01% resident +
+  0.28% policy process).
+- `desktop/src-tauri/src/state_poll.rs` now uses the 10 s idle interval on
+  Windows as well.
 
 ## Open
 
-- The reworked resident has not run on Windows. `--idle-live` must be repeated;
-  it now also checks the mouse hook and the state of a request from idle.
-- `desktop/src-tauri/src/state_poll.rs` keeps Windows at one second. `windows.rs`
-  now reports commands, resident changes, exit and finished setup to it, so it
-  can use ten.
 - `windows.rs` is type-checked for ARM64 Windows with its tests, but has not been
   linked or run there. The packaged app has not been measured.
 - Not run live: the UAC worker as SYSTEM, a covered task and its relock, a lost

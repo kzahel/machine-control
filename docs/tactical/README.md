@@ -1,8 +1,16 @@
 # Implementation Tacticals
 
+- [174 — Linux idle polling](174-linux-idle-polling.md)
+  slows idle checks to 10 s, reads logind in process in `activityd`, closes
+  input devices while idle, and converts resident helper loops to blocking wakes.
+
+- [173 — Windows idle polling](173-windows-idle-polling.md)
+  slows idle checks to 10 s, uninstalls low-level input hooks while idle,
+  rechecks console/activity under the admission gate, and bounds helper retries.
+
 - [172 — macOS idle polling](172-macos-idle-polling.md)
-  slows the existing safety checks while nothing uses the Mac; Windows and
-  Linux follow.
+  reads console state in process, slows idle checks and the root helper to
+  10 s, disarms the ordinary input tap while idle, and fixes `PolicyHost.close`.
 
 - [171 — Keep Settings usable when access policy is unavailable](171-policy-unavailable-settings.md)
   records the 0.7.6 blank window, fail-closed UI repair and bounded policy

@@ -2,7 +2,9 @@
 
 Topic: `resident-idle-power`
 
-Status: macOS implemented, VM checks pass. Windows and Linux are not started.
+Status: macOS implemented, VM checks pass. Windows and Linux counterparts
+landed in [Tactical 173](173-windows-idle-polling.md) and
+[Tactical 174](174-linux-idle-polling.md).
 
 **Decision:** keep the existing safety checks and change only how often they
 run. In use, they run as before. Idle, they run about every ten seconds, and

@@ -75,25 +75,35 @@ recovery and notice readers, and the root observer opens a real character
 device. Breaking each wake, gate, age limit, Stop fence, device close, lease
 renewal and end marker in turn made it fail.
 
-**Open, needs Linux:**
+**Current, 2026-12-24 (Ubuntu 24.04.4 Wayland ARM64 VM, commit `60ebdc2b`):**
 
-- Idle CPU and wakeups of the resident, notice, policy and root observer.
-- The observer's logind read inside its service sandbox.
-- Lock, unlock, user switch and resume while idle; admission from idle; covered
-  use and relock; Stop from the notice, tray and shortcut.
-- Prompt exit of the notice on SIGTERM while idle.
+- Unit suites on real Linux (Python 3.12.3, PyGObject 3.48.2): 188 passed, 0
+  skipped (idle polling 59, activity 8, access 23, shutdown 1, plus 97 across
+  nine other Linux suites).
+- `activityd.py` under its real systemd sandbox (`MemoryDenyWriteExecute=yes`):
+  in-process logind read matches `loginctl`; 0 `loginctl` launches (down from
+  40 in 12 s); 0 `/dev/input` fds while idle (3 open in 8 ms on watch, closed
+  4.45 s after); observer idle CPU **3.1% -> 0.0%**, wakeups/s **11.3 -> 0**.
+- Full stack idle with access on (resident + notice + policy + observer): CPU
+  **4.16% -> 0.37%**, wakeups/s **122.5 -> 10.1**, `stateAgeMs` max 1254 ms.
+- Live behavior: task from idle (353 ms), Stop from idle (14 ms), notice
+  `SIGTERM` while idle (27 ms exit, access off by 61 ms), `SIGKILL` child exit
+  (7 ms), lock/unlock signals (384 ms / 859 ms).
+- `desktop/src-tauri/src/state_poll.rs` now uses the 10 s idle interval on
+  Linux as well.
 
-**Open:** an app update does not replace an installed root observer. The old one
-works with the new resident, but keeps launching `loginctl` until a person runs
-**Set up activity observer** again.
+**Open:**
 
-**Open:** while a screen is shared, `portal.py` converts and PNG-encodes every
-screen update, also when idle, although only a capture needs one. Nothing is
-encoded while the screen does not change or sharing is off. The likely fix is to
-keep the last raw RGB frame in the `appsink` and encode it in `Portal.capture`.
-It was left out because it replaces the capture pipeline, and neither PipeWire
-negotiation nor the frame could be checked without Linux.
-
-**Open:** the shared app loops stay at one second on Linux until
-`state_poll.rs` gives Linux the ten-second idle interval. The resident now
-reports the changes that needs.
+- Not yet run live on Linux: `cargo test` for `linux.rs` (`cargo` not installed
+  in the VM), user switching, suspend/resume, covered use and relock, and Stop
+  from the notice, tray, or shortcut.
+- Pre-existing issue reproduced on both `8a5d2a28` and `60ebdc2b`: sending
+  `SIGTERM` directly to the resident while its operator pipe is open aborts
+  Python (`_enter_buffered_busy`, exit -6); closing the pipe exits cleanly.
+- An app update does not replace an installed root observer. The old one works
+  with the new resident, but keeps launching `loginctl` until a person runs
+  **Set up activity observer** again.
+- While a screen is shared, `portal.py` converts and PNG-encodes every screen
+  update, also when idle, although only a capture needs one. Nothing is encoded
+  while the screen does not change or sharing is off. The likely fix is to keep
+  the last raw RGB frame in the `appsink` and encode it in `Portal.capture`.

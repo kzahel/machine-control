@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-- On macOS, reduce idle CPU use. The app and its helper check lock and safety
-  state less often when no task is running, and no longer start a separate
-  program for each check. The app watches for your input only while in use.
+- On macOS, Windows, and Linux, reduce idle CPU use across the desktop app,
+  residents, and helpers. Safety checks run at full speed while in use and
+  every 10 seconds with event wakeups when idle, input taps/hooks and device
+  readers sleep while idle, and neither macOS nor Linux launches helper
+  processes (`mc-session-probe` / `loginctl`) on idle polls.
 - Fix a background policy process that could keep running after the app crashed
   while a browser endpoint was open.
 
