@@ -157,6 +157,7 @@ internal static class DesktopHelperUpdate
         while (!cancellation.IsCancellationRequested)
         {
             using var pipe = await ListenAsync(cancellation);
+            if (pipe is null) return;
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             string? stage = null;
             try
@@ -226,14 +227,20 @@ internal static class DesktopHelperUpdate
         }
     }
 
-    private static async Task<NamedPipeServerStream> ListenAsync(CancellationToken cancellation)
+    /// Null after about three minutes without the endpoint. Helper updates then
+    /// need a service restart or an administrator; UAC and unlock keep running.
+    private static async Task<NamedPipeServerStream?> ListenAsync(CancellationToken cancellation)
     {
-        while (true)
+        try
         {
-            cancellation.ThrowIfCancellationRequested();
-            try { return DesktopUacNative.Server(PipeName); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            { await Task.Delay(250, cancellation); }
+            return await BoundedRetry.RunAsync(() => DesktopUacNative.Server(PipeName),
+                error => error is IOException or UnauthorizedAccessException, cancellation);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            try { EventLog.WriteEntry(DesktopUacNative.Service, "Helper update endpoint unavailable: " + error.GetType().Name, EventLogEntryType.Warning); }
+            catch (Exception logError) when (logError is InvalidOperationException or Win32Exception or System.Security.SecurityException) { }
+            return null;
         }
     }
 

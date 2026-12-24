@@ -318,6 +318,7 @@ for (var i = 0; i < 150; i++) broker.Record(new Result { RequestId = "test", Ope
 Assert(State(broker).GetProperty("activity").GetArrayLength() == 30, "Bounded activity projection");
 await AdmissionChannelFixtures.RunAsync();
 DesktopActivityFixtures.Run();
+await DesktopIdleFixtures.RunAsync();
 await BrowserDevToolsFixtures.RunAsync();
 Console.WriteLine("Windows desktop grant contracts passed");
 

@@ -10,6 +10,7 @@ internal sealed class DesktopActivityPolicy(DesktopGrants grants, TimeProvider? 
     private double? _takeoverAt;
     private bool _relocked;
     private bool _localUse;
+    private bool _unobserved;
     private readonly HashSet<string> _published = [];
     private double Now => (double)_time.GetTimestamp() / _time.TimestampFrequency;
 
@@ -54,22 +55,30 @@ internal sealed class DesktopActivityPolicy(DesktopGrants grants, TimeProvider? 
         }
     }
 
-    internal void Tick(bool healthy, bool? locked, double? idleSeconds, bool activeDesktop = false)
+    /// `resting` hooks are off, or only starting, because nothing was in use.
+    /// Desktop admission is closed then too, but that is not a fault to report.
+    internal void Tick(bool healthy, bool? locked, double? idleSeconds, bool activeDesktop = false, bool resting = false)
     {
         lock (grants.Gate)
         {
             var now = Now;
             var knownIdle = idleSeconds is { } idle && double.IsFinite(idle) && idle >= 0;
-            // Seed conservatively once. Session idle includes synthetic input;
-            // use it only at startup and on the inaccessible locked desktop.
-            if (_physicalAt is null && healthy && knownIdle) _physicalAt = now - Math.Min(idleSeconds!.Value, now);
+            // Seed conservatively when observation starts. Session idle includes
+            // synthetic input; use it only then and on the inaccessible locked
+            // desktop. Input while the hooks were off is never assumed absent.
+            if (resting) _unobserved = true;
+            if ((_physicalAt is null || _unobserved) && healthy && knownIdle)
+            {
+                _physicalAt = Math.Max(_physicalAt ?? double.NegativeInfinity, now - Math.Min(idleSeconds!.Value, now));
+                _unobserved = false;
+            }
             var known = healthy && locked is not null && _physicalAt is { } at && double.IsFinite(at) && now >= at;
             // Session idle is an admission observation, not a human detector.
             // Stock unlock preparation injects wake/navigation events while
             // still locked; those must not interrupt an already accepted task.
             var checkLockedIdle = locked == true && !activeDesktop;
             grants.Admission.SetInputReady(known && (!checkLockedIdle || knownIdle));
-            Publish("activity_unknown", !known || checkLockedIdle && !knownIdle);
+            Publish("activity_unknown", !resting && (!known || checkLockedIdle && !knownIdle));
             // Ordinary unlocked activity does not precede or reset a warning.
             // Retain the conservative secure-desktop preparation guard.
             Publish("physical_activity", known && checkLockedIdle && idleSeconds < QuietSeconds);
@@ -79,7 +88,9 @@ internal sealed class DesktopActivityPolicy(DesktopGrants grants, TimeProvider? 
                 if (locked == false && _relocked) _localUse = true;
                 // Relock plus independently observed session quiet permits a
                 // fresh owner. Unlocked local use never clears on an idle timer.
-                if (known && locked == true && knownIdle && idleSeconds >= QuietSeconds &&
+                // The hooks cannot see the locked desktop, so this rests on the
+                // session's own last input and may complete while they are off.
+                if ((known || resting) && locked == true && knownIdle && idleSeconds >= QuietSeconds &&
                     now >= takeover && now - takeover >= QuietSeconds && now - _physicalAt!.Value >= QuietSeconds)
                     ResumeFromOperator();
                 else

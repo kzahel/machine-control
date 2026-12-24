@@ -23,6 +23,12 @@ internal sealed class AccessAdmission(object? gate = null)
     internal Action<string, string>? PolicyFailed { get; set; }
     internal event Action<string[]>? OwnershipChanged;
     private readonly Dictionary<string, (string Session, string[] Surfaces)> _sessions = new();
+    private readonly Dictionary<string, string?> _requestStates = new(StringComparer.Ordinal);
+    /// Whether the last policy reply listed a task that has not ended.
+    internal bool HasRequests { get; private set; }
+    /// A task appeared, ended or changed state. Raised with `Gate` held, so a
+    /// handler may only post work elsewhere.
+    internal event Action? RequestsChanged;
     internal void Invalidate()
     {
         lock (Gate)
@@ -30,6 +36,7 @@ internal sealed class AccessAdmission(object? gate = null)
             _invoke = null; _owners.Clear(); _intentOwners.Clear();
             foreach (var item in _sessions.Values) OwnershipChanged?.Invoke(item.Surfaces);
             _sessions.Clear();
+            HasRequests = false; _requestStates.Clear(); RequestsChanged?.Invoke();
         }
     }
 
@@ -349,10 +356,14 @@ internal sealed class AccessAdmission(object? gate = null)
                 throw;
             }
             if (_policyFailure?.Stage == method) _policyFailure = null;
+            var changed = false;
             void Observe(JsonNode? request)
             {
                 var id = request?["intentId"]?.GetValue<string>();
                 if (id is null) return;
+                var state = request!["state"]?.GetValue<string>();
+                if (!_requestStates.TryGetValue(id, out var known) || known != state)
+                { _requestStates[id] = state; changed = true; }
                 var session = request?["sessionId"]?.GetValue<string>();
                 if (_sessions.TryGetValue(id, out var previous) && previous.Session != session)
                 { _sessions.Remove(id); OwnershipChanged?.Invoke(previous.Surfaces); }
@@ -367,9 +378,13 @@ internal sealed class AccessAdmission(object? gate = null)
                 var ids = requests.Select(value => value!["intentId"]!.GetValue<string>()).ToHashSet();
                 foreach (var (id, previous) in _sessions.ToArray())
                     if (!ids.Contains(id)) { _sessions.Remove(id); OwnershipChanged?.Invoke(previous.Surfaces); }
+                foreach (var id in _requestStates.Keys.Where(id => !ids.Contains(id)).ToArray())
+                { _requestStates.Remove(id); changed = true; }
+                HasRequests = requests.Count > 0;
                 foreach (var request in requests) Observe(request);
             }
             else if (result.ContainsKey("intentId")) Observe(result);
+            if (changed) RequestsChanged?.Invoke();
             return result;
         }
     }

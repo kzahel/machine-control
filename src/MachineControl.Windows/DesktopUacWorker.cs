@@ -46,26 +46,35 @@ internal static class DesktopUacWorker
     {
         using var identity = WindowsIdentity.GetCurrent();
         if (!identity.IsSystem || RuntimeProfile.SessionId == 0) throw new UnauthorizedAccessException("UAC worker requires SYSTEM in a console session");
-        var previousDesktop = "";
-        var epoch = Guid.NewGuid().ToString("n");
-        var epochGate = new object();
+        var epoch = new DesktopUacEpoch();
+        string Observe() => epoch.Observe(DesktopController.GetInputDesktopName(), (uint)Environment.TickCount);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var pace = new DesktopPace(fast: TimeSpan.FromMilliseconds(100));
+        using var switches = new DesktopSwitchWatch(at => { epoch.Switched(at); pace.Wake(); });
+        var active = 0;
         Process? resident = null;
+        // Between requests Windows reports each desktop switch and the
+        // resident's exit. Without its reports, keep looking for a switch.
         _ = Task.Run(async () =>
         {
             try
             {
                 while (!lifetime.IsCancellationRequested)
                 {
-                    if (resident?.HasExited == true) { lifetime.Cancel(); break; }
-                    var input = DesktopController.GetInputDesktopName();
-                    lock (epochGate)
-                        if (input != previousDesktop) { previousDesktop = input; epoch = Guid.NewGuid().ToString("n"); }
-                    await Task.Delay(100, lifetime.Token);
+                    _ = Observe();
+                    if (Volatile.Read(ref active) != 0 || !switches.Watching) pace.KeepFast();
+                    pace.Settle();
+                    await pace.WaitAsync(lifetime.Token);
                 }
             }
             catch (Exception ex) when (ex is OperationCanceledException or System.ComponentModel.Win32Exception or InvalidOperationException) { lifetime.Cancel(); }
         });
+        async Task EndWithAsync(Process process)
+        {
+            try { await process.WaitForExitAsync(lifetime.Token); }
+            catch (Exception ex) when (ex is OperationCanceledException or System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
+        }
         cancellation = lifetime.Token;
         while (!cancellation.IsCancellationRequested)
         {
@@ -74,14 +83,15 @@ internal static class DesktopUacWorker
             using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true);
             var frame = JsonSerializer.Deserialize<DesktopUacFrame>(await DesktopUacNative.ReadAsync(reader, cancellation), Contract.Json) ?? throw new InvalidDataException("UAC frame required");
             DesktopUacNative.RequireSystem(pipe);
-            resident ??= Process.GetProcessById((int)frame.ResidentPid);
-            string desktop, requestEpoch;
-            lock (epochGate)
+            if (resident is null)
             {
-                desktop = DesktopController.GetInputDesktopName();
-                if (desktop != previousDesktop) { previousDesktop = desktop; epoch = Guid.NewGuid().ToString("n"); }
-                requestEpoch = epoch;
+                resident = Process.GetProcessById((int)frame.ResidentPid);
+                _ = EndWithAsync(resident);
             }
+            Interlocked.Exchange(ref active, 1);
+            pace.KeepFast();
+            var desktop = DesktopController.GetInputDesktopName();
+            var requestEpoch = epoch.Observe(desktop, (uint)Environment.TickCount);
             var generation = frame.Generation + ":uac:" + requestEpoch;
             var request = frame.Request with { ExpectedGeneration = null };
             DesktopSafety.OperatorProcessId = frame.OperatorPid;
@@ -89,7 +99,7 @@ internal static class DesktopUacWorker
             {
                 if (NativeMethods.WTSGetActiveConsoleSessionId() != (uint)RuntimeProfile.SessionId ||
                     SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) != false || DesktopController.GetInputDesktopName() != desktop) return "desktop_changed";
-                lock (epochGate) if (epoch != requestEpoch) return "desktop_changed";
+                if (epoch.Current != requestEpoch) return "desktop_changed";
                 var consentPid = desktop == "Winlogon" ? ConsentPid((uint)RuntimeProfile.SessionId) : 0;
                 var denial = DesktopUacPolicy.Refusal(frame.Request, true, true, desktop, consentPid > 0);
                 if (denial is not null) return denial;
@@ -123,7 +133,7 @@ internal static class DesktopUacWorker
                 }
                 result = result with { Generation = frame.Generation, ActualRoute = "windows.desktop_uac/" + result.ActualRoute };
             }
-            finally { DesktopSafety.ExternalCheck = null; }
+            finally { DesktopSafety.ExternalCheck = null; Interlocked.Exchange(ref active, 0); }
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
             await writer.WriteLineAsync(Contract.Serialize(new DesktopUacReply(result, capture)).AsMemory(), cancellation);
         }

@@ -12,6 +12,26 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
 {
     internal IBrowserPolicy? BrowserPolicy { get; set; }
     internal DesktopJournal? Journal { get; } = journal;
+    internal DesktopPace Pace { get; } = new(time);
+    /// Reads the lock, console and input desktop from Windows, never a cache.
+    internal Action? ObserveConsole { get; set; }
+    /// Waits a bounded time for input hooks that were only just started.
+    internal Action? AwaitInput { get; set; }
+    /// What Settings shows for input; admission uses the policy's own value.
+    internal Func<bool, bool>? DisplayedInputReady { get; set; }
+
+    /// Runs before every request and operator command is served, because an
+    /// idle resident's last check may be ten seconds old. Admission stays closed
+    /// if the hooks do not start. Never call this with `Gate` held: starting
+    /// them must not delay Stop.
+    internal void Enter()
+    {
+        Pace.KeepFast();
+        ObserveConsole?.Invoke();
+        Admission.Refresh();
+        AwaitInput?.Invoke();
+    }
+
     internal readonly object Gate = new();
     internal volatile bool ApprovalPresentationAvailable = true;
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -287,6 +307,7 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
     {
         if (reason is not ("resident_policy_disconnected" or "operator_disconnected" or "operator_quit"))
             Interlocked.Increment(ref _stops);
+        Pace.KeepFast();
         lock (Gate)
         {
             _generation = Guid.NewGuid().ToString("n"); _browserGeneration = Guid.NewGuid().ToString("n");
@@ -372,6 +393,8 @@ internal sealed class DesktopGrants(TimeProvider? time = null, DesktopJournal? j
             Refresh();
             var admission = (JsonObject)Admission.Status();
             var requests = admission["requests"]!.AsArray();
+            if (DisplayedInputReady is { } displayed && admission["humanInputReady"] is JsonValue ready)
+                admission["humanInputReady"] = displayed(ready.GetValue<bool>());
             admission["requestsTruncated"] = requests.Count > 16;
             admission["requests"] = new JsonArray(requests.OrderBy(request => request?["state"]?.GetValue<string>() switch
             { "announcing" => 0, "waiting_for_approval" => 1, "active" => 2, _ => 3 }).Take(16).Select(request => request?.DeepClone()).ToArray());

@@ -14,6 +14,11 @@ hooks. Deliberate physical signals are supplied explicitly by the fixture;
 real injected keyboard/mouse flags are independently observed. It does not
 claim physical-HID or full protected-guardian acceptance.
 
+`WindowsUnlock.Contracts --idle-live` checks that an idle resident removes its
+input hooks and wakes for requests, desktop switches and a lock. Run it in a
+dedicated appliance's signed-in session, with `shared-policy` staged beside the
+executable. It takes about a minute and ends by locking the session.
+
 [`browser-profiles-live.py`](browser-profiles-live.py) now uses the v2 Python
 owner and explicit surface configuration. `--settings` tests the actual staged
 Tauri UI. `--desktop-fixture` adds native semantic counter effects, per-task Ask

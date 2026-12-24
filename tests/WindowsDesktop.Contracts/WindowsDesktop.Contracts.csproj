@@ -17,6 +17,11 @@
     <Compile Include="../../src/MachineControl.Windows/DesktopBrowserPreference.cs" Link="DesktopBrowserPreference.cs" />
     <Compile Include="../../src/MachineControl.Windows/PointerGeometry.cs" Link="PointerGeometry.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopActivityPolicy.cs" Link="DesktopActivityPolicy.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopPace.cs" Link="DesktopPace.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopMonitor.cs" Link="DesktopMonitor.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopInputHooks.cs" Link="DesktopInputHooks.cs" />
+    <Compile Include="../../src/MachineControl.Windows/DesktopUacEpoch.cs" Link="DesktopUacEpoch.cs" />
+    <Compile Include="../../src/MachineControl.Windows/BoundedRetry.cs" Link="BoundedRetry.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopJournal.cs" Link="DesktopJournal.cs" />
     <Compile Include="../../src/MachineControl.Windows/CompanionBinaryIdentity.cs" Link="CompanionBinaryIdentity.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopHelperSignature.cs" Link="DesktopHelperSignature.cs" />

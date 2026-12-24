@@ -40,6 +40,7 @@ pub fn epoch() -> u64 {
 pub fn stop() -> Result<Value, String> {
     crate::recovery::person_acted();
     EPOCH.fetch_add(1, Ordering::AcqRel);
+    crate::state_poll::changed();
     let window = STOP_WINDOW.load(Ordering::Acquire);
     let mut owner = 0;
     if window != 0 {
@@ -321,11 +322,17 @@ fn spawn_runtime(app: &tauri::AppHandle, interactive: bool) -> Result<(), String
         let mut reader = BufReader::new(output);
         loop {
             let value = read_reply(&mut reader);
+            if value.as_ref().is_ok_and(is_change_report) {
+                crate::state_poll::changed();
+                continue;
+            }
             let terminal = value.is_err();
             if send.send(value).is_err() || terminal {
                 break;
             }
         }
+        // The resident ended. Look now, so that a lost one is restarted.
+        crate::state_poll::changed();
     });
     let mut runtime = Runtime {
         child,
@@ -333,7 +340,8 @@ fn spawn_runtime(app: &tauri::AppHandle, interactive: bool) -> Result<(), String
         replies,
         _job: job,
     };
-    let hello = runtime.call(&json!({"method":"hello", "processId":std::process::id()}))?;
+    let hello =
+        runtime.call(&json!({"method":"hello", "processId":std::process::id(), "events":true}))?;
     if EXITING.load(Ordering::Acquire) {
         return Err("Operator exiting".into());
     }
@@ -343,6 +351,7 @@ fn spawn_runtime(app: &tauri::AppHandle, interactive: bool) -> Result<(), String
         Ordering::Release,
     );
     *RUNTIME.lock().map_err(|e| e.to_string())? = Some(runtime);
+    crate::state_poll::changed();
     let args: Vec<_> = std::env::args().collect();
     if interactive
         && (args.iter().any(|arg| arg == "--settings" || arg == "--gui")
@@ -357,7 +366,26 @@ fn spawn_runtime(app: &tauri::AppHandle, interactive: bool) -> Result<(), String
     Ok(())
 }
 
+/// Polls and log reads. Anything else can change what the status loop shows.
+fn reads_only(method: &str) -> bool {
+    matches!(method, "state" | "update_sync") || method.starts_with("logs.")
+}
+
+/// Sent between replies when an idle resident turns active.
+fn is_change_report(value: &Value) -> bool {
+    value["event"] == "changed"
+}
+
 pub fn command(command: Value) -> Result<Value, String> {
+    let reads = reads_only(command["method"].as_str().unwrap_or(""));
+    let result = dispatch(command);
+    if !reads {
+        crate::state_poll::changed();
+    }
+    result
+}
+
+fn dispatch(command: Value) -> Result<Value, String> {
     if command["method"] == "stop" {
         return stop();
     }
@@ -415,6 +443,7 @@ pub fn command(command: Value) -> Result<Value, String> {
         }
         match launch.spawn() {
             Ok(child) => {
+                wake_after(&child);
                 ENROLL_SETUP.store(
                     command["method"] == "permission" && command["remove"] != true,
                     Ordering::Release,
@@ -492,8 +521,8 @@ pub fn command(command: Value) -> Result<Value, String> {
             .as_u64()
             .is_some_and(|age| age > 30_000)
     {
-        // Status polls read a snapshot the resident's monitor refreshes about
-        // once a second. A monitor that stopped refreshing is lost.
+        // Status polls read a snapshot from the resident's monitor, which an
+        // idle one renews for the poll. A monitor that does not answer is lost.
         crate::diagnostics::record("companion.state_timeout");
         STOP_WINDOW.store(0, Ordering::Release);
         owner.take();
@@ -512,6 +541,23 @@ pub fn command(command: Value) -> Result<Value, String> {
             json!(app.autolaunch().is_enabled().map_err(|e| e.to_string())?);
     }
     Ok(reply)
+}
+
+/// The status loop finishes protected setup once its process has ended.
+fn wake_after(child: &Child) {
+    use std::os::windows::io::AsHandle;
+    let Ok(process) = child.as_handle().try_clone_to_owned() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                process.as_raw_handle() as HANDLE,
+                windows_sys::Win32::System::Threading::INFINITE,
+            );
+        }
+        crate::state_poll::changed();
+    });
 }
 
 pub fn shutdown() {
@@ -582,6 +628,21 @@ mod tests {
         let mut remaining = &frame[..];
         assert!(read_reply(&mut remaining).is_err());
         assert!(remaining.len() >= 1024 * 1024 - 1);
+    }
+
+    #[test]
+    fn only_a_change_report_is_kept_from_the_reply_channel() {
+        assert!(is_change_report(&json!({"event":"changed"})));
+        assert!(!is_change_report(&json!({"ok":true})));
+        assert!(!is_change_report(
+            &json!({"ok":true, "state":{"event":"changed"}})
+        ));
+        for method in ["state", "update_sync", "logs.query"] {
+            assert!(reads_only(method));
+        }
+        for method in ["pause", "surface.configure", "permission.uac", ""] {
+            assert!(!reads_only(method));
+        }
     }
 
     #[test]

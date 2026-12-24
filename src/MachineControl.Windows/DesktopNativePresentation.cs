@@ -6,15 +6,21 @@ namespace MachineControl.Windows;
 
 /// One native STA owns safety presentation independently of Settings, provider
 /// workers and inherited operator IPC. It sends intents to the existing broker.
+/// A changed task wakes it; otherwise it looks each second only while a
+/// countdown shows, and every ten seconds in case a wake was lost.
 internal sealed class DesktopNativePresentation : IDisposable
 {
     private readonly Thread _thread;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ApplicationContext? _context;
     private Control? _dispatcher;
+    private readonly DesktopGrants _broker;
+    private Action? _update;
+    private int _waking;
     internal bool Ready => _ready.Task.IsCompletedSuccessfully && _ready.Task.Result;
     internal DesktopNativePresentation(DesktopGrants broker)
     {
+        _broker = broker;
         _thread = new Thread(() =>
         {
             try
@@ -26,15 +32,21 @@ internal sealed class DesktopNativePresentation : IDisposable
                 using var context = new ApplicationContext();
                 _context = context;
                 using var timer = new System.Windows.Forms.Timer { Interval = 200 };
+                var failed = false;
                 Form? notice = null;
                 string? noticeId = null;
                 Form? yieldNotice = null;
                 var yieldShown = false;
                 var yieldUntil = DateTimeOffset.MinValue;
-                timer.Tick += (_, _) =>
+                void Update()
                 {
+                    if (failed) return;
+                    timer.Stop();
+                    // Before reading, so that a later change wakes this again.
+                    Interlocked.Exchange(ref _waking, 0);
                     try
                     {
+                        double? remaining = null;
                         var state = JsonSerializer.SerializeToElement(broker.State(), Contract.Json);
                         var admission = state.GetProperty("admission");
                         var requests = admission.GetProperty("requests");
@@ -62,19 +74,29 @@ internal sealed class DesktopNativePresentation : IDisposable
                         if (notice is not null && current.ValueKind == JsonValueKind.Object)
                         {
                             var label = notice.Controls.Find("countdown", false).OfType<Label>().First();
-                            label.Text = current.GetProperty("state").GetString() == "waiting_for_approval" ? "Waiting for your approval for this task." :
-                                "Starts in " + Math.Ceiling(current.GetProperty("noticeRemainingSeconds").GetDouble()) + " seconds. You can keep working.";
+                            if (current.GetProperty("state").GetString() == "waiting_for_approval") label.Text = "Waiting for your approval for this task.";
+                            else
+                            {
+                                remaining = current.GetProperty("noticeRemainingSeconds").GetDouble();
+                                label.Text = "Starts in " + Math.Ceiling(remaining.Value) + " seconds. You can keep working.";
+                            }
                         }
+                        timer.Interval = (int)DesktopNoticePace.Next(remaining, cooldown,
+                            yieldNotice is null ? null : (yieldUntil - DateTimeOffset.UtcNow).TotalSeconds).TotalMilliseconds;
+                        timer.Start();
                     }
                     catch (Exception ex)
                     {
                         broker.Journal?.Diagnostic("native.presentation.failed", FailureCode(ex));
-                        timer.Stop();
+                        failed = true;
                         broker.ApprovalPresentationAvailable = false;
                         broker.Stop("native_presentation_unavailable");
                         notice?.Dispose();
                     }
-                };
+                }
+                timer.Tick += (_, _) => Update();
+                _update = Update;
+                broker.Admission.RequestsChanged += Wake;
                 timer.Start();
                 _ready.TrySetResult(true);
                 Application.Run(context);
@@ -200,8 +222,16 @@ internal sealed class DesktopNativePresentation : IDisposable
         footer.Name = "notice-error"; form.Controls.Add(footer);
         return form;
     }
+    /// Runs with the admission lock held, so it only posts, once per update.
+    private void Wake()
+    {
+        if (Interlocked.Exchange(ref _waking, 1) != 0) return;
+        try { _dispatcher?.BeginInvoke(_update!); }
+        catch (InvalidOperationException) { }
+    }
     public void Dispose()
     {
+        _broker.Admission.RequestsChanged -= Wake;
         if (_dispatcher is { } dispatcher && !dispatcher.IsDisposed)
         { try { dispatcher.BeginInvoke(() => _context?.ExitThread()); } catch (InvalidOperationException) { } }
         _thread.Join(TimeSpan.FromSeconds(3));

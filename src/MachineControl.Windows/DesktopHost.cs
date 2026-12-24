@@ -39,6 +39,7 @@ internal static class DesktopHost
             ?? throw new InvalidDataException("Operator handshake missing");
         if (hello["method"]?.GetValue<string>() != "hello") throw new InvalidDataException("Operator handshake required");
         DesktopSafety.OperatorProcessId = hello["processId"]!.GetValue<int>();
+        broker.ObserveConsole = () => DesktopSafety.RefreshAvailability(broker);
         DesktopSafety.RefreshAvailability(broker);
         using var activity = new DesktopActivityMonitor(broker);
         using var shortcut = new DesktopStopShortcut(broker);
@@ -74,70 +75,80 @@ internal static class DesktopHost
             state["socket"] = RuntimeProfile.UserPipe(instance, RuntimeProfile.SessionId);
             return state;
         }
-        // The operator status poll reads this snapshot and never waits for the
-        // admission gate or the shared policy process. The monitor rebuilds it
-        // about once a second, and promptly after each operator command.
-        StateSnapshot? snapshot = null;
-        long requested = 0;
-        using var rebuild = new SemaphoreSlim(0, 1);
-        var built = long.MinValue;
-        void Publish(bool due)
+        // The operator status poll reads the monitor's snapshot rather than
+        // waiting for the admission gate or the shared policy process.
+        var published = new DesktopMonitor(broker.Pace, BuildState, error =>
         {
-            var sequence = Volatile.Read(ref requested);
-            if (sequence == (Volatile.Read(ref snapshot)?.Sequence ?? -1) && !due) return;
-            built = Environment.TickCount64;
+            if (error is OperationCanceledException && stop.IsCancellationRequested) return;
+            journal.Diagnostic("desktop.state", error.GetType().Name);
+        });
+        var policySeen = false;
+        bool PolicyAlive()
+        {
+            if (browser.PolicyAvailable) return policySeen = true;
+            if (!policySeen) return true;
+            // A lost policy process cannot be rebound in place. End this
+            // resident; the supervisor restarts it and restores access.
+            broker.Admission.Invalidate();
+            broker.Stop("resident_policy_disconnected");
+            journal.Diagnostic("desktop.supervisor", "resident_policy_lost");
+            return false;
+        }
+        void Check()
+        {
             try
             {
-                Volatile.Write(ref snapshot, new StateSnapshot(BuildState(), Environment.TickCount64, sequence));
+                if (!broker.Pace.Polling) shortcut.WatchSession();
+                DesktopSafety.RefreshAvailability(broker);
+                lockedUse.Tick();
+                broker.Refresh();
+                browser.SynchronizeSafety();
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !stop.IsCancellationRequested)
+            catch (Exception ex) when (!browser.PolicyAvailable && (ex is IOException or TimeoutException or OperationCanceledException))
             {
-                // Keep the previous state and its age, which reaches the
-                // supervisor; it restarts a resident that stops publishing.
-                // Commands waiting for this sequence no longer wait.
-                if (Volatile.Read(ref snapshot) is { } previous)
-                    Volatile.Write(ref snapshot, previous with { Sequence = sequence });
-                journal.Diagnostic("desktop.state", ex.GetType().Name);
+                // Keep native status/Stop available after private policy
+                // loss. Invalidation retires ownership before any retry.
+                broker.Admission.Invalidate();
+                broker.Stop("resident_policy_disconnected");
             }
         }
-        var monitor = Task.Run(async () =>
+        // A connection may outlive its ended task; only an unfinished one
+        // counts. Setup runs in the desktop app while this resident is stopped.
+        bool InUse() => broker.Admission.HasRequests || lockedUse.Busy;
+        var monitor = Task.Run(() => published.RunAsync(PolicyAlive, Check, InUse, stop.Token));
+        // Replies and the change reports below share the operator's output.
+        using var writes = new SemaphoreSlim(1, 1);
+        async Task WriteAsync(string line)
         {
-            var policySeen = false;
+            await writes.WaitAsync(stop.Token);
+            try { await writer.WriteLineAsync(line); }
+            finally { writes.Release(); }
+        }
+        // Tells the desktop app that this resident turned active, so that it
+        // need not poll an idle one. Only an app that asked for it gets this.
+        using var turnedActive = new SemaphoreSlim(0, 1);
+        async Task ReportChangesAsync()
+        {
             while (!stop.IsCancellationRequested)
             {
-                if (browser.PolicyAvailable) policySeen = true;
-                else if (policySeen)
-                {
-                    // A lost policy process cannot be rebound in place. End this
-                    // resident; the supervisor restarts it and restores access.
-                    broker.Admission.Invalidate();
-                    broker.Stop("resident_policy_disconnected");
-                    journal.Diagnostic("desktop.supervisor", "resident_policy_lost");
-                    return;
-                }
-                // A command waiting for its effect is published before housekeeping.
-                Publish(due: false);
-                try
-                {
-                    DesktopSafety.RefreshAvailability(broker);
-                    lockedUse.Tick();
-                    broker.Refresh();
-                    browser.SynchronizeSafety();
-                }
-                catch (Exception ex) when (!browser.PolicyAvailable && (ex is IOException or TimeoutException or OperationCanceledException))
-                {
-                    // Keep native status/Stop available after private policy
-                    // loss. Invalidation retires ownership before any retry.
-                    broker.Admission.Invalidate();
-                    broker.Stop("resident_policy_disconnected");
-                }
-                Publish(due: Environment.TickCount64 - built >= 1000);
-                await rebuild.WaitAsync(200, stop.Token);
+                await turnedActive.WaitAsync(stop.Token);
+                await WriteAsync("{\"event\":\"changed\"}");
             }
-        });
+        }
+        void TurnedActive()
+        {
+            try { turnedActive.Release(); }
+            catch (Exception ex) when (ex is SemaphoreFullException or ObjectDisposedException) { }
+        }
+        var reports = Task.CompletedTask;
         try
         {
             await writer.WriteLineAsync(Contract.Serialize(new { ok = true, stopWindow = shortcut.WindowHandle, presentation = presentation.Status() }));
+            if (hello["events"]?.GetValue<bool>() == true)
+            {
+                broker.Pace.BecameActive += TurnedActive;
+                reports = Task.Run(ReportChangesAsync);
+            }
             while (!stop.IsCancellationRequested)
             {
                 // Windows console-pipe reads can block before yielding a Task.
@@ -153,6 +164,8 @@ internal static class DesktopHost
                 {
                     var command = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Object required");
                     method = command["method"]?.GetValue<string>();
+                    // Stop never waits for a check, nor for input hooks to start.
+                    if (!ReadsOnly(method) && method is not ("stop" or "stop_for_update" or "prepare_exit" or "quit")) broker.Enter();
                     switch (method)
                     {
                         case "presentation":
@@ -167,13 +180,7 @@ internal static class DesktopHost
                             reply = new { ok = true, checkRequested = updates.Sync(command["state"]!.AsObject()) };
                             break;
                         case "state":
-                            // `fresh` (update and restore flows) uses the direct path.
-                            // An aged snapshot is still served: building it here
-                            // would wait for the policy process again.
-                            var current = Volatile.Read(ref snapshot);
-                            var direct = current is null || command["fresh"]?.GetValue<bool>() == true;
-                            var state = direct ? BuildState() : current!.State.DeepClone().AsObject();
-                            state["stateAgeMs"] = direct ? 0 : Environment.TickCount64 - current!.At;
+                            var state = await published.ReadAsync(command["fresh"]?.GetValue<bool>() == true, stop.Token);
                             state["stops"] = broker.Stops;
                             reply = new { ok = true, state };
                             break;
@@ -270,25 +277,21 @@ internal static class DesktopHost
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or JsonException or
                     IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 { reply = new { ok = false, error = ex.Message }; }
-                if (!stop.IsCancellationRequested &&
-                    method is not ("state" or "update_sync" or "logs.query" or "logs.preview" or "logs.location" or "logs.diagnostic" or
-                        "logs.export" or "logs.debug"))
-                {
-                    // Let the next status poll observe this command's effect
-                    // rather than a snapshot built before it.
-                    var needed = Interlocked.Increment(ref requested);
-                    try { rebuild.Release(); } catch (SemaphoreFullException) { }
-                    var until = Environment.TickCount64 + 1000;
-                    while ((Volatile.Read(ref snapshot)?.Sequence ?? -1) < needed && Environment.TickCount64 < until)
-                        await Task.Delay(20, stop.Token);
-                }
-                await writer.WriteLineAsync(Contract.Serialize(reply));
+                // Let the next status poll observe this command's effect
+                // rather than a snapshot built before it.
+                if (!stop.IsCancellationRequested && !ReadsOnly(method))
+                    await published.RefreshAsync(TimeSpan.FromSeconds(1), stop.Token);
+                await writes.WaitAsync();
+                try { await writer.WriteLineAsync(Contract.Serialize(reply)); }
+                finally { writes.Release(); }
             }
         }
         finally
         {
+            broker.Pace.BecameActive -= TurnedActive;
             broker.Stop("operator_disconnected");
             stop.Cancel();
+            try { await reports; } catch (Exception ex) when (ex is OperationCanceledException or IOException) { }
             try { await resident; } catch (OperationCanceledException) { }
             try { await monitor; } catch (OperationCanceledException) { }
             try { await browserTask; } catch (OperationCanceledException) { }
@@ -300,7 +303,9 @@ internal static class DesktopHost
         return 0;
     }
 
-    private sealed record StateSnapshot(JsonObject State, long At, long Sequence);
+    /// Status polls and log reads are not a use, and change nothing to publish.
+    private static bool ReadsOnly(string? method) => method is "state" or "update_sync" or "logs.query" or "logs.preview" or
+        "logs.location" or "logs.diagnostic" or "logs.export" or "logs.debug";
 
     private static async Task<string?> ReadCommandAsync(StreamReader reader, CancellationToken stop)
     {

@@ -408,6 +408,8 @@ internal sealed class BrowserRelay : IBrowserPolicy, IDisposable
         _grants.Journal?.Diagnostic("browser.runtime." + (_host?.FailureMethod ?? "startup"),
             _host?.Failure ?? "startup_failed");
         Volatile.Write(ref _stopped, 1);
+        // The monitor ends the resident; an idle one must not take ten seconds.
+        _grants.Pace.KeepFast();
         foreach (var peer in _peers.Values) peer.Pipe.Dispose();
         EndAudits();
         _authorities.Clear();

@@ -29,6 +29,9 @@ internal sealed class DesktopLockedUse(DesktopGrants grants, CancellationToken s
 
     internal static bool Prepared() => PreparationRefusal() is null;
 
+    /// From preparation until the desktop is independently observed relocked.
+    internal bool Busy { get { lock (grants.Gate) return _lease is not null; } }
+
     internal void RequireUpdateIdle()
     {
         lock (grants.Gate)

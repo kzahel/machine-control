@@ -4,17 +4,21 @@ using Forms = System.Windows.Forms;
 
 namespace MachineControl.Windows;
 
-/// Pass-through Default-desktop input hooks. The SYSTEM covered guardian owns
-/// suppression and relock. No hook callback waits on admission/provider locks.
+/// Pass-through Default-desktop input hooks, installed only while the resident
+/// is in use: Windows calls them for all input, so idle ones would cost power on
+/// every pointer motion. The SYSTEM covered guardian owns suppression and
+/// relock. No hook callback waits on admission/provider locks.
 internal sealed class DesktopActivityMonitor : IDisposable
 {
     private readonly DesktopGrants _grants;
     private readonly Thread _thread;
+    private readonly DesktopInputHooks _hooks;
+    private IntPtr _keyboard, _mouse;
+    private Hook? _keyCallback, _mouseCallback;
+    private Forms.Control? _dispatcher;
     private long _physical;
-    private long _pulse;
     private long _injectedKeyboard;
     private long _injectedMouse;
-    private int _installed;
     private int _stopping;
     private uint? _idleEvent;
     private long _idleChanged;
@@ -23,30 +27,40 @@ internal sealed class DesktopActivityMonitor : IDisposable
     internal DesktopActivityMonitor(DesktopGrants grants)
     {
         _grants = grants;
+        _hooks = new DesktopInputHooks(Install, Remove);
         _thread = new Thread(Run) { IsBackground = true, Name = "Machine Control local activity" };
         _thread.SetApartmentState(ApartmentState.STA);
         _thread.Start();
         _ready.Task.Wait(TimeSpan.FromSeconds(5));
         grants.Admission.RefreshAvailability = Refresh;
+        grants.AwaitInput = _hooks.AwaitStart;
+        grants.DisplayedInputReady = _hooks.DisplayedReady;
     }
 
+    /// Always runs under the admission lock, so starting and stopping the hooks
+    /// is ordered with every admission decision.
     internal void Refresh()
     {
+        var activeDesktop = _grants.Admission.HasActiveDesktopSession;
+        if (_hooks.Want(_grants.Pace.Polling || activeDesktop)) Post(Step);
         var same = NativeMethods.WTSGetActiveConsoleSessionId() == (uint)RuntimeProfile.SessionId;
         var locked = same ? SessionStateInspector.IsLocked((uint)RuntimeProfile.SessionId) : null;
         var physical = Volatile.Read(ref _physical);
         if (physical != 0) _grants.Activity.ObservePhysical((double)physical / Stopwatch.Frequency);
-        _grants.Activity.Tick(Healthy, locked, IdleSeconds(), _grants.Admission.HasActiveDesktopSession);
+        // Also while the hooks are off: a quiet locked session is measured from
+        // the last change seen here, never from a possibly backdated timestamp.
+        _grants.Activity.Tick(Healthy, locked, IdleSeconds(), activeDesktop, _hooks.Resting);
     }
 
-    internal bool Healthy => Volatile.Read(ref _installed) != 0 &&
-        Stopwatch.GetElapsedTime(Volatile.Read(ref _pulse)).TotalSeconds < 2;
+    internal bool Healthy => _hooks.Healthy;
+    internal bool Sleeping => _hooks.Sleeping;
     internal long InjectedKeyboard => Volatile.Read(ref _injectedKeyboard);
     internal long InjectedMouse => Volatile.Read(ref _injectedMouse);
     internal object State => new
     {
         supported = true,
         healthy = Healthy,
+        sleeping = Sleeping,
         protectedQuietSeconds = DesktopActivityPolicy.QuietSeconds,
         movementInterrupts = false,
         deliberateInput = "key_down_button_down_scroll",
@@ -55,9 +69,34 @@ internal sealed class DesktopActivityMonitor : IDisposable
         unknownBlocksAdmission = true
     };
 
+    private Action? _step;
+    private void Step() => _step?.Invoke();
+    private void Post(Action action)
+    {
+        try { _dispatcher?.BeginInvoke(action); }
+        catch (InvalidOperationException) { } // The thread ended; the hooks report unhealthy.
+    }
+
+    private bool Install()
+    {
+        // Install replacements before removing the old hooks. Callbacks only
+        // record timestamps and always pass input.
+        var keyboard = SetWindowsHookEx(13, _keyCallback!, GetModuleHandle(null), 0);
+        var mouse = SetWindowsHookEx(14, _mouseCallback!, GetModuleHandle(null), 0);
+        Remove();
+        _keyboard = keyboard; _mouse = mouse;
+        return keyboard != IntPtr.Zero && mouse != IntPtr.Zero;
+    }
+
+    private void Remove()
+    {
+        if (_keyboard != IntPtr.Zero) UnhookWindowsHookEx(_keyboard);
+        if (_mouse != IntPtr.Zero) UnhookWindowsHookEx(_mouse);
+        _keyboard = _mouse = IntPtr.Zero;
+    }
+
     private void Run()
     {
-        IntPtr keyboard = IntPtr.Zero, mouse = IntPtr.Zero;
         Hook Callback(bool keys) => (code, message, data) =>
         {
             if (code >= 0)
@@ -75,40 +114,31 @@ internal sealed class DesktopActivityMonitor : IDisposable
             }
             return CallNextHookEx(IntPtr.Zero, code, message, data);
         };
-        var keyCallback = Callback(true); var mouseCallback = Callback(false);
+        _keyCallback = Callback(true); _mouseCallback = Callback(false);
         using var context = new Forms.ApplicationContext();
         using var timer = new Forms.Timer { Interval = 200 };
-        var renewAt = 0L;
-        void Tick()
-        {
-            if (Volatile.Read(ref _stopping) != 0) { context.ExitThread(); return; }
-            // Windows can silently remove a timed-out low-level hook. Renew
-            // both registrations, installing replacements before removing old
-            // hooks. Callbacks only record timestamps and always pass input.
-            if (Stopwatch.GetTimestamp() >= renewAt)
-            {
-                var nextKeyboard = SetWindowsHookEx(13, keyCallback, GetModuleHandle(null), 0);
-                var nextMouse = SetWindowsHookEx(14, mouseCallback, GetModuleHandle(null), 0);
-                Volatile.Write(ref _installed, nextKeyboard != IntPtr.Zero && nextMouse != IntPtr.Zero ? 1 : 0);
-                if (keyboard != IntPtr.Zero) UnhookWindowsHookEx(keyboard);
-                if (mouse != IntPtr.Zero) UnhookWindowsHookEx(mouse);
-                keyboard = nextKeyboard; mouse = nextMouse;
-                renewAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
-            }
-            Interlocked.Exchange(ref _pulse, Stopwatch.GetTimestamp());
-        }
         try
         {
-            Tick(); _ready.TrySetResult(Healthy);
-            timer.Tick += (_, _) => Tick(); timer.Start(); Forms.Application.Run(context);
+            using var dispatcher = new Forms.Control();
+            dispatcher.CreateControl();
+            _ = dispatcher.Handle;
+            _step = () =>
+            {
+                if (Volatile.Read(ref _stopping) != 0) { context.ExitThread(); return; }
+                // While in use this repeats, renewing the hooks and proving that
+                // this thread still pumps messages. Otherwise the thread sleeps.
+                timer.Enabled = _hooks.Step();
+            };
+            timer.Tick += (_, _) => Step();
+            _dispatcher = dispatcher;
+            _ready.TrySetResult(true);
+            Forms.Application.Run(context);
         }
         catch (Exception) { _ready.TrySetResult(false); }
         finally
         {
-            Volatile.Write(ref _installed, 0);
-            if (keyboard != IntPtr.Zero) UnhookWindowsHookEx(keyboard);
-            if (mouse != IntPtr.Zero) UnhookWindowsHookEx(mouse);
-            GC.KeepAlive(keyCallback); GC.KeepAlive(mouseCallback);
+            _hooks.Abandon();
+            Remove();
         }
     }
 
@@ -131,7 +161,9 @@ internal sealed class DesktopActivityMonitor : IDisposable
     public void Dispose()
     {
         _grants.Admission.RefreshAvailability = null;
+        _grants.AwaitInput = null; _grants.DisplayedInputReady = null;
         Volatile.Write(ref _stopping, 1);
+        Post(Step);
         _thread.Join(TimeSpan.FromSeconds(3));
     }
     private delegate IntPtr Hook(int code, IntPtr message, IntPtr data);

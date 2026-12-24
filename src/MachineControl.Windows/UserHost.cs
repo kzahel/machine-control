@@ -91,6 +91,7 @@ internal sealed class UserHost(string instance, DesktopGrants? grants = null, Br
                 return;
             }
             var request = Contract.ParseRequest(text.ToString());
+            grants?.Enter();
             Result result;
             if (grants?.Journal?.Begin(request.Operation, request.RequestId, Generation, GetNamedPipeClientProcessId(server.SafePipeHandle, out var auditPid) ? auditPid : null) == false && request.Operation is not ("grant.revoke" or "runtime.stop"))
                 result = Envelope(request) with { ErrorCode = "audit_storage_unavailable", Delivery = "refused", Effect = "refused" };

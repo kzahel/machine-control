@@ -21,6 +21,7 @@ internal static class DesktopPresentationIpc
         if (method is not ("status" or "set" or "reset")) throw new ArgumentException("Unknown presentation operation");
         if (method != "status" && broker is not null)
         {
+            broker.Pace.KeepFast(); // The desktop app shows the change.
             var state = System.Text.Json.JsonSerializer.SerializeToNode(broker.State(), Contract.Json)!;
             if (state["pending"] is not null) throw new InvalidOperationException("Finish approval before changing presentation");
         }

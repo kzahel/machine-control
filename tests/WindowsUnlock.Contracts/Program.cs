@@ -15,6 +15,12 @@ if (args.Contains("--activity-live"))
     return;
 }
 
+if (args.Contains("--idle-live"))
+{
+    await IdleLive.RunAsync();
+    return;
+}
+
 static void Assert(bool value, string message)
 {
     if (!value) throw new Exception(message);

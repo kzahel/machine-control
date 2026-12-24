@@ -78,6 +78,7 @@ internal static class AdmissionChannel
         }
         try
         {
+            grants.Enter();
             Keys(open, ["operation", "schema", "requestId", "reason", "surfaces", "profileIds", "operations", "durationSeconds", "waitSeconds", "claimId", "requestSequence", "preparedConsole"]);
             if (!order.Accept(open)) throw new ArgumentException("invalid_request_sequence");
             if (open["schema"]?.GetValue<string>() != AccessAdmission.Schema) throw new ArgumentException("unsupported_admission_schema");
@@ -126,6 +127,7 @@ internal static class AdmissionChannel
                 if (!order.Accept(request)) throw new ArgumentException("invalid_request_sequence");
                 try
                 {
+                    grants.Enter();
                     var operation = request["operation"]?.GetValue<string>() ?? "";
                     Keys(request, operation == "control.accept" ? ["operation", "requestId", "offerGeneration", "requestSequence"] :
                         operation == "control.renew" ? ["operation", "requestId", "sessionId", "resourceGenerations", "durationSeconds", "requestSequence"] :

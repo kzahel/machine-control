@@ -24,6 +24,7 @@ internal static class ActivityLive
         grants.SetReady(true);
         using var monitor = new DesktopActivityMonitor(grants);
         using var presentation = new DesktopNativePresentation(grants);
+        grants.Enter();
         Check(monitor.Healthy && presentation.Ready, "Native activity hooks and independent presentation are healthy");
         grants.ConfigureSurface("desktop", "automatic", 0, "until_stopped");
         JsonElement View(object value) => JsonSerializer.SerializeToElement(value, Contract.Json);
