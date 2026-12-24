@@ -24,7 +24,7 @@ class Cadence:
         self.check = check            # check(fast): start the due checks
         self.answered = answered      # answered(since): every check ran after it
         self.woke = woke              # idle ended: start every check now
-        self.settle = settle          # the observations are current again
+        self.settle = settle          # settle(since): drop facts not observed since
         self.fast_until = float('-inf')
         self.woken = 0.0
         self.settled = False
@@ -54,10 +54,12 @@ class Cadence:
             self.schedule()
             self.run(self.woke)
 
-    def fresh(self, callback):
+    def fresh(self, callback, *, use=True):
         """Run `callback` on current observations: now while in use, or once
-        the checks started by waking have answered. Order is preserved."""
-        self.keep_fast()
+        the checks started by waking have answered. Order is preserved.
+        With `use` false it wakes idle checks but does not prolong fast ones."""
+        if use or not self.polling:
+            self.keep_fast()
         if self.settled and not self.waiting:
             callback()
         else:
@@ -69,8 +71,10 @@ class Cadence:
             self.finish()
 
     def finish(self):
+        # Also reached by silence: whatever did not answer must be forgotten
+        # before a request that waited can act on it.
         self.settled = True
-        self.run(self.settle)
+        self.run(lambda: self.settle(self.woken))
         # A callback may add another; keep running them in arrival order.
         while self.waiting and not self.stopped:
             self.run(self.waiting[0])

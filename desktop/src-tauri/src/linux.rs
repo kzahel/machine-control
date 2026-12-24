@@ -381,8 +381,7 @@ pub fn command(command: Value) -> Result<Value, String> {
             EPOCH.fetch_add(1, Ordering::AcqRel);
         }
     }
-    if !matches!(command["method"].as_str(), Some("state" | "update_sync")) {
-        // An operator command can change what the paced loops show.
+    if wakes_loops(&command) {
         crate::state_poll::changed();
     }
     if reply["ok"] != true {
@@ -407,6 +406,16 @@ pub fn command(command: Value) -> Result<Value, String> {
         reply["state"]["updateInstallSupported"] = json!(std::env::var_os("APPIMAGE").is_some());
     }
     Ok(reply)
+}
+
+/// Whether a command can change what the paced loops show. The status loop
+/// itself repeats a startup restore, so that must not wake it again at once;
+/// the resident reports the change when one succeeds.
+fn wakes_loops(command: &Value) -> bool {
+    !matches!(
+        command["method"].as_str(),
+        Some("state" | "update_sync" | "access_startup_restore")
+    )
 }
 
 /// Whether a resident line reports a change instead of answering a command.
@@ -476,6 +485,14 @@ mod tests {
         assert!(!changed(&json!({"ok":true, "state":{"stateAgeMs":0}})));
         assert!(!stalled(&json!({"ok":true, "state":{"stateAgeMs":1_900}})));
         assert!(stalled(&json!({"ok":true, "state":{"stateAgeMs":30_001}})));
+    }
+    #[test]
+    fn a_repeated_startup_restore_does_not_wake_the_loop_that_sends_it() {
+        assert!(!wakes_loops(
+            &json!({"method":"access_startup_restore", "surface":"desktop"})
+        ));
+        assert!(!wakes_loops(&json!({"method":"state"})));
+        assert!(wakes_loops(&json!({"method":"surface.configure"})));
     }
     #[test]
     fn silent_child_times_out_and_is_reaped_after_protocol_loss() {

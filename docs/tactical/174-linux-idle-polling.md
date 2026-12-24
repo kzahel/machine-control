@@ -31,12 +31,22 @@ A request or operator command that arrives while idle is held until a session
 observation, a notice answer, an activity sample and a covered-use status, all
 started after it arrived, are in. Requests keep their order. After 2.5 seconds
 it runs anyway, under the ordinary two-second age limits, so whatever did not
-answer counts as lost and admission is refused.
+answer counts as lost and admission is refused. If the session observation is
+what did not answer, the console state is cleared to unknown before any held
+command runs, so none can act on the unlocked console seen before.
 
 - While idle, the policy is told that input is unknown. Settings shows the
   observer's last state in use, so a sleeping observer is not shown as a fault.
-- Stop and other commands that take access away never wait. A held command that
-  a Stop overtakes is refused, so it cannot turn access back on.
+- Commands that take access away never wait: Stop, pause, turning a surface Off,
+  and turning off startup access, Browser while locked or covered access. A held
+  command that one of these overtakes is refused, so it cannot undo it. The app
+  still sends its commands one at a time, so its own pause follows a command it
+  is already waiting for; Stop from its shortcut, tray or window does not.
+- The app repeats a pending startup restore at each status poll. That is not
+  use: a repeat does not prolong the fast checks. From idle it starts them only
+  if the console, the safety controls or another fact it depends on changed
+  since the last attempt, and is refused otherwise. The app does not wake its own
+  status loop for it.
 - Signals only shorten the delay. Losing one never admits a request.
 
 ## Status age
@@ -60,8 +70,10 @@ client asks and every 500 ms while one watches.
 
 `tests/desktop/test_linux_idle_polling.py` runs the real `Desktop`, admission
 policy and owner channel on a virtual clock, with GLib, D-Bus and child
-processes replaced. Breaking each wake, gate, age limit and end marker in turn
-made it fail.
+processes replaced. Requests also go through the real client, operator,
+recovery and notice readers, and the root observer opens a real character
+device. Breaking each wake, gate, age limit, Stop fence, device close, lease
+renewal and end marker in turn made it fail.
 
 **Open, needs Linux:**
 
@@ -74,6 +86,13 @@ made it fail.
 **Open:** an app update does not replace an installed root observer. The old one
 works with the new resident, but keeps launching `loginctl` until a person runs
 **Set up activity observer** again.
+
+**Open:** while a screen is shared, `portal.py` converts and PNG-encodes every
+screen update, also when idle, although only a capture needs one. Nothing is
+encoded while the screen does not change or sharing is off. The likely fix is to
+keep the last raw RGB frame in the `appsink` and encode it in `Portal.capture`.
+It was left out because it replaces the capture pipeline, and neither PipeWire
+negotiation nor the frame could be checked without Linux.
 
 **Open:** the shared app loops stay at one second on Linux until
 `state_poll.rs` gives Linux the ten-second idle interval. The resident now

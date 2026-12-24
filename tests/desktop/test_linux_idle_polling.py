@@ -135,7 +135,7 @@ class CadenceTests(unittest.TestCase):
         self.cadence = cadence.Cadence(self.scheduler, in_use=lambda: self.used,
             check=lambda fast: self.checks.append((self.scheduler.now, fast)),
             answered=lambda _since: self.answered, woke=lambda: self.woken.append(self.scheduler.now),
-            settle=lambda: None)
+            settle=lambda _since: None)
 
     def test_fast_while_used_then_lingers_then_slows(self):
         self.answered = self.used = True
@@ -176,6 +176,15 @@ class CadenceTests(unittest.TestCase):
         self.assertEqual(ages, [])
         self.scheduler.run(1)
         self.assertEqual(ages, [2])
+
+    def test_a_callback_that_is_not_use_wakes_but_does_not_prolong(self):
+        self.answered = True
+        ran = []
+        for _ in range(30):
+            self.cadence.fresh(lambda: ran.append(self.cadence.settled), use=False)
+            self.scheduler.run(.5)
+        self.assertEqual(ran, [True] * 30)
+        self.assertEqual(len(self.woken), 2, 'once at first, and once after slowing down')
 
     def test_unfinished_work_never_gets_idle_ages(self):
         self.used = True
@@ -244,6 +253,12 @@ class NoticeCondition(threading.Condition):
         self.owner.scheduler.post(lambda: self.heartbeat.status(polling))
 
 
+class Peer(socket.socket):
+    """A connection from this user, also where SO_PEERCRED does not exist."""
+    def getsockopt(self, *_):
+        return struct.pack('3i', os.getpid(), os.getuid(), 0)
+
+
 @POSIX
 class ResidentTests(unittest.TestCase):
     @classmethod
@@ -292,6 +307,7 @@ class ResidentTests(unittest.TestCase):
             owner.safety = SimpleNamespace(poll=lambda: 0, wait=lambda **_: 0)
             owner.safety_condition = self.notice = NoticeCondition(owner)
             owner.safety_available = True
+        self.start_safety = module.Desktop.start_safety
         self.patch(module.Desktop, 'start_safety', start_safety)
         journal = Mock(health={'available': True}, record=lambda _: True, begin=lambda *_: True, event=lambda _: True)
         fakes = dict(
@@ -301,8 +317,9 @@ class ResidentTests(unittest.TestCase):
             Policy=lambda *args: policy.Policy(*args, root=self.policy_root),
             Activity=lambda post, changed: Sensor(post, changed, scheduler),
             Portal=lambda *_: SimpleNamespace(bus=None, state='off', ready=False, error=None, devices=0,
-                close=lambda: None, media_work=SimpleNamespace(stop=lambda: None)),
+                close=lambda: None, connect=Mock(), media_work=SimpleNamespace(stop=lambda: None)),
             Provider=lambda _: Mock(input_ready=lambda: False,
+                envelope=lambda _request, operation: dict(accepted=True, operation=operation),
                 fail=lambda _r, op, code, _m: dict(accepted=False, operation=op, errorCode=code)),
             Browser=lambda _: Mock(state=dict, profiles=list, authorities={}, peers={}),
             Shortcut=lambda _: SimpleNamespace(available=True), Startup=lambda _: SimpleNamespace(enabled=False),
@@ -310,25 +327,68 @@ class ResidentTests(unittest.TestCase):
         for name, value in fakes.items():
             self.patch(module, name, value)
         self.patch(channel, 'process_token', lambda _pid: 'start')
-        self.owner = module.Desktop(os.getpid(), '/usr/bin/true')
-        self.addCleanup(self.owner.shutdown)
-        scheduler.run(1)
+        self.start()
         self.owner.grants.send('notice', milliseconds=0)
         self.command(method='surface.configure', surface='desktop', mode='automatic', lifetime='until_stopped')
         scheduler.run(1)
+
+    def start(self):
+        self.owner = self.desktop.Desktop(os.getpid(), '/usr/bin/true')
+        self.addCleanup(self.owner.shutdown)
+        self.scheduler.run(1)
 
     def command(self, **command):
         """What the operator reader thread does with one command."""
         replies = []
         stops = self.owner.stops
 
-        def run():
+        def run(overtaken):
             try:
-                replies.append(self.owner.perform(command, stops))
+                replies.append(self.owner.perform(command, stops, overtaken))
             except Exception as error:
                 replies.append(str(error))
-        self.owner.run_operator(command['method'], run)
+        self.owner.run_operator(command, run)
         return replies
+
+    def pump(self, condition):
+        """Run what other threads post, without letting virtual time pass."""
+        wait_for(lambda: self.scheduler.run(0) or condition())
+
+    def dial(self, target, slots, request):
+        """Connect to one of the resident's own socket readers."""
+        self.patch(self.desktop.socket, 'SO_PEERCRED', 0, create=True)
+        server, client = socket.socketpair()
+        self.addCleanup(client.close)
+        client.settimeout(3)
+        slots.acquire()
+        thread = threading.Thread(target=target, args=(Peer(fileno=server.detach()),), daemon=True)
+        thread.start()
+        client.sendall(json.dumps(request).encode() + b'\n')
+        reader = client.makefile('rb')
+        self.addCleanup(reader.close)
+        return thread, lambda: json.loads(reader.readline())
+
+    def operate(self, *commands):
+        """Feed the real operator reader; returns its thread and its output."""
+        output = io.BytesIO()
+        body = b''.join(json.dumps(command).encode() + b'\n' for command in commands)
+        self.patch(self.desktop, 'sys', SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(body)),
+                                                        stdout=SimpleNamespace(buffer=output)))
+        reader = threading.Thread(target=self.owner.operator_reader, daemon=True)
+        reader.start()
+        return reader, output
+
+    def start_notice(self):
+        """Run the real notice reader and writer on pipes; returns its sender."""
+        reader, writer = os.pipe()
+        stdout, sender = os.fdopen(reader, 'rb'), os.fdopen(writer, 'wb', buffering=0)
+        self.addCleanup(stdout.close)
+        self.addCleanup(sender.close)
+        process = SimpleNamespace(stdin=io.BytesIO(), stdout=stdout, wait=lambda **_: 0, poll=lambda: 0)
+        self.owner.safety_condition = threading.Condition()
+        with patch.object(self.desktop.subprocess, 'Popen', lambda *_, **__: process):
+            self.start_safety(self.owner)
+        return lambda **value: sender.write(json.dumps(value).encode() + b'\n')
 
     def sleep(self):
         self.scheduler.run(25)
@@ -359,6 +419,10 @@ class ResidentTests(unittest.TestCase):
     def open(self, send):
         send('control.open', schema='machine-control-admission/v2', surfaces=['desktop'],
              reason='Idle fixture', waitSeconds=600, durationSeconds=60)
+
+    def accept(self, send, offered):
+        send('control.accept', offerGeneration=offered['data']['offerGeneration'])
+        self.scheduler.run(.5)
 
     def test_idle_checks_run_each_ten_seconds_and_nothing_else_does(self):
         self.sleep()
@@ -399,8 +463,7 @@ class ResidentTests(unittest.TestCase):
         self.assertGreaterEqual(self.notice.beats, 1)
         offered = receive()
         self.assertEqual(offered['data']['state'], 'offered', offered)
-        send('control.accept', offerGeneration=offered['data']['offerGeneration'])
-        self.scheduler.run(.5)
+        self.accept(send, offered)
         self.assertEqual(receive()['data']['state'], 'active')
         # An unfinished task keeps the checks fast for as long as it lives.
         self.observations.clear()
@@ -449,6 +512,124 @@ class ResidentTests(unittest.TestCase):
                 self.scheduler.run(3)
                 self.command(method='surface.configure', surface='desktop', mode='automatic',
                              lifetime='until_stopped')
+
+    def test_a_console_that_does_not_answer_is_unknown_to_waiting_commands(self):
+        waiting = [dict(method='access_startup', enabled=True), dict(method='browser_while_locked', enabled=True),
+                   dict(method='permission', permission='screenRecording'), dict(method='activity.setup'),
+                   dict(method='permission', permission='lockedUse'),
+                   dict(method='surface.configure', surface='desktop', mode='automatic')]
+        launch = Mock(side_effect=AssertionError('started a setup process'))
+        self.patch(self.desktop.subprocess, 'Popen', launch)
+
+        def silent():
+            self.session_answers = False
+
+        def answers_only_an_earlier_question():
+            self.owner.observe_session()
+            self.scheduler.run(.005)
+            self.session_answers = False
+        for lose in (silent, answers_only_an_earlier_question):
+            with self.subTest(lose.__name__):
+                self.command(method='stop')
+                self.sleep()
+                self.owner.locked_use.supported = True
+                self.assertEqual(self.owner.desktop_state(), 'unlocked', 'the idle observation')
+                lose()
+                self.console = (False, True, LOGIN)
+                states = []
+                self.owner.cadence.fresh(lambda: states.append(
+                    (self.owner.desktop_state(), self.owner.unlocked, self.owner.session_identity)))
+                replies = [self.command(**command) for command in waiting]
+                self.scheduler.run(2.4)
+                self.assertEqual((states, replies), ([], [[]] * len(waiting)))
+                self.scheduler.run(.4)
+                self.assertEqual(states, [('no_session', False, None)])
+                for command, reply in zip(waiting, replies):
+                    self.assertIsInstance(reply[0], str, command)
+                self.owner.portal.connect.assert_not_called()
+                launch.assert_not_called()
+                self.assertFalse(self.owner.browser_preference.enabled)
+                self.assertFalse(self.owner.grants.view['startup']['enabled'])
+                self.assertFalse(self.owner.access_on)
+                # The console answers again.
+                self.session_answers, self.console = True, (True, False, LOGIN)
+                self.owner.session_pending = False
+                self.scheduler.run(2)
+                self.assertTrue(self.owner.unlocked)
+
+    def test_connection_from_idle_is_served_on_fresh_checks(self):
+        self.sleep()
+        self.console = (False, True, LOGIN)  # And the signal was lost.
+        replies = []
+        _, receive = self.dial(self.owner.client, self.owner.slots, dict(operation='status', requestId='1'))
+        handle = self.owner.handle
+        self.owner.handle = lambda *args, **options: replies.append(self.scheduler.now) or handle(*args, **options)
+        self.pump(lambda: self.owner.cadence.polling or replies)
+        self.assertEqual(replies, [], 'answered from the idle observation')
+        self.scheduler.run(.3)
+        self.assertEqual(receive()['data']['desktopState'], 'locked')
+
+    def test_owner_connection_from_idle_is_served_on_fresh_checks(self):
+        request = dict(operation='control.open', requestId='1', requestSequence=1,
+                       schema='machine-control-admission/v2', surfaces=['desktop'], reason='Idle fixture',
+                       waitSeconds=600, durationSeconds=60)
+        submit, submitted = self.owner.grants.submit, []
+        self.owner.grants.submit = lambda *args: submitted.append(self.scheduler.now) or submit(*args)
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                self.sleep()
+                submitted.clear()
+                self.console = (not locked, locked, LOGIN)
+                _, receive = self.dial(self.owner.client, self.owner.slots, request)
+                self.pump(lambda: self.owner.cadence.polling or submitted)
+                self.assertEqual(submitted, [], 'the policy saw it before the checks')
+                self.scheduler.run(.3)
+                state = (receive()['data'] or {}).get('state')
+                if locked:
+                    self.assertNotIn(state, ('offered', 'active'))
+                else:
+                    self.assertEqual(state, 'offered')
+                for owned in list(self.owner.channels):
+                    owned.close()
+                self.scheduler.run(1)
+
+    def test_stop_fences_where_it_arrives_while_the_coordinator_hangs(self):
+        def operator():
+            self.operate(dict(method='stop'))
+
+        def recovery():
+            self.dial(self.owner.recovery_client, self.owner.recovery_slots, dict(method='stop'))
+
+        def notice():
+            self.start_notice()(method='stop')
+        for arrive in (recovery, notice, operator):
+            with self.subTest(arrive.__name__):
+                self.command(method='surface.configure', surface='desktop', mode='automatic',
+                             lifetime='until_stopped')
+                self.scheduler.run(1)
+                self.assertTrue(self.owner.access_on)
+                self.assertFalse(self.owner.inhibit.is_set())
+                ticket = work.Ticket('fixture')
+                self.owner.work.active, stops = ticket, self.owner.stops
+                arrive()
+                # Nothing runs the coordinator, and no virtual time passes.
+                wait_for(self.owner.inhibit.is_set)
+                wait_for(ticket.cancelled.is_set)
+                self.assertGreater(self.owner.stops, stops)
+                self.assertTrue(self.owner.access_on, 'the policy hears of it from the coordinator')
+                self.owner.work.active = None
+                self.pump(lambda: not self.owner.access_on)
+
+    def test_operator_reader_holds_a_command_from_idle_for_the_checks(self):
+        self.command(method='stop')
+        self.sleep()
+        self.console = (False, True, LOGIN)
+        _, output = self.operate(dict(method='surface.configure', surface='desktop', mode='automatic'))
+        self.pump(lambda: self.owner.cadence.polling or output.getvalue())
+        self.assertEqual(output.getvalue(), b'')
+        self.scheduler.run(.3)
+        wait_for(lambda: output.getvalue().endswith(b'\n'))
+        self.assertIs(json.loads(output.getvalue())['ok'], False)
 
     def test_an_observer_that_opens_devices_late_is_waited_for(self):
         # An observer installed by an earlier version answers `inactive` first.
@@ -515,6 +696,28 @@ class ResidentTests(unittest.TestCase):
         self.scheduler.run(11)
         self.assertFalse(self.owner.cadence.polling)
 
+    def test_covered_use_keeps_its_lease_only_while_its_task_lives(self):
+        clock = SimpleNamespace(monotonic=lambda: self.scheduler.now)
+        self.patch(covered_session, 'time', clock)
+        owned, send, receive = self.connect()
+        self.open(send)
+        self.scheduler.run(.2)
+        self.accept(send, receive())
+        view = receive()['data']
+        task = covered_session.CoveredSession(LOGIN, lambda: True, None, lambda: None, self.scheduler.now + 900)
+        task.pulse()
+        self.owner.covered_owner, self.owner.covered_session, self.owner.covered = owned, view['sessionId'], task
+        for _ in range(80):
+            self.scheduler.run(.25)
+            self.assertTrue(task.permitted(), 'the lease ran out during the task')
+        send('control.cancel')
+        self.scheduler.run(1.5)
+        self.assertTrue(task.cancelled.is_set())
+        self.assertFalse(task.permitted())
+        task.relock_verified = True
+        task.finished.set()
+        self.owner.cover_changed()
+
     def test_setup_and_enrollment_stay_fast(self):
         for name in ('setup_process', 'activity_setup'):
             target = self.owner.locked_use if name == 'setup_process' else self.owner
@@ -540,6 +743,111 @@ class ResidentTests(unittest.TestCase):
         self.scheduler.run(3)
         self.assertEqual(held, ['Access was stopped before this command ran'])
         self.assertFalse(self.owner.access_on)
+
+    def test_taking_access_away_never_waits(self):
+        view = lambda: self.owner.grants.view['surfaces']['desktop']
+        commands = [
+            (dict(method='pause'), lambda: view()['pauses']),
+            (dict(method='surface.pause', surface='desktop', duration=60), lambda: view()['pauses']),
+            (dict(method='access_startup', enabled=False), lambda: True),
+            (dict(method='browser_while_locked', enabled=False), lambda: True),
+            (dict(method='surface.configure', surface='desktop', mode='off'), lambda: not self.owner.access_on),
+            (dict(method='locked_use', enabled=False), lambda: self.owner.inhibit.is_set())]
+        for command, done in commands:
+            with self.subTest(command):
+                self.command(method='resume')
+                self.sleep()
+                self.assertEqual(self.command(**command), [{'ok': True}])
+                self.assertTrue(done())
+                self.assertTrue(self.owner.cadence.polling)
+        self.sleep()
+        self.assertEqual(self.command(method='access_startup', enabled=True), [], 'granting does wait')
+
+    def test_a_held_command_cannot_undo_a_later_pause_or_off(self):
+        self.sleep()
+        held = self.command(method='resume')
+        self.command(method='pause')
+        self.scheduler.run(3)
+        self.assertEqual(held, ['Access was paused or turned off before this command ran'])
+        self.assertTrue(self.owner.grants.view['surfaces']['desktop']['pauses'])
+        self.command(method='resume')
+        self.sleep()
+        held = self.command(method='surface.configure', surface='desktop', mode='automatic')
+        self.command(method='surface.configure', surface='desktop', mode='off')
+        self.scheduler.run(3)
+        self.assertEqual(held, ['Access was paused or turned off before this command ran'])
+        self.assertFalse(self.owner.access_on)
+        # One that arrives after it is not overtaken.
+        self.sleep()
+        self.command(method='pause')
+        later = self.command(method='resume')
+        self.scheduler.run(1)
+        self.assertEqual(later, [{'ok': True}])
+
+    def test_notice_pause_from_idle_takes_effect_at_once(self):
+        send = self.start_notice()
+        self.sleep()
+        now = self.scheduler.now
+        send(method='pause')
+        self.pump(lambda: self.owner.grants.view['surfaces']['desktop']['pauses'])
+        self.assertEqual(self.scheduler.now, now)
+
+    def restart_with_startup_access(self):
+        self.command(method='access_startup', enabled=True)
+        self.owner.shutdown()
+        self.start()
+        self.assertEqual(self.owner.grants.view['startup']['pending'], ['desktop'])
+
+    def supervise(self, seconds, surface='desktop'):
+        """The app sends the restore again at each of its status polls."""
+        replies = []
+        for _ in range(seconds):
+            replies += self.command(method='access_startup_restore', surface=surface)
+            self.scheduler.run(1)
+        return replies
+
+    def test_a_restore_that_keeps_failing_lets_the_resident_sleep(self):
+        self.console = (False, False, None)
+        self.restart_with_startup_access()
+        self.assertIn('The local GNOME session is unavailable for enabling access', self.supervise(15))
+        self.assertFalse(self.owner.cadence.polling)
+        self.observations.clear()
+        self.supervise(60)
+        self.assertFalse(self.owner.cadence.polling)
+        self.assertLessEqual(len(self.observations), 6)
+        # The console returns; the next check notices, and the restore asks again.
+        self.console = (True, False, LOGIN)
+        while not self.owner.unlocked:
+            self.supervise(1)
+            self.assertFalse(self.owner.access_on)
+        observed = len(self.observations)
+        replies = self.command(method='access_startup_restore', surface='desktop')
+        self.assertEqual(replies, [], 'an idle observation restores nothing')
+        self.scheduler.run(.3)
+        self.assertEqual(replies, [{'ok': True}])
+        self.assertGreater(len(self.observations), observed)
+        self.assertTrue(self.owner.access_on)
+        self.sleep()
+        self.assertIs(self.owner.state()['activityObserver']['healthy'], True)
+
+    def test_a_restore_that_succeeds_late_counts_as_use(self):
+        self.console = (False, False, None)
+        self.restart_with_startup_access()
+        self.supervise(7)
+        self.assertTrue(self.owner.cadence.polling)
+        self.console = (True, False, LOGIN)
+        self.scheduler.run(.9)
+        self.assertEqual(self.supervise(3), [{'ok': True}] * 3)
+        self.assertTrue(self.owner.access_on)
+        self.assertTrue(self.owner.cadence.polling, 'the new access gets its first input sample')
+
+    def test_a_restore_with_nothing_to_restore_lets_the_resident_sleep(self):
+        self.restart_with_startup_access()
+        self.supervise(15, 'browser')
+        self.observations.clear()
+        self.supervise(60, 'browser')
+        self.assertFalse(self.owner.cadence.polling)
+        self.assertLessEqual(len(self.observations), 6)
 
     def test_reads_do_not_count_as_use(self):
         self.sleep()
@@ -604,9 +912,6 @@ class ResidentTests(unittest.TestCase):
         self.assertEqual(self.observations, [])
 
     def test_client_reader_blocks_and_ends_with_the_resident(self):
-        class Peer(socket.socket):
-            def getsockopt(self, *_):
-                return struct.pack('3i', os.getpid(), os.getuid(), 0)
         server, client = socket.socketpair()
         self.addCleanup(client.close)
         peer = Peer(fileno=server.detach())
@@ -630,6 +935,34 @@ class ResidentTests(unittest.TestCase):
         self.owner.shutdown()
         thread.join(2)
         self.assertFalse(thread.is_alive())
+
+
+@POSIX
+class DeviceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_devices_are_open_only_while_a_client_watches(self):
+        primary, secondary = os.openpty()  # A character device, as evdev is.
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, secondary)
+        name, info = os.ttyname(secondary), os.fstat(secondary)
+        tracker = activityd.Tracker(asyncio.get_running_loop())
+        self.addCleanup(tracker.close, 'stopped')
+        tracker.candidates = lambda: {name: (info.st_rdev, info.st_ino, 'fixture', (), (), ())}
+        observer = activityd.Observer(tracker, activityd.Console(lambda: (501, 'c1', 7)))
+        observer.INTERVAL = .02
+        task = asyncio.create_task(observer.run())
+        self.addCleanup(task.cancel)
+        self.assertFalse((await observer.sample(501, False))['healthy'])
+        self.assertEqual(tracker.devices, {})
+        self.assertTrue((await observer.sample(501, True))['healthy'])
+        (_, descriptor), = tracker.devices.values()
+        await asyncio.sleep(.1)
+        self.assertEqual(os.fstat(descriptor).st_rdev, info.st_rdev, 'open while watched')
+        tracker.watch_until = 0  # The client stopped watching.
+        await asyncio.sleep(.1)
+        self.assertEqual((tracker.devices, tracker.healthy, tracker.problem), ({}, False, 'inactive'))
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+        self.assertFalse(observer.watched.is_set(), 'and the observer sleeps')
 
 
 class ObserverTests(unittest.IsolatedAsyncioTestCase):
@@ -775,6 +1108,32 @@ class Events:
         self.signal.set()
 
 
+class NativeContext:
+    """GLib's default main context as the provider uses it."""
+    def __init__(self):
+        self.signal, self.ready, self.blocked = threading.Event(), [], 0
+
+    def pending(self):
+        return bool(self.ready)
+
+    def iteration(self, may_block):
+        if may_block and not self.ready:
+            self.blocked += 1
+            self.signal.wait()
+            self.signal.clear()
+        if self.ready:
+            self.ready.pop(0)()
+            return True
+        return False
+
+    def wakeup(self):
+        self.signal.set()
+
+    def emit(self, callback):
+        self.ready.append(callback)
+        self.signal.set()
+
+
 class SpyQueue(queue.Queue):
     def __init__(self, *args, **options):
         super().__init__(*args, **options)
@@ -811,6 +1170,29 @@ class WorkerTests(unittest.TestCase):
         worker.thread.join(1)
         self.assertFalse(worker.thread.is_alive())
         self.assertFalse(worker.submit(work.Ticket('late'), lambda _: None, lambda *_: None))
+
+    def test_provider_events_wait_and_wake_on_the_native_context(self):
+        module, _ = load_desktop()
+        context = NativeContext()
+        callbacks, native = queue.Queue(), []
+        with patch.object(module.GLib.MainContext, 'default', lambda: context):
+            events = module.ProviderEvents()
+        worker = work.Work(callbacks.put, events=events)
+        self.addCleanup(context.wakeup)
+        self.addCleanup(worker.stop)
+        self.submit(worker, callbacks)
+        wait_for(lambda: context.blocked)
+        time.sleep(.1)
+        blocked = context.blocked
+        time.sleep(.3)
+        self.assertEqual(context.blocked, blocked, 'an idle provider sleeps in GLib')
+        context.emit(lambda: native.append(True))
+        wait_for(lambda: native)
+        wait_for(lambda: context.blocked > blocked)
+        self.submit(worker, callbacks)  # Work wakes it too.
+        worker.stop()
+        worker.thread.join(1)
+        self.assertFalse(worker.thread.is_alive())
 
     def test_native_event_flood_is_paced_and_does_not_hold_work(self):
         callbacks, events = queue.Queue(), Events()

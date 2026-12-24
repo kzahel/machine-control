@@ -60,11 +60,24 @@ from gnome_unlock import UnlockRefused
 import notice_environment
 
 # Operator commands that never wait for the checks. Reads do not count as use.
-# The others take access away or do not concern it.
 READS = frozenset({'state', 'update_sync', 'presentation.status', 'logs.query', 'logs.debug',
                    'logs.preview', 'logs.export', 'logs.location', 'logs.diagnostic'})
-AT_ONCE = frozenset({'stop', 'stop_for_update', 'prepare_exit', 'quit', 'permission.disconnect',
-                     'presentation'})
+WITHDRAWALS = frozenset({'stop', 'stop_for_update', 'prepare_exit', 'quit', 'permission.disconnect',
+                         'pause', 'surface.pause', 'pause_surface'})
+
+
+def withdraws(command):
+    """Whether an operator command only takes access away."""
+    method = command.get('method')
+    if method in {'surface.configure', 'configure_surface'}:
+        return command.get('mode') == 'off'
+    if method in {'access_startup', 'browser_while_locked', 'locked_use'}:
+        return command.get('enabled') is False
+    return method in WITHDRAWALS
+
+
+def at_once(command):
+    return withdraws(command) or command.get('method') == 'presentation'
 
 
 class ProviderEvents:
@@ -103,7 +116,7 @@ class Desktop:
         self.work = Work(self.scheduler.post, linuxui.Atspi.init, ProviderEvents())
         self.cadence = Cadence(self.scheduler, in_use=self.in_use, check=self.check,
                                answered=self.checks_answered, woke=self.woke,
-                               settle=self.refresh_availability)
+                               settle=self.settle)
         self.monitored = 0.0
         self.clients = set()
         self.client_lock = threading.Lock()
@@ -119,6 +132,8 @@ class Desktop:
         # Stops counted where they arrive, so the supervisor can tell that a
         # person stopped access even while the coordinator is busy.
         self.stops=0
+        self.withdrawals=0  # commands run that took access away
+        self.restore_tried=None  # what the last startup restore depended on
         self.policy=Policy(self.scheduler.post,self.policy_event,self.policy_failed)
         self.grants=Access(self.policy,self.policy_changed,self.journal.diagnostic)
         self.access_preferences=AccessPreferences(self.presentation.root,instance)
@@ -199,6 +214,18 @@ class Desktop:
                 and (not self.safety_available or self.safety_observed >= since)
                 and (not self.access_on or self.activity.answered(since))
                 and self.locked_use.answered(since))
+
+    def settle(self, since):
+        """The checks started at `since` answered, or took too long. A console
+        state nobody confirmed since then is unknown, not the one before."""
+        if (self.session_started < since
+                or time.monotonic() - self.session_observed > self.cadence.lifetime(2)):
+            self.forget_session()
+            self.changed()
+        self.refresh_availability()
+
+    def forget_session(self):
+        self.unlocked=False;self.locked=False;self.session_identity=None
 
     def woke(self):
         self.observe_session(again=True)
@@ -409,7 +436,7 @@ class Desktop:
         if self.stopped:return
         self.monitored=time.monotonic()
         if time.monotonic()-self.session_observed>self.cadence.lifetime(2):
-            self.unlocked=False;self.locked=False;self.session_identity=None
+            self.forget_session()
         self.observe_session()
         if self.policy.alive:
             self.locked_use.refresh()
@@ -617,11 +644,14 @@ class Desktop:
                 raise ValueError('Use the unlocked console before enabling startup access')
             self.grants.send('startup.set', enabled=enabled)
         elif method == 'access_startup_restore':
+            if not self.cadence.settled:
+                raise ValueError('Startup access waits until the console or its safety controls change')
             surface = command.get('surface')
             choices = self.policy.call(dict(method='access.startup.pending'))['choices']
             for choice in choices:
                 if choice['surface'] == surface:
                     self.configure_surface(surface, choice['mode'], None, choice['profileIds'], restoring=True)
+                    self.cadence.keep_fast()  # Access is on now, which is use.
                     break
         elif method in {'arm','decision'}:raise ValueError('Use surface modes and one live task')
         elif method=='stop':self.stop_access()
@@ -894,10 +924,10 @@ class Desktop:
                         elif method == "alive":
                             self.notice_alive(value)
                         elif method in {"stop", "pause", "resume", "surface.pause", "surface.resume", "intent.approve", "intent.start", "intent.deny", "intent.defer", "intent.hold", "intent.postpone"}:
-                            def act():
-                                try:self.perform(value, stops)
+                            def act(overtaken):
+                                try:self.perform(value, stops, overtaken)
                                 except ValueError:pass
-                            self.run_operator(method, act)
+                            self.run_operator(value, act)
                         elif method == "settings":
                             subprocess.Popen([self.executable, "--instance", self.instance, "--settings"],
                                              stdout=subprocess.DEVNULL, stderr=sys.stderr)
@@ -950,7 +980,7 @@ class Desktop:
             event = threading.Event()
             reply = []
             cancelled = threading.Event()
-            def run():
+            def run(_overtaken):
                 if cancelled.is_set():
                     return
                 try:
@@ -958,7 +988,7 @@ class Desktop:
                 except Exception as error:
                     reply.append({"ok": False, "error": str(error)})
                 event.set()
-            self.scheduler.post(lambda: self.run_operator(request["method"], run) or False)
+            self.scheduler.post(lambda: self.run_operator(request, run) or False)
             if event.wait(3):
                 client.sendall(encode(reply[0]))
             else:
@@ -1117,20 +1147,48 @@ class Desktop:
             sys.stdout.buffer.write(frame)
             sys.stdout.buffer.flush()
 
-    def perform(self, command, stops):
-        """`stops` was read when the command arrived. A Stop never waits, so
-        it may overtake a waiting command, which must not undo it."""
-        if self.stops != stops and command.get("method") not in READS | AT_ONCE:
-            raise ValueError("Access was stopped before this command ran")
+    def perform(self, command, stops, overtaken=False):
+        """`stops` was read when the command arrived. A command that takes
+        access away never waits, so it may overtake a waiting command, which
+        must not undo it."""
+        if command.get("method") not in READS and not at_once(command):
+            if self.stops != stops:
+                raise ValueError("Access was stopped before this command ran")
+            if overtaken:
+                raise ValueError("Access was paused or turned off before this command ran")
         return self.operator(command)
 
-    def run_operator(self, method, act):
+    def run_operator(self, command, act):
         """Run an operator command on the coordinator, waiting for fresh
-        checks where it depends on them."""
-        if method in READS:act()
-        elif method in AT_ONCE:
-            act();self.cadence.keep_fast()
-        else:self.cadence.fresh(act)
+        checks where it depends on them. `act(overtaken)` performs it."""
+        if command.get("method") in READS and command.get("fresh") is not True:
+            act(False)
+        elif at_once(command):
+            if withdraws(command):self.withdrawals += 1
+            act(False);self.cadence.keep_fast()
+        else:
+            withdrawals = self.withdrawals
+            def run():act(self.withdrawals != withdrawals)
+            if command.get("method") == "access_startup_restore":self.run_restore(run)
+            else:self.cadence.fresh(run)
+
+    def restore_facts(self):
+        """What decides whether startup access can be restored."""
+        return (self.session_known, self.unlocked, self.locked, self.session_identity,
+                self.notice_healthy, self.journal.health['available'], self.inhibit.is_set(),
+                self.grants.updating, self.covered is not None, bool(self.locked_use.setup_process))
+
+    def run_restore(self, act):
+        """The supervisor repeats a restore at each of its polls until it
+        succeeds. That is not use: a repeat neither prolongs the fast checks
+        nor, until something it depends on has changed, starts them."""
+        if not self.cadence.polling and self.restore_tried == self.restore_facts():
+            act()  # Refused by operator(): the observations are idle ones.
+            return
+        def attempt():
+            self.restore_tried = self.restore_facts()
+            act()
+        self.cadence.fresh(attempt, use=False)
 
     def current_operator_state(self):
         """The last published state. An idle coordinator publishes seldom, so
@@ -1169,9 +1227,9 @@ class Desktop:
                 replies = []
                 stops = self.stops
 
-                def run(command=command, replies=replies, complete=complete, stops=stops):
+                def run(overtaken, command=command, replies=replies, complete=complete, stops=stops):
                     try:
-                        reply = self.perform(command, stops)
+                        reply = self.perform(command, stops, overtaken)
                     except Exception as error:
                         reply = {"ok": False, "error": str(error)}
                     reply["coordinatorGeneration"] = self.grants.generation
@@ -1184,8 +1242,7 @@ class Desktop:
                     complete.set()
 
                 # A caller asking for fresh state gets it after fresh checks.
-                method = None if command.get("fresh") is True else command.get("method")
-                self.scheduler.post(lambda method=method, run=run: self.run_operator(method, run) or False)
+                self.scheduler.post(lambda command=command, run=run: self.run_operator(command, run) or False)
                 complete.wait()
                 self.write_operator(encode(replies[0]))
             except (ValueError, OSError):
