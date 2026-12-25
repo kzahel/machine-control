@@ -13,7 +13,8 @@ LINUXVM_UTM_NAME=Linux
 # LINUXVM_PROVIDER=qemu-macos
 # LINUXVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
 # LINUXVM_QEMU_BIN=qemu-system-aarch64
-# A fixed loopback SSH port; empty picks a free one at each start.
+# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
+# candidate workspaces always pick a free one.
 # LINUXVM_QEMU_SSH_PORT=
 # LINUXVM_QEMU_RUNTIME_DIR=
 LINUXVM_DESKTOP_USER=

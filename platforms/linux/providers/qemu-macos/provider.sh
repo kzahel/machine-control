@@ -63,7 +63,9 @@ assert_target() {
         printf 'Target role does not authorize this operation\n' >&2
         return 1
     fi
-    core inspect >/dev/null
+    # Identity only: storage that broke under a running VM must not stop anyone
+    # from shutting it down. `core start` validates storage itself.
+    core inspect --identity-only >/dev/null
 }
 
 guard_status() {

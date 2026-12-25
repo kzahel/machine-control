@@ -15,8 +15,9 @@ WINVM_PROVIDER=utm-macos
 # WINVM_PROVIDER=qemu-macos
 # WINVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
 # WINVM_QEMU_BIN=qemu-system-aarch64
-# A fixed loopback SSH port; empty picks a free one at each start. WINVM_SSH_PORT
-# stays the guest-side port and is not used to connect with this provider.
+# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
+# candidate workspaces always pick a free one. WINVM_SSH_PORT stays the
+# guest-side port and is not used to connect with this provider.
 # WINVM_QEMU_SSH_PORT=
 # WINVM_QEMU_RUNTIME_DIR=
 WINVM_GUEST_DRIVER=windows

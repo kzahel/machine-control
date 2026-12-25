@@ -71,7 +71,8 @@ class QemuMacosProviderTests(unittest.TestCase):
         result = self.provider("up")
         self.assertEqual((result.returncode, result.stdout), (0, "127.0.0.1\n"), result.stderr)
         rows = [row.split("|") for row in self.log.read_text().splitlines()]
-        self.assertEqual([row[0] for row in rows], ["inspect", "start", "agent-ready", "ip"])
+        self.assertEqual([row[0] for row in rows], [
+            "inspect --identity-only", "start", "agent-ready", "ip"])
         self.assertTrue(all(row[1:] == ["/private/fixture-vm", IDENTIFIER, "50022"]
                             for row in rows))
         self.assertEqual(self.provider("ssh-port").stdout, "50022\n")

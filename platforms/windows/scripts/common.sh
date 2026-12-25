@@ -126,6 +126,8 @@ winvm_apply_workspace_selection() {
     WINVM_EXPECTED_UTM_ID="$target_id"
     if [[ "$WINVM_PROVIDER" == qemu-macos && "$intent" != persistent ]]; then
         WINVM_QEMU_VM_DIR="$WINVM_WORKSPACE_STORAGE_PATH/$target_name"
+        # A fixed port belongs to the configured VM, which may be running.
+        WINVM_QEMU_SSH_PORT=""
     fi
     case "$intent" in
         persistent|candidate) WINVM_TARGET_ROLE=candidate ;;

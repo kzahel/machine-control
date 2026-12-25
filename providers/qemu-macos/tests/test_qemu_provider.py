@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import signal
 import stat
@@ -144,6 +145,17 @@ class ManifestTests(ProviderTestCase):
             self.assertEqual(self.ok("resolve-uuid"), VM_UUID)
         with mock.patch.dict(os.environ, {"MC_QEMU_VM_DIR": ""}):
             self.refused("identity_unpinned", "status")
+
+    def test_identity_only_inspection_ignores_storage_but_not_identity(self):
+        self.write_vm()
+        (self.vm / "disk.qcow2").unlink()
+        self.refused("storage_unavailable", "inspect")
+        self.assertEqual(json.loads(self.ok("inspect", "--identity-only")), {
+            "schema": MODULE.INSPECT_SCHEMA, "identityVerified": True, "os": "linux"})
+        for change in ({"MC_QEMU_EXPECTED_NAME": "other"}, {"MC_QEMU_EXPECTED_UUID":
+                       "99999999-2222-4333-8444-555555555555"}):
+            with mock.patch.dict(os.environ, change):
+                self.refused("identity_mismatch", "inspect", "--identity-only")
 
     def test_unusable_storage_is_refused(self):
         self.write_vm()
@@ -291,6 +303,54 @@ class LifecycleTests(ProviderTestCase):
             self.assertFalse((self.root / "r2").exists())
             self.assertEqual(MODULE.runtime_directory(
                 self.configuration(), MODULE.load_manifest(self.vm)), runtime)
+
+    def test_another_runtime_root_still_cleans_up_what_the_run_left(self):
+        self.write_vm(tpm=True)
+        elsewhere = {"MC_QEMU_RUNTIME_DIR": str(self.root / "r2")}
+        for ending in ("shutdown", "force-stop", "crash"):
+            with self.subTest(ending=ending):
+                runtime = self.start("--disposable")
+                state = json.loads((runtime / "state.json").read_text())
+                left = {path.name for path in runtime.iterdir()}
+                self.assertLessEqual(
+                    {"disposable.qcow2", "efi_vars.fd", "tpm", "qmp.sock", "qga.sock",
+                     "swtpm.sock"}, left)
+                with mock.patch.dict(os.environ, elsewhere):
+                    if ending == "crash":
+                        os.kill(state["pid"], signal.SIGKILL)
+                        self.assertTrue(MODULE.wait_until_exited(
+                            MODULE.load_manifest(self.vm), 5))
+                        self.assertTrue(MODULE.process_matches(
+                            state["swtpm_pid"], str(runtime / "swtpm.sock")))
+                        self.assertEqual(self.ok("status"), "stopped")
+                    else:
+                        self.assertEqual(self.ok(ending), "stopped")
+                self.assertLessEqual({path.name for path in runtime.iterdir()},
+                                     {"qemu.log", "serial.log"})
+                self.assertFalse(MODULE.process_matches(
+                    state["swtpm_pid"], str(runtime / "swtpm.sock")))
+
+    def test_a_start_elsewhere_cleans_the_previous_runtime_directory(self):
+        self.write_vm()
+        runtime = self.start("--disposable")
+        os.kill(int((runtime / "pid").read_text()), signal.SIGKILL)
+        self.assertTrue(MODULE.wait_until_exited(MODULE.load_manifest(self.vm), 5))
+        with mock.patch.dict(os.environ, {"MC_QEMU_RUNTIME_DIR": str(self.root / "r2")}), \
+             mock.patch.object(MODULE, "clean_stale_runtime"):
+            # As when another caller briefly held the lock during that cleanup.
+            self.assertNotEqual(self.start(), runtime)
+        self.assertFalse((runtime / "disposable.qcow2").exists())
+
+    def test_a_copied_vm_never_cleans_the_original_runtime(self):
+        self.write_vm()
+        runtime = self.start("--disposable")
+        copy = self.root / "copy"
+        shutil.copytree(self.vm, copy)
+        with mock.patch.dict(os.environ, {"MC_QEMU_VM_DIR": str(copy)}):
+            self.assertEqual(self.ok("status"), "stopped")
+            self.assertEqual(self.ok("force-stop"), "stopped")
+        self.assertTrue((runtime / "disposable.qcow2").exists())
+        self.assertEqual(self.ok("status"), "started")
 
     def test_disposable_run_keeps_the_disk_and_discards_its_overlay(self):
         self.write_vm()
@@ -468,6 +528,43 @@ class ImportTests(ProviderTestCase):
         # Booting the original would corrupt the overlay, so a changed base is fatal.
         (source / "Data/system.qcow2").write_bytes(b"QFI\xfbmodified")
         self.refused("backing_changed", "start")
+
+    def test_a_disk_that_needs_another_file_is_refused_in_both_modes(self):
+        source = self.bundle()
+        for content in (b"QFI\xfbbacking=/elsewhere/base.qcow2",
+                        b"QFI\xfbdata-file=/elsewhere/data.raw", b"raw"):
+            (source / "Data/system.qcow2").write_bytes(content)
+            for mode in ("copy", "overlay"):
+                with self.subTest(content=content, mode=mode):
+                    self.refused("source_unsupported", "import-utm", str(source),
+                                 str(self.vm), "--mode", mode)
+                    self.assertFalse(self.vm.exists())
+
+    def test_linked_bundle_data_is_refused(self):
+        outside = sparse(self.root / "outside")
+        for name in ("Data/efi_vars.fd", "Data/tpmdata", "Data/system.qcow2", "Data"):
+            source = self.bundle(tpm=True)
+            target = outside
+            if name == "Data":
+                target = (source / name).rename(self.root / "moved")
+            else:
+                (source / name).unlink(missing_ok=True)
+            (source / name).symlink_to(target)
+            with self.subTest(name=name):
+                self.refused("source_invalid", "import-utm", str(source), str(self.vm))
+                self.assertFalse(self.vm.exists())
+
+    def test_the_documented_import_command_runs_verbatim(self):
+        readme = (ROOT / "README.md").read_text()
+        commands = [line for line in readme.splitlines() if " import-utm " in line]
+        self.assertEqual(len(commands), 1)
+        program, *arguments = shlex.split(commands[0])
+        self.assertTrue(os.access(ROOT.parents[1] / program, os.X_OK))
+        self.bundle().rename(self.root / "EXPORTED.utm")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        self.ok(*arguments)
+        self.assertTrue((self.root / "VM_DIR/vm.json").is_file())
 
     def test_unsupported_bundles_leave_nothing_behind(self):
         for change in (

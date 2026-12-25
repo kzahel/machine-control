@@ -362,6 +362,9 @@ shutdown checks. Limits and measurements are in the
 **Decision:** `utm-macos` remains the default. Moving a target is a separate,
 per-target choice in private inventory.
 
+**Decision:** Its operation guard proves identity, not storage. A running VM
+stays stoppable after its base disk changed; start and derivation still refuse.
+
 **Open:** TPM and Windows workspaces have fixture coverage only.
 
 ## UTM controller diagnostics

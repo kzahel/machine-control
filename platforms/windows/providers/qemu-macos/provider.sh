@@ -124,7 +124,9 @@ assert_target() {
         printf 'Target role does not authorize this operation.\n' >&2
         return 1
     fi
-    if ! core inspect >/dev/null; then
+    # Identity only: storage that broke under a running VM must not stop anyone
+    # from shutting it down. `core start` validates storage itself.
+    if ! core inspect --identity-only >/dev/null; then
         printf 'The provider could not resolve the configured target identity.\n' >&2
         return 1
     fi
@@ -206,7 +208,7 @@ guest_ipv4_once() {
 
 ssh_exec() {
     assert_target connect >/dev/null
-    local state ip port host_key_alias
+    local state ip port host_key_alias wait_seconds="$WINVM_BOOT_TIMEOUT"
     state="$(core status)"
     if [[ "$state" != started ]]; then
         if [[ "$WINVM_SSH_ALLOW_START" != true ]]; then
@@ -214,11 +216,17 @@ ssh_exec() {
             return 1
         fi
         ensure_running
-        core ssh-ready --wait || {
-            printf 'Timed out waiting for the target SSH endpoint\n' >&2
-            return 1
-        }
     fi
+    # `up` returns once the guest agent answers, seconds before sshd does, so
+    # wait even for a target that was already started. A caller that forbids a
+    # start is a diagnostic: give it time for that gap, not for a whole boot.
+    if [[ "$WINVM_SSH_ALLOW_START" != true ]] && (( wait_seconds > 30 )); then
+        wait_seconds=30
+    fi
+    MC_QEMU_BOOT_TIMEOUT="$wait_seconds" core ssh-ready --wait || {
+        printf 'Timed out waiting for the target SSH endpoint\n' >&2
+        return 1
+    }
     ip="$(core ip)"
     port="$(core ssh-port)"
     host_key_alias="$(winvm_ssh_host_key_alias)"

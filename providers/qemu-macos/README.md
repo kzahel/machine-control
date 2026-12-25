@@ -20,16 +20,16 @@ interface is `virtio-blk` or `nvme`. Optional manifest fields: `disk_serial`,
 Import a stopped, exported UTM bundle:
 
 ```sh
-qemu_provider.py import-utm --source EXPORTED.utm --destination VM_DIR \
-  --mode copy|overlay
+providers/qemu-macos/qemu_provider.py import-utm EXPORTED.utm VM_DIR --mode copy
 ```
 
-- `copy` (default) makes an independent VM. On APFS it is a clone.
-- `overlay` makes a QCOW2 overlay over the bundle's disk, which must then stay
+- `--mode copy` (default) makes an independent VM. On APFS it is a clone.
+- `--mode overlay` makes a QCOW2 overlay over the bundle's disk, which must then stay
   in place unchanged. The provider records each base's size and modification
   time and refuses to start over a changed one (`backing_changed`).
 
-Import never writes to the bundle. Export through UTM rather than reading its
+Import never writes to the bundle. It refuses a system disk that already has a
+backing or external data file, and bundle data that is a symbolic link. Export through UTM rather than reading its
 protected container. The import keeps the source UUID and MAC address, so do
 not run both copies on one network at the same time.
 
@@ -38,7 +38,8 @@ not run both copies on one network at the same time.
 Set `LINUXVM_PROVIDER=qemu-macos` and `LINUXVM_QEMU_VM_DIR`, or
 `WINVM_PROVIDER=qemu-macos` and `WINVM_QEMU_VM_DIR`, with the usual expected
 name and UUID pins. `*_QEMU_BIN`, `*_QEMU_SSH_PORT` and `*_QEMU_RUNTIME_DIR`
-are optional. See the platform `config.example` files. Claims, doctor,
+are optional. A fixed port applies to the configured VM only; isolated and
+candidate workspaces pick a free one. See the platform `config.example` files. Claims, doctor,
 disposable starts and workspaces work as they do for the other providers.
 
 ## How it runs
@@ -47,10 +48,16 @@ disposable starts and workspaces work as they do for the other providers.
   `VM_DIR/.run.lock` and holds it for its whole life. That lock, not a PID
   file, decides whether the VM is running, and it blocks a second start. An
   overlay VM also holds a shared lock on each VM in its backing chain.
+- **Guards.** Adapters check the pinned manifest, UUID and name before every
+  operation (`inspect --identity-only`). Storage is checked by `start`,
+  `workspace-derive` and plain `inspect`, so a running VM can still be stopped
+  after its storage changed.
 - **Runtime files.** Sockets, state and logs live under
   `~/.local/state/machine-control/qemu/` and not `$TMPDIR`: macOS removes idle
   temporary files, which would break a long-running VM, and `$TMPDIR` can
-  differ between callers. `qemu.log` and `serial.log` remain after a stop.
+  differ between callers. The lock file records the directory, so a stop or the
+  next command after a crash cleans it from any caller. `qemu.log` and
+  `serial.log` remain after a stop.
 - **Network.** User-mode networking with one forward from loopback to guest
   port 22. `ssh-port` prints the live port. The forward accepts connections
   before the guest does, so `ssh-ready` waits for an SSH banner. The guest's
@@ -85,7 +92,9 @@ of an Ubuntu 24.04 and a Windows 11 ARM64 appliance:
   then 20-second samples ranged from 10 to 59 percent; the cause was not
   identified.
 - TPM support (`swtpm`), copy-mode import and Windows workspaces are covered
-  by fixtures only. Linux isolated workspaces were exercised live.
+  by fixtures only. The workspace fixtures run both platform CLIs through
+  acquire, use and release against a fake QEMU. Linux isolated workspaces were
+  also exercised live.
 - There is no installation factory. VMs come from an import or a workspace.
 - Suspend is not supported.
 

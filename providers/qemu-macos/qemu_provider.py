@@ -370,12 +370,18 @@ def validate_storage(configuration: Configuration, manifest: Manifest) -> None:
     validate_backing(manifest)
 
 
+def identity_value(manifest: Manifest) -> dict[str, Any]:
+    """What `selected_manifest` proved, and nothing about storage.
+
+    Adapters guard every operation with this. A running VM must stay stoppable
+    after its base disk changed or an extra drive went away.
+    """
+    return {"schema": INSPECT_SCHEMA, "identityVerified": True, "os": manifest.os}
+
+
 def inspect_value(configuration: Configuration, manifest: Manifest) -> dict[str, Any]:
     validate_storage(configuration, manifest)
-    return {
-        "schema": INSPECT_SCHEMA,
-        "identityVerified": True,
-        "os": manifest.os,
+    return identity_value(manifest) | {
         "architecture": "aarch64",
         "machine": "virt",
         "acceleration": "hvf",
@@ -404,7 +410,8 @@ def inspect_value(configuration: Configuration, manifest: Manifest) -> dict[str,
 # macOS QEMU has no OFD locks and therefore no working image locking. The QEMU
 # process instead inherits an exclusive flock on `<vm_dir>/.run.lock`, which
 # the kernel drops exactly when that process is gone. The lock file also names
-# the process and its runtime directory, and is trusted only while locked.
+# the process and its runtime directory. The process is trusted only while the
+# lock is held; the directory also tells a later caller what a crash left.
 # A running overlay additionally shares the lock of the VM that owns its base.
 
 
@@ -428,12 +435,16 @@ def is_running(manifest: Manifest) -> bool:
     return False
 
 
-def default_runtime_directory(configuration: Configuration, manifest: Manifest) -> Path:
+def runtime_leaf(manifest: Manifest) -> str:
     # Separate directories may legitimately hold copies with the same UUID.
-    leaf = (
+    return (
         require_uuid(manifest.uuid)[:8] + "-"
         + hashlib.sha256(os.fsencode(manifest.directory)).hexdigest()[:6]
     )
+
+
+def default_runtime_directory(configuration: Configuration, manifest: Manifest) -> Path:
+    leaf = runtime_leaf(manifest)
 
     def fits(root: Path) -> bool:
         return len(os.fsencode(root / leaf / LONGEST_SOCKET)) <= SOCKET_PATH_LIMIT
@@ -456,14 +467,32 @@ def default_runtime_directory(configuration: Configuration, manifest: Manifest) 
     return Path("/tmp") / f"mc-qemu-{os.getuid()}" / leaf
 
 
+def recorded_runtime(manifest: Manifest) -> Path | None:
+    try:
+        record = json.loads((manifest.directory / LOCK_NAME).read_text())
+        return Path(record["runtime"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def runtime_directory(configuration: Configuration, manifest: Manifest) -> Path:
-    if is_running(manifest):
-        try:
-            record = json.loads((manifest.directory / LOCK_NAME).read_text())
-            return Path(record["runtime"])
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-    return default_runtime_directory(configuration, manifest)
+    recorded = recorded_runtime(manifest) if is_running(manifest) else None
+    return recorded or default_runtime_directory(configuration, manifest)
+
+
+def finished_runtimes(configuration: Configuration, manifest: Manifest) -> list[Path]:
+    """Every directory a finished run of this VM may have used.
+
+    The last run may have had another runtime root than this caller. A copied
+    VM directory brings the original's record along, so accept a recorded
+    directory only under the name that belongs to this VM directory.
+    """
+    runtimes = [default_runtime_directory(configuration, manifest)]
+    recorded = recorded_runtime(manifest)
+    if (recorded is not None and recorded.is_absolute()
+            and recorded.name == runtime_leaf(manifest) and recorded not in runtimes):
+        runtimes.append(recorded)
+    return runtimes
 
 
 def private_directory(path: Path) -> None:
@@ -541,14 +570,24 @@ def clean_runtime(runtime: Path) -> None:
     shutil.rmtree(runtime / "tpm", ignore_errors=True)
 
 
-def clean_stale_runtime(configuration: Configuration, manifest: Manifest) -> None:
-    runtime = default_runtime_directory(configuration, manifest)
-    if not any(os.path.lexists(runtime / name) for name in RUNTIME_FILES):
+def clean_stale_runtime(
+    configuration: Configuration, manifest: Manifest, stopped: Path | None = None
+) -> None:
+    """Clean up after a finished run; `stopped` is one the caller just ended."""
+    def leftovers() -> list[Path]:
+        runtimes = finished_runtimes(configuration, manifest)
+        if stopped is not None and stopped not in runtimes:
+            runtimes.append(stopped)
+        return [runtime for runtime in runtimes if any(
+            os.path.lexists(runtime / name) for name in RUNTIME_FILES)]
+
+    if not leftovers():
         return
     descriptor = try_lock(manifest.directory / LOCK_NAME, fcntl.LOCK_EX)
     if descriptor is not None:
         try:
-            clean_runtime(runtime)
+            for runtime in leftovers():
+                clean_runtime(runtime)
         finally:
             os.close(descriptor)
 
@@ -827,7 +866,11 @@ def write_run_records(
 ) -> None:
     write_private(runtime / "state.json", json.dumps(state, sort_keys=True) + "\n")
     write_private(runtime / "pid", f"{state['pid']}\n")
-    record = json.dumps({"pid": state["pid"], "runtime": str(runtime)}).encode()
+    write_lock_record(lock, runtime, state["pid"])
+
+
+def write_lock_record(lock: int, runtime: Path, pid: int) -> None:
+    record = json.dumps({"pid": pid, "runtime": str(runtime)}).encode()
     os.ftruncate(lock, 0)
     os.pwrite(lock, record + b"\n", 0)
 
@@ -968,7 +1011,11 @@ def start_vm(
                                 + ", ".join(host["failures"]))
         validate_storage(configuration, manifest)
         runtime = default_runtime_directory(configuration, manifest)
+        for stale in finished_runtimes(configuration, manifest):
+            clean_runtime(stale)
         prepare_runtime(runtime)
+        # The lock is held now, so replace whatever an earlier run recorded.
+        write_lock_record(locks[0], runtime, 0)
         attempts = 1 if configuration.ssh_port else 5
         for attempt in range(attempts):
             clean_runtime(runtime)
@@ -1019,7 +1066,7 @@ def shutdown_vm(configuration: Configuration, manifest: Manifest) -> None:
             raise ProviderError(
                 "lifecycle_timeout", "The VM did not power off within the timeout"
             )
-    clean_stale_runtime(configuration, manifest)
+    clean_stale_runtime(configuration, manifest, runtime)
 
 
 def force_stop_vm(configuration: Configuration, manifest: Manifest) -> None:
@@ -1050,7 +1097,7 @@ def force_stop_vm(configuration: Configuration, manifest: Manifest) -> None:
                 break
         else:
             raise ProviderError("lifecycle_timeout", "The QEMU process did not exit")
-    clean_stale_runtime(configuration, manifest)
+    clean_stale_runtime(configuration, manifest, runtime)
 
 
 # --- guest agent -----------------------------------------------------------
@@ -1475,6 +1522,28 @@ def populate(destination: Path, build: Callable[[], None]) -> None:
         raise
 
 
+def require_standalone_disk(configuration: Configuration, disk: Path) -> None:
+    """A copy or overlay is only as complete and stable as its source image."""
+    try:
+        info = json.loads(run([
+            qemu_img_binary(configuration), "info", "--output=json", str(disk),
+        ]))
+        image_format = info.get("format")
+        detail = info.get("format-specific", {}).get("data", {})
+        external = info.get("backing-filename") or detail.get("data-file")
+    except (ValueError, AttributeError) as error:
+        raise ProviderError(
+            "source_invalid", "The UTM system disk could not be inspected"
+        ) from error
+    if image_format != "qcow2":
+        raise ProviderError("source_unsupported", "The UTM system disk must be QCOW2")
+    if external:
+        raise ProviderError(
+            "source_unsupported",
+            "The UTM system disk depends on another backing or data file",
+        )
+
+
 def import_utm(
     configuration: Configuration, source: Path, destination: Path, mode: str,
     operating_system: str | None,
@@ -1518,6 +1587,9 @@ def import_utm(
         raise ProviderError(
             "source_unsupported", "One writable VirtIO or NVMe system disk is required"
         )
+    for name_in_bundle in ("Data", "Data/efi_vars.fd", "Data/tpmdata"):
+        if (source / name_in_bundle).is_symlink():
+            raise ProviderError("source_invalid", "The UTM bundle data contains a link")
     disk = data_file(disks[0])
     interface = UTM_DISK_INTERFACES[disks[0]["Interface"]]
     # An ejected drive has no image; it carries nothing to import.
@@ -1544,6 +1616,8 @@ def import_utm(
     }
     if networks and networks[0].get("MacAddress"):
         manifest["mac_address"] = networks[0]["MacAddress"]
+
+    require_standalone_disk(configuration, disk)
 
     def build() -> None:
         clone_file(source / "Data/efi_vars.fd", destination / "efi_vars.fd")
@@ -1623,9 +1697,9 @@ def release_workspace(
     if lock is None:
         raise ProviderError("lifecycle_state_invalid", "The VM is not stopped")
     try:
-        runtime = default_runtime_directory(configuration, manifest)
-        clean_runtime(runtime)
-        shutil.rmtree(runtime, ignore_errors=True)
+        for runtime in finished_runtimes(configuration, manifest):
+            clean_runtime(runtime)
+            shutil.rmtree(runtime, ignore_errors=True)
         shutil.rmtree(manifest.directory / "tpm", ignore_errors=True)
         for name in ("disk.qcow2", "efi_vars.fd", "tpmdata", "vm.json", LOCK_NAME):
             (manifest.directory / name).unlink(missing_ok=True)
@@ -1722,10 +1796,14 @@ def host_doctor(configuration: Configuration) -> tuple[dict[str, Any], int]:
 def parse_arguments(arguments: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("host-doctor", "resolve-uuid", "inspect", "status", "shutdown",
+    for name in ("host-doctor", "resolve-uuid", "status", "shutdown",
                  "force-stop", "agent-ready", "reboot-linux", "ssh-port",
                  "recovery-ready"):
         commands.add_parser(name)
+    commands.add_parser("inspect").add_argument(
+        "--identity-only", action="store_true",
+        help="check the pinned manifest, UUID and name but not the storage",
+    )
     commands.add_parser("start").add_argument("--disposable", action="store_true")
     commands.add_parser("ip").add_argument("--start", action="store_true")
     commands.add_parser("ssh-ready").add_argument("--wait", action="store_true")
@@ -1781,7 +1859,8 @@ def dispatch(arguments: argparse.Namespace) -> int:
     if command == "resolve-uuid":
         print(manifest.uuid)
     elif command == "inspect":
-        print_json(inspect_value(configuration, manifest))
+        print_json(identity_value(manifest) if arguments.identity_only
+                   else inspect_value(configuration, manifest))
     elif command == "status":
         print(vm_state(configuration, manifest))
     elif command == "start":

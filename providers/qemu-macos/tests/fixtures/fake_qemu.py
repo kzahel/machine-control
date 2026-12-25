@@ -149,15 +149,31 @@ def ssh_client(stream):
         stream.sendall(b"SSH-2.0-fixture\r\n")
 
 
+def image_info(path):
+    """The fields real qemu-img prints; a fixture image names what it needs."""
+    content = path.read_bytes()
+    info = {"format": "qcow2" if content.startswith(b"QFI\xfb") else "raw",
+            "format-specific": {"type": "qcow2", "data": {"compat": "1.1"}}}
+    if b"backing=" in content:
+        info["backing-filename"] = content.split(b"backing=")[1].decode()
+    if b"data-file=" in content:
+        info["format-specific"]["data"]["data-file"] = (
+            content.split(b"data-file=")[1].decode())
+    return info
+
+
 def main():
     program = Path(sys.argv[0]).name
     if program == "qemu-img":
+        if sys.argv[1] == "info":
+            print(json.dumps(image_info(Path(sys.argv[-1]))))
+            return
         assert sys.argv[1] == "create"
         Path(sys.argv[-1]).write_bytes(b"QFI\xfbfixture")
         return
     if program == "swtpm":
         listen(option("--ctrl").split("path=")[1])
-        time.sleep(60)
+        time.sleep(120)
         return
     if "help" in sys.argv:
         print("Accelerators supported in QEMU binary:\nhvf\ntcg")
@@ -183,7 +199,7 @@ def main():
     threads.append((listen(path), qmp_client))
     for server, handler in threads:
         threading.Thread(target=serve, args=(server, handler), daemon=True).start()
-    time.sleep(60)  # A leaked fixture must not outlive its test run by much.
+    time.sleep(120)  # A leaked fixture must not outlive its test run by much.
 
 
 if __name__ == "__main__":

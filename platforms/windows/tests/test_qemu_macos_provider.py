@@ -15,8 +15,8 @@ IDENTIFIER = "11111111-2222-4333-8444-555555555555"
 STUB = r'''#!/usr/bin/env bash
 if [[ "${1:-}" != */qemu_provider.py ]]; then exec "$REAL_PYTHON" "$@"; fi
 shift
-printf '%s|%s|%s|%s\n' "$*" "$MC_QEMU_VM_DIR" "$MC_QEMU_EXPECTED_UUID" \
-    "$MC_QEMU_SSH_PORT" >>"$STUB_LOG"
+printf '%s|%s|%s|%s|%s\n' "$*" "$MC_QEMU_VM_DIR" "$MC_QEMU_EXPECTED_UUID" \
+    "$MC_QEMU_SSH_PORT" "$MC_QEMU_BOOT_TIMEOUT" >>"$STUB_LOG"
 case "$1" in
     status) printf '%s\n' "${STUB_STATUS:-started}" ;;
     resolve-uuid) printf '%s\n' "$MC_QEMU_EXPECTED_UUID" ;;
@@ -74,6 +74,27 @@ class QemuMacosProviderTests(unittest.TestCase):
         for expected in ("HostName=127.0.0.1", "HostKeyAlias=example-vm", "ProxyCommand=none"):
             self.assertIn(expected, carrier)
         self.assertNotIn("start", self.commands())
+
+    def test_ssh_waits_for_the_banner_on_a_started_target(self):
+        # `up` returns at guest-agent readiness, seconds before sshd answers.
+        self.assertEqual(self.provider("up").returncode, 0)
+        self.assertEqual(self.provider("ssh-exec", "probe").returncode, 0)
+        commands = self.commands()
+        self.assertEqual(commands.count("start"), 1)
+        self.assertEqual(commands[-3:], ["ssh-ready --wait", "ip", "ssh-port"])
+        self.carrier_log.unlink()
+        refused = self.provider("ssh-exec", "probe", STUB_SSH_EXIT="1")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Timed out waiting", refused.stderr)
+        self.assertFalse(self.carrier_log.exists())
+
+    def test_a_diagnostic_does_not_wait_a_whole_boot_for_ssh(self):
+        for allowed, expected in (("true", "600"), ("false", "30")):
+            self.assertEqual(self.provider(
+                "ssh-exec", "probe", WINVM_SSH_ALLOW_START=allowed).returncode, 0)
+            waits = [row.split("|")[-1] for row in self.log.read_text().splitlines()
+                     if row.startswith("ssh-ready --wait|")]
+            self.assertEqual(waits[-1], expected)
 
     def test_ssh_starts_a_stopped_target_only_when_allowed(self):
         refused = self.provider("ssh-exec", "probe", STUB_STATUS="stopped",

@@ -177,6 +177,8 @@ linuxvm_apply_workspace_selection() {
     LINUXVM_REQUIRE_MUTATION_GUARD=true
     if [[ "$LINUXVM_PROVIDER" == qemu-macos && "$intent" != persistent ]]; then
         LINUXVM_QEMU_VM_DIR="$LINUXVM_WORKSPACE_STORAGE_PATH/$target_name"
+        # A fixed port belongs to the configured VM, which may be running.
+        LINUXVM_QEMU_SSH_PORT=""
     fi
     case "$intent" in
         persistent|candidate) LINUXVM_TARGET_ROLE=candidate ;;
