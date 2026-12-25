@@ -5,9 +5,9 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "$SCRIPT_DIR/common.sh"
 
-# Retain the historical executable name for deployed integrations. Both owned
+# Retain the historical executable name for deployed integrations. The owned
 # providers resolve the exact claimed target instead of a controller proxy.
-[[ "$WINVM_PROVIDER" == libvirt-linux || "$WINVM_PROVIDER" == utm-macos ]] || exit 1
+winvm_owned_provider || exit 1
 if [[ "${MACHINE_CONTROL_CLAIM_POLICY:-required}" != optional ||
       -n "${MACHINE_CONTROL_CLAIM_ID:-}" ]]; then
     [[ -n "${MACHINE_CONTROL_CLAIM_ID:-}" ]] || exit 1
@@ -19,6 +19,7 @@ ip="$("$(winvm_provider_path)" ip)"
     printf 'The claimed target has no usable SSH address.\n' >&2
     exit 1
 }
+port="$(winvm_ssh_port)"
 exec "${WINVM_DIRECT_SSH_BIN:-ssh}" -o BatchMode=yes -o ProxyCommand=none \
     -o "HostName=$ip" -o "HostKeyAlias=$(winvm_ssh_host_key_alias)" \
-    -o CheckHostIP=no -p "$WINVM_SSH_PORT" "$@"
+    -o CheckHostIP=no -p "$port" "$@"

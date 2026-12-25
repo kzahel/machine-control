@@ -20,6 +20,7 @@ class DirectTransportTests(unittest.TestCase):
             "bin/winvm": 'printf "%s\\n" "$*" >"$TEST_CLAIM_LOG"; exit "${TEST_CLAIM_EXIT:-0}"',
             "providers/utm-macos/provider.sh": '[[ "$1" == ip ]] || exit 2; [[ "${TEST_NO_ADDRESS:-0}" != 1 ]] || exit 0; printf "192.0.2.10\\n"',
             "providers/libvirt-linux/provider.sh": '[[ "$1" == ip ]] || exit 2; printf "192.0.2.11\\n"',
+            "providers/qemu-macos/provider.sh": 'case "$1" in ip) echo 127.0.0.1 ;; ssh-port) [[ "${TEST_NO_PORT:-0}" != 1 ]] || exit 1; echo 50022 ;; *) exit 2 ;; esac',
             "carrier": 'printf "%s\\n" "$@" >"$TEST_CARRIER_LOG"',
         }.items():
             path = self.root / name
@@ -62,6 +63,20 @@ class DirectTransportTests(unittest.TestCase):
                 self.assertIn("HostName=" + address, args)
                 self.assertIn("HostKeyAlias=example-vm", args)
                 self.assertIn("--claim-id example-claim", (self.root / "claim-check").read_text())
+
+    def test_headless_qemu_uses_its_live_forwarded_port(self):
+        self.env.update({"MACHINE_CONTROL_CLAIM_ID": "example-claim",
+                         "WINVM_PROVIDER": "qemu-macos", "WINVM_SSH_PORT": "22"})
+        for kind, flag in (("ssh", "-p"), ("scp", "-P")):
+            self.assertEqual(self.invoke(kind).returncode, 0)
+            args = self.marker.read_text().splitlines()
+            self.assertIn("HostName=127.0.0.1", args)
+            self.assertEqual(args[args.index(flag) + 1], "50022")
+            self.marker.unlink()
+        self.env["TEST_NO_PORT"] = "1"
+        for kind in ("ssh", "scp"):
+            self.assertNotEqual(self.invoke(kind).returncode, 0)
+            self.assertFalse(self.marker.exists())
 
     def test_absent_address_refuses_before_carrier(self):
         self.env.update({"MACHINE_CONTROL_CLAIM_ID": "example-claim", "TEST_NO_ADDRESS": "1"})

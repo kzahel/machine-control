@@ -126,7 +126,7 @@ def configuration() -> dict:
     profile = os.environ.get("LINUXVM_CREDENTIAL_PROFILE", "password")
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", identifier):
         raise Refusal("exact_identity_required")
-    if provider not in {"utm-macos", "libvirt-linux"}:
+    if provider not in {"utm-macos", "libvirt-linux", "qemu-macos"}:
         raise Refusal("credential_provider_unsupported")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user):
         raise Refusal("credential_account_required")
@@ -213,6 +213,13 @@ def verification_route(config: dict, script: str = VERIFY_SCRIPT) -> list[str]:
         address = str(ipaddress.ip_address(command(str(CLI), "ip")))
     except ValueError:
         raise Refusal("credential_address_unverified") from None
+    port_options = []
+    if config["provider"] == "qemu-macos":
+        # The guest is reached through a loopback port chosen at each start.
+        port = command(str(CLI), "ssh-port")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            raise Refusal("credential_address_unverified")
+        port_options = ["-p", port]
     public_key = command(str(CLI), "exec", "--", "/usr/bin/cat",
                          "/etc/ssh/ssh_host_ed25519_key.pub").split()
     host_alias = config["targetId"]
@@ -235,7 +242,7 @@ def verification_route(config: dict, script: str = VERIFY_SCRIPT) -> list[str]:
             "-o", f"UserKnownHostsFile={known_hosts}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", key,
-            "-l", user, "--", address, remote]
+            *port_options, "-l", user, "--", address, remote]
 
 
 def inspect(operation: str) -> dict:

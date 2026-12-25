@@ -19,6 +19,7 @@ Usage: linuxvm COMMAND [ARG...]
 Lifecycle and transport:
   host-doctor                    Check the controller hypervisor without a VM
   status | up | ip | suspend | reboot | shutdown | force-stop
+  ssh-port                       Print the forwarded SSH port (headless QEMU only)
   claim-capabilities | claim-status | claim-acquire | claim-check
   claim-renew | claim-release       Coordinate exact-target exclusive use
   guard-status | host-state      Inspect acceptance safety without guest pixels
@@ -304,7 +305,7 @@ case "$command" in
         exec "$LINUXVM_REPO_DIR/providers/$LINUXVM_PROVIDER/workspace.sh" \
             "$command" "$@"
         ;;
-    status|target-id|guard-status|host-state|up|ip|shell|push|pull|trust-ssh-host-key|screenshot|click|drag|type|key|scan|permissions|window-info|suspend|reboot|shutdown|force-stop|factory-create|factory-detach-media|clone|disposable)
+    status|target-id|guard-status|host-state|up|ip|ssh-port|shell|push|pull|trust-ssh-host-key|screenshot|click|drag|type|key|scan|permissions|window-info|suspend|reboot|shutdown|force-stop|factory-create|factory-detach-media|clone|disposable)
         exec "$PROVIDER" "$command" "$@"
         ;;
     *) printf 'Unknown command: %s\n' "$command" >&2; usage >&2; exit 2 ;;

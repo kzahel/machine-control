@@ -51,10 +51,11 @@ if [[ -z "$ip" ]]; then
 fi
 pass "guest IPv4: $ip"
 
-if winvm_tcp_check "$ip" "$WINVM_SSH_PORT" 2; then
-    pass "TCP/$WINVM_SSH_PORT is reachable"
+ssh_port="$(winvm_ssh_port 2>/dev/null || true)"
+if [[ -n "$ssh_port" ]] && winvm_ssh_endpoint_check "$ip" "$ssh_port" 2; then
+    pass "TCP/$ssh_port is reachable"
 else
-    fail "TCP/$WINVM_SSH_PORT is not reachable (check sshd and the guest firewall)"
+    fail "TCP/${ssh_port:-unknown} is not reachable (check sshd and the guest firewall)"
 fi
 
 read -r -d '' powershell_script <<POWERSHELL || true

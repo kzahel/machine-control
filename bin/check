@@ -188,6 +188,11 @@ def portable_checks() -> None:
             ROOT / "providers" / "libvirt-linux" / "tests",
         ),
         (
+            "headless macOS QEMU provider",
+            ROOT,
+            ROOT / "providers" / "qemu-macos" / "tests",
+        ),
+        (
             "Intel macOS QEMU target identity",
             ROOT,
             ROOT / "platforms" / "macos" / "providers" / "qemu-linux" / "tests",

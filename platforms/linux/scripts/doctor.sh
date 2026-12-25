@@ -33,6 +33,16 @@ case "$LINUXVM_PROVIDER" in
             bad "native x86_64 KVM provider on Linux"
         fi
         ;;
+    qemu-macos)
+        host_doctor="$($PROVIDER host-doctor 2>/dev/null || true)"
+        if jq -e '.ready == true and .architecture == "aarch64" and
+                .acceleration.required == "hvf"' \
+                <<<"$host_doctor" >/dev/null 2>&1; then
+            ok "native AArch64 HVF provider on macOS"
+        else
+            bad "native AArch64 HVF provider on macOS"
+        fi
+        ;;
     *) bad "supported controller-host provider" ;;
 esac
 
@@ -44,6 +54,12 @@ if [[ "$LINUXVM_FORBID_OUTER_UI" == "true" ]]; then
         bad "outer UI guard"
     else
         ok "outer recovery is prohibited by policy"
+    fi
+elif [[ "$LINUXVM_PROVIDER" == qemu-macos ]]; then
+    if $PROVIDER recovery-ready >/dev/null 2>&1; then
+        ok "headless outer recovery"
+    else
+        bad "headless outer recovery"
     fi
 else
     permissions="$($PROVIDER permissions 2>/dev/null || true)"
@@ -103,6 +119,7 @@ fi
 if $PROVIDER exec /usr/bin/pgrep -x spice-vdagent >/dev/null 2>&1; then
     ok "interactive SPICE agent"
 elif [[ "$LINUXVM_PROVIDER" == libvirt-linux ||
+        "$LINUXVM_PROVIDER" == qemu-macos ||
         "$LINUXVM_FORBID_OUTER_UI" == true ]]; then
     ok "interactive SPICE agent is optional for headless control"
 else

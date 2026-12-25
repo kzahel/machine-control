@@ -176,6 +176,10 @@ fi
 if [[ "$LINUXVM_FORBID_OUTER_UI" == true ]]; then
     outer=prohibited
     add_check outer pass 'Outer UI is prohibited by policy'
+elif [[ "$LINUXVM_PROVIDER" == qemu-macos ]] &&
+        $PROVIDER recovery-ready >/dev/null 2>&1; then
+    outer=ready
+    add_check outer pass 'Headless outer recovery is available'
 elif permissions="$($PROVIDER permissions 2>/dev/null)" &&
         jq -e '.screenCapture == true and .postEvent == true' \
             <<<"$permissions" >/dev/null 2>&1 &&

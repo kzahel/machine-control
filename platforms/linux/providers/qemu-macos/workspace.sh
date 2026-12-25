@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly PROVIDER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/common.sh
+source "$PROVIDER_DIR/../../scripts/common.sh"
+# shellcheck source=../../../../providers/workspaces/common.sh
+source "$LINUXVM_REPO_DIR/../../providers/workspaces/common.sh"
+
+workspace_require_tools
+if [[ "$(uname -s)" != Darwin ]]; then
+    printf 'The QEMU workspace provider requires macOS\n' >&2
+    exit 1
+fi
+if [[ -n "${MACHINE_CONTROL_WORKSPACE_HANDLE:-}" ]]; then
+    workspace_refusal capabilities workspace_selection_conflict \
+        'Workspace management cannot run through a selected workspace'
+    exit $?
+fi
+
+export MC_QEMU_BIN="$LINUXVM_QEMU_BIN"
+export MC_QEMU_RUNTIME_DIR="$LINUXVM_QEMU_RUNTIME_DIR"
+export MC_QEMU_BOOT_TIMEOUT="$LINUXVM_BOOT_TIMEOUT"
+export MC_QEMU_SHUTDOWN_TIMEOUT="$LINUXVM_SHUTDOWN_TIMEOUT"
+export MC_QEMU_EXEC_TIMEOUT="$LINUXVM_EXEC_TIMEOUT"
+
+current_guarded=false
+if [[ "$LINUXVM_WORKSPACE_DEVELOPMENT_PROVEN" == true &&
+      "$LINUXVM_REQUIRE_MUTATION_GUARD" == true &&
+      "$LINUXVM_EXPECTED_NAME" == "$LINUXVM_WORKSPACE_DEVELOPMENT_NAME" &&
+      "$LINUXVM_TARGET_ROLE" == candidate &&
+      "$LINUXVM_UTM_NAME" == "$LINUXVM_WORKSPACE_DEVELOPMENT_NAME" &&
+      "$LINUXVM_EXPECTED_UUID" == "$LINUXVM_WORKSPACE_DEVELOPMENT_ID" &&
+      -n "$LINUXVM_EXPECTED_UUID" ]]; then
+    current_guarded=true
+fi
+
+# The policy is shared with libvirt; providers/workspaces/qemu-macos.sh
+# replaces only its hypervisor operations.
+QEMU_WORKSPACE_DEVELOPMENT_VM_DIR="$LINUXVM_QEMU_VM_DIR"
+LIBVIRT_WORKSPACE_CORE="$LINUXVM_REPO_DIR/../../providers/qemu-macos/qemu_provider.py"
+LIBVIRT_WORKSPACE_PLATFORM_BIN="$LINUXVM_REPO_DIR/bin/linuxvm"
+LIBVIRT_WORKSPACE_PROVIDER=qemu-macos-linux
+LIBVIRT_WORKSPACE_STATE_DIR="$LINUXVM_WORKSPACE_STATE_DIR"
+LIBVIRT_WORKSPACE_CLAIM_STATE_DIR="$LINUXVM_CLAIM_STATE_DIR"
+LIBVIRT_WORKSPACE_CURRENT_GUARDED="$current_guarded"
+LIBVIRT_WORKSPACE_DEVELOPMENT_NAME="$LINUXVM_WORKSPACE_DEVELOPMENT_NAME"
+LIBVIRT_WORKSPACE_DEVELOPMENT_ID="$LINUXVM_WORKSPACE_DEVELOPMENT_ID"
+LIBVIRT_WORKSPACE_DEVELOPMENT_PROVEN="$LINUXVM_WORKSPACE_DEVELOPMENT_PROVEN"
+LIBVIRT_WORKSPACE_READY_BASE_NAME="$LINUXVM_WORKSPACE_READY_BASE_NAME"
+LIBVIRT_WORKSPACE_READY_BASE_ID="$LINUXVM_WORKSPACE_READY_BASE_ID"
+LIBVIRT_WORKSPACE_READY_BASE_PROVEN="$LINUXVM_WORKSPACE_READY_BASE_PROVEN"
+LIBVIRT_WORKSPACE_ALLOW_SHARED_BASE="$LINUXVM_WORKSPACE_ALLOW_SHARED_BASE"
+LIBVIRT_WORKSPACE_STORAGE_PATH="$LINUXVM_WORKSPACE_STORAGE_PATH"
+LIBVIRT_WORKSPACE_MIN_FREE_BYTES="$LINUXVM_WORKSPACE_MIN_FREE_BYTES"
+LIBVIRT_WORKSPACE_MAX_TEMPORARY="$LINUXVM_WORKSPACE_MAX_TEMPORARY"
+LIBVIRT_WORKSPACE_MAX_RETAINED="$LINUXVM_WORKSPACE_MAX_RETAINED"
+LIBVIRT_WORKSPACE_CANDIDATE_PREFIX="$LINUXVM_WORKSPACE_CANDIDATE_PREFIX"
+
+# shellcheck source=../../../../providers/workspaces/qemu-macos.sh
+source "$LINUXVM_REPO_DIR/../../providers/workspaces/qemu-macos.sh"
+libvirt_workspace_main "$@"

@@ -14,7 +14,7 @@ Windows. Live desktop-VM hosting remains provider-specific:
 
 | Controller host | Coordinator evidence | Live-tested desktop VM routes | Planned desktop VM routes |
 | --- | --- | --- | --- |
-| macOS | Portable and native checks; current live controller | UTM/QEMU for Windows and Linux; Tart for macOS | Current baseline |
+| macOS | Portable and native checks; current live controller | UTM/QEMU or [headless QEMU/HVF](../providers/qemu-macos/README.md) for ARM64 Windows and Linux; Tart for macOS | Current baseline |
 | Linux | Portable and native checks plus exact-source execution inside Windows and Linux guests | libvirt with QEMU/KVM for x86_64 Windows and Linux. Bounded [Intel Tahoe on Quickemu and libvirt/KVM](../platforms/macos/docs/intel-kvm.md) | Automated Intel macOS installation from media. Broader host and guest-profile coverage |
 | Windows | Hosted CI, native runtime builds and experimental host execution | Experimental VirtualBox guests on Home; protected Windows base and development copy | VirtualBox factory/isolated workspaces; unassisted lifecycle; QEMU/WHPX blocked on Windows 11 TPM; Hyper-V remains a candidate on eligible editions |
 

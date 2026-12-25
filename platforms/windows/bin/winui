@@ -10,7 +10,7 @@ source "$REPO_DIR/../../providers/claims/common.sh"
 
 readonly REMOTE_CLIENT='$env:LOCALAPPDATA\winvm-testbed\ui-client.ps1'
 readonly REQUEST_TIMEOUT_MS="${WINUI_TIMEOUT_MS:-120000}"
-readonly WINUI_CLAIM_PROVIDER=utm-macos-windows
+readonly WINUI_CLAIM_PROVIDER="$WINVM_PROVIDER-windows"
 
 usage() {
     cat <<'EOF'

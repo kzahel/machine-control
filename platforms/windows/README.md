@@ -17,7 +17,7 @@ Automation, and low-level visual recovery.
 | Layer | Current implementation |
 | --- | --- |
 | Host | macOS or x86_64 Linux |
-| VM provider | UTM/QEMU on macOS; libvirt/QEMU/KVM on Linux |
+| VM provider | UTM/QEMU or [headless QEMU/HVF](../../providers/qemu-macos/README.md) on macOS; libvirt/QEMU/KVM on Linux |
 | Guest driver | Windows 11 (x64 or ARM64) |
 | Command channel | Windows OpenSSH and PowerShell |
 | Semantic UI | Microsoft WinApp CLI in the interactive desktop session |
@@ -95,7 +95,7 @@ diagnosed and initially pinned.
 Ordinary claims cover lifecycle, administration, and target-native desktop
 control. Provider-level recovery commands require a claim acquired with
 `--disruptive`; an ordinary holder receives `disruptive_claim_required` before
-UTM or libvirt capture/input dispatch. `WINVM_FORBID_OUTER_UI=true` remains an
+provider capture/input dispatch. `WINVM_FORBID_OUTER_UI=true` remains an
 absolute prohibition even with a disruptive claim.
 
 For a fresh guest, install UTM Windows Guest Tools, log into Windows, and
@@ -357,6 +357,7 @@ bin/winvm                      Main agent-facing CLI
 bin/winui                      Windows UI relay client
 guests/windows/                Windows bootstrap and relay implementation
 providers/utm-macos/           UTM lifecycle, discovery, capture, and input
+providers/qemu-macos/          Headless QEMU/HVF lifecycle, SSH, workspaces
 providers/libvirt-linux/       KVM lifecycle, discovery, recovery, workspaces
 scripts/                       Shared configuration, deployment, and doctor
 docs/                          Architecture and recovery details
@@ -373,7 +374,7 @@ Open automation gaps found while driving real applications are tracked in
 
 macOS host:
 
-- macOS with UTM and its bundled `utmctl`
+- macOS with UTM and its bundled `utmctl`, or Homebrew QEMU for `qemu-macos`
 - Bash, OpenSSH, `jq`, `base64`, `iconv`, `nc`, and Swift
 - macOS Screen Recording permission for live UTM-window capture
 

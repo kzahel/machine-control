@@ -60,6 +60,10 @@ WINVM_LIBVIRT_POOL="${WINVM_LIBVIRT_POOL:-default}"
 WINVM_LIBVIRT_MIN_FREE_BYTES="${WINVM_LIBVIRT_MIN_FREE_BYTES:-68719476736}"
 WINVM_LIBVIRT_NVRAM_DIRECTORY="${WINVM_LIBVIRT_NVRAM_DIRECTORY:-/var/lib/libvirt/qemu/nvram}"
 WINVM_LIBVIRT_NVRAM_TEMPLATE="${WINVM_LIBVIRT_NVRAM_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.ms.fd}"
+WINVM_QEMU_VM_DIR="${WINVM_QEMU_VM_DIR:-}"
+WINVM_QEMU_BIN="${WINVM_QEMU_BIN:-qemu-system-aarch64}"
+WINVM_QEMU_SSH_PORT="${WINVM_QEMU_SSH_PORT:-}"
+WINVM_QEMU_RUNTIME_DIR="${WINVM_QEMU_RUNTIME_DIR:-}"
 WINVM_OSASCRIPT="${WINVM_OSASCRIPT:-/usr/bin/osascript}"
 WINVM_OPEN="${WINVM_OPEN:-/usr/bin/open}"
 WINVM_PLUTIL="${WINVM_PLUTIL:-/usr/bin/plutil}"
@@ -120,6 +124,9 @@ winvm_apply_workspace_selection() {
     WINVM_UTM_NAME="$target_name"
     WINVM_LIBVIRT_DOMAIN_NAME="$target_name"
     WINVM_EXPECTED_UTM_ID="$target_id"
+    if [[ "$WINVM_PROVIDER" == qemu-macos && "$intent" != persistent ]]; then
+        WINVM_QEMU_VM_DIR="$WINVM_WORKSPACE_STORAGE_PATH/$target_name"
+    fi
     case "$intent" in
         persistent|candidate) WINVM_TARGET_ROLE=candidate ;;
         isolated) WINVM_TARGET_ROLE=seal ;;
@@ -139,6 +146,7 @@ export WINVM_LIBVIRT_URI WINVM_LIBVIRT_DOMAIN_NAME
 export WINVM_LIBVIRT_VIRSH WINVM_LIBVIRT_QEMU
 export WINVM_LIBVIRT_NETWORK WINVM_LIBVIRT_POOL WINVM_LIBVIRT_MIN_FREE_BYTES
 export WINVM_LIBVIRT_NVRAM_DIRECTORY WINVM_LIBVIRT_NVRAM_TEMPLATE
+export WINVM_QEMU_VM_DIR WINVM_QEMU_BIN WINVM_QEMU_SSH_PORT WINVM_QEMU_RUNTIME_DIR
 export WINVM_UTM_BUNDLE WINVM_OPEN WINVM_PLUTIL
 export WINVM_EXPECTED_UTM_ID WINVM_TARGET_ROLE
 export WINVM_ALLOW_SOURCE_MUTATION WINVM_ALLOW_PERSISTENT_SEAL_BOOT
@@ -166,6 +174,15 @@ export MACHINE_CONTROL_WORKSPACE_HANDLE
 
 winvm_provider_path() {
     printf '%s/providers/%s/provider.sh\n' "$WINVM_REPO_DIR" "$WINVM_PROVIDER"
+}
+
+# Providers whose exact claimed target resolves its own address, so SSH and SCP
+# can bypass any proxy in the controller user's SSH configuration.
+winvm_owned_provider() {
+    case "$WINVM_PROVIDER" in
+        libvirt-linux|utm-macos|qemu-macos) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 winvm_require_command() {
@@ -250,6 +267,25 @@ winvm_tcp_check() {
         "$WINVM_NC_BIN" -G "$timeout" -z "$host" "$port" >/dev/null 2>&1
     else
         "$WINVM_NC_BIN" -w "$timeout" -z "$host" "$port" >/dev/null 2>&1
+    fi
+}
+
+# The controller-side port that reaches the guest's sshd. Headless QEMU forwards
+# a loopback port chosen at start; every other provider has a routable guest.
+winvm_ssh_port() {
+    if [[ "$WINVM_PROVIDER" == qemu-macos ]]; then
+        "$(winvm_provider_path)" ssh-port
+    else
+        printf '%s\n' "$WINVM_SSH_PORT"
+    fi
+}
+
+winvm_ssh_endpoint_check() {
+    if [[ "$WINVM_PROVIDER" == qemu-macos ]]; then
+        # QEMU accepts the TCP connection itself; only a banner proves sshd.
+        "$(winvm_provider_path)" ssh-ready
+    else
+        winvm_tcp_check "$@"
     fi
 }
 

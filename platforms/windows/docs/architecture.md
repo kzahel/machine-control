@@ -76,6 +76,12 @@ source/candidate/seal role policy. SSH's proxy performs the same assertion, so
 a missing override cannot silently fall back to the default stopped source and
 start it merely because an alias was reused.
 
+## Headless QEMU/macOS Provider
+
+`qemu-macos` runs an imported ARM64 VM under QEMU/HVF without UTM or any
+window. SSH uses a loopback forward whose port the provider reports. See
+[its guide](../../../providers/qemu-macos/README.md).
+
 ## Current libvirt/Linux Provider
 
 The Linux provider uses system libvirt over QEMU/KVM and accepts only native

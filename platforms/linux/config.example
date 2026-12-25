@@ -9,6 +9,13 @@ LINUXVM_UTM_NAME=Linux
 # LINUXVM_LIBVIRT_MIN_FREE_BYTES=34359738368
 # LINUXVM_LIBVIRT_NVRAM_DIRECTORY=/var/lib/libvirt/qemu/nvram
 # LINUXVM_LIBVIRT_NVRAM_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
+# Headless Homebrew QEMU/HVF on Apple silicon; see providers/qemu-macos/README.md:
+# LINUXVM_PROVIDER=qemu-macos
+# LINUXVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
+# LINUXVM_QEMU_BIN=qemu-system-aarch64
+# A fixed loopback SSH port; empty picks a free one at each start.
+# LINUXVM_QEMU_SSH_PORT=
+# LINUXVM_QEMU_RUNTIME_DIR=
 LINUXVM_DESKTOP_USER=
 # Credential locators refer to canonical controller-local private files.
 # Set the password locator from inventory credentials; never put values here.

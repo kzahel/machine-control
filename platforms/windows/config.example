@@ -11,6 +11,14 @@ WINVM_PROVIDER=utm-macos
 # WINVM_LIBVIRT_MIN_FREE_BYTES=68719476736
 # WINVM_LIBVIRT_NVRAM_DIRECTORY=/var/lib/libvirt/qemu/nvram
 # WINVM_LIBVIRT_NVRAM_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
+# Headless Homebrew QEMU/HVF on Apple silicon; see providers/qemu-macos/README.md:
+# WINVM_PROVIDER=qemu-macos
+# WINVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
+# WINVM_QEMU_BIN=qemu-system-aarch64
+# A fixed loopback SSH port; empty picks a free one at each start. WINVM_SSH_PORT
+# stays the guest-side port and is not used to connect with this provider.
+# WINVM_QEMU_SSH_PORT=
+# WINVM_QEMU_RUNTIME_DIR=
 WINVM_GUEST_DRIVER=windows
 WINVM_UTM_NAME=Windows
 # Used only by the explicit, UUID-checked UTM registration repair. The default

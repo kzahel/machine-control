@@ -94,8 +94,9 @@ while (( SECONDS < deadline )); do
         printf 'generalized shutdown observed\n'
         exit 0
     fi
-    if winvm_tcp_check "$guest_ip" "$WINVM_SSH_PORT" 1; then
-        failure="$(ssh -o BatchMode=yes -o ConnectTimeout=2 \
+    if guest_port="$(winvm_ssh_port 2>/dev/null)" &&
+            winvm_ssh_endpoint_check "$guest_ip" "$guest_port" 1; then
+        failure="$(ssh -o BatchMode=yes -o ConnectTimeout=2 -p "$guest_port" \
             -o ProxyCommand=none -o HostName="$guest_ip" \
             "$WINVM_SSH_HOST" \
             "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $failure_probe_encoded" \

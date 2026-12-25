@@ -351,6 +351,19 @@ full-runtime proof retain their stricter readiness result.
 - Platform extensions never override a failed portable readiness dimension.
 - Outer recovery is reported, not invoked, by ordinary readiness checks.
 
+## Headless QEMU on macOS
+
+**Current:** Linux and Windows ARM64 targets can select `qemu-macos`, which
+runs Homebrew QEMU/HVF with no display backend and no Apple Events. Overlay
+copies of both appliances passed live lifecycle, administration, screenshot and
+shutdown checks. Limits and measurements are in the
+[provider guide](../providers/qemu-macos/README.md).
+
+**Decision:** `utm-macos` remains the default. Moving a target is a separate,
+per-target choice in private inventory.
+
+**Open:** TPM and Windows workspaces have fixture coverage only.
+
 ## UTM controller diagnostics
 
 **Current:** Windows/Linux UTM shell and workspace provider calls retain

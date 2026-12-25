@@ -48,6 +48,7 @@ class CredentialTests(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.commands = []
         self.inputs = []
+        self.ssh_port = "50022"
 
     def command(self, *args, input_bytes=None):
         self.commands.append(args)
@@ -60,6 +61,8 @@ class CredentialTests(unittest.TestCase):
             return "appliance:x:1000:1000::/home/appliance:/bin/bash"
         if "ip" in args:
             return "192.0.2.10"
+        if "ssh-port" in args:
+            return self.ssh_port
         if "/etc/ssh/ssh_host_ed25519_key.pub" in args:
             return "ssh-ed25519 AAAA fixture"
         if args[0] == "ssh-keygen":
@@ -87,6 +90,20 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(receipt.parent.stat().st_mode), 0o700)
         self.assertNotIn("fixture-secret", receipt.read_text())
+
+    def test_headless_qemu_verifies_through_its_forwarded_port(self):
+        with mock.patch.dict(os.environ, {"LINUXVM_PROVIDER": "qemu-macos"}):
+            self.assertTrue(self.inspect("verify")["ready"])
+            ssh = next(args for args in self.commands if args[0] == "ssh")
+            self.assertEqual(ssh[ssh.index("-p") + 1], "50022")
+            self.assertIn("StrictHostKeyChecking=yes", ssh)
+            self.ssh_port = "-oProxyCommand=x"
+            with self.assertRaisesRegex(MODULE.Refusal, "address_unverified"):
+                self.inspect("verify")
+        self.commands.clear()
+        self.inspect("verify")
+        ssh = next(args for args in self.commands if args[0] == "ssh")
+        self.assertNotIn("-p", ssh)
 
     def test_establish_keeps_secret_stored_before_change_and_verifies(self):
         original = self.command

@@ -17,7 +17,7 @@ inspection and actions behind one CLI.
 | Layer | Current implementation |
 | --- | --- |
 | Host | Apple-silicon macOS or x86_64 Linux |
-| VM provider | UTM/QEMU on macOS; libvirt/QEMU/KVM on Linux |
+| VM provider | UTM/QEMU or [headless QEMU/HVF](../../providers/qemu-macos/README.md) on macOS; libvirt/QEMU/KVM on Linux |
 | Guest | Ubuntu 24.04 LTS ARM64 or x86_64 with GNOME Wayland |
 | Command channel | Typed QEMU guest-agent bootstrap, then guest administration |
 | Semantic UI | AT-SPI in the active desktop user's D-Bus session |
@@ -64,7 +64,7 @@ system.
 Ordinary claims cover lifecycle, administration, and target-native desktop
 control. The outer screenshot and input commands require a claim acquired with
 `--disruptive`; an ordinary holder receives `disruptive_claim_required` before
-UTM or libvirt dispatch. `LINUXVM_FORBID_OUTER_UI=true` remains an absolute
+provider dispatch. `LINUXVM_FORBID_OUTER_UI=true` remains an absolute
 prohibition even with a disruptive claim.
 
 ## Daily Use
@@ -373,10 +373,10 @@ skills/drive-linuxvm/           Reusable agent operating skill
 
 macOS host:
 
-- macOS with UTM and its bundled `utmctl`
+- macOS with UTM and its bundled `utmctl`, or Homebrew QEMU for `qemu-macos`
 - Bash, `jq`, Swift, and the built-in `screencapture` utility
-- Screen Recording and Accessibility permission for the invoking terminal or
-  agent host
+- With UTM, Screen Recording and Accessibility permission for the invoking
+  terminal or agent host
 
 Linux host:
 

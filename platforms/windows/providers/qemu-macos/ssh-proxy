@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly PROVIDER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/common.sh
+source "$PROVIDER_DIR/../../scripts/common.sh"
+
+# ssh passes its configured %p, which names the guest port. The live forwarded
+# port is chosen at start, so ask the provider for it instead.
+winvm_require_command "$WINVM_NC_BIN"
+"$WINVM_REPO_DIR/bin/winvm" assert-target connect >/dev/null
+if [[ "$("$WINVM_REPO_DIR/bin/winvm" status)" == stopped ]]; then
+    ip="$("$WINVM_REPO_DIR/bin/winvm" up)"
+else
+    ip="$("$WINVM_REPO_DIR/bin/winvm" ip)"
+fi
+port="$(winvm_ssh_port)"
+
+deadline=$((SECONDS + WINVM_BOOT_TIMEOUT))
+while (( SECONDS < deadline )); do
+    if winvm_ssh_endpoint_check "$ip" "$port" 1; then
+        exec "$WINVM_NC_BIN" "$ip" "$port"
+    fi
+    sleep 1
+done
+
+printf 'Timed out waiting for the target SSH endpoint\n' >&2
+exit 1

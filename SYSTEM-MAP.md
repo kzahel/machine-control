@@ -161,9 +161,9 @@ and [Tactical 037](docs/tactical/037-windows-unlock-arming.md).
 
 | Repository | Administration/inner control | Outer control |
 | --- | --- | --- |
-| [`platforms/windows`](platforms/windows/README.md) | Authoritative UTM/macOS and libvirt/Linux lifecycle/workspace policy, minimized doctor, PowerShell/SSH administration, and bounded access to the Windows resident | UTM or headless QEMU screenshot and input remain explicit recovery routes |
+| [`platforms/windows`](platforms/windows/README.md) | Authoritative UTM/macOS, optional [headless QEMU/macOS](providers/qemu-macos/README.md) and libvirt/Linux lifecycle/workspace policy, minimized doctor, PowerShell/SSH administration, and bounded access to the Windows resident | UTM or headless QEMU screenshot and input remain explicit recovery routes |
 | [`platforms/macos`](platforms/macos/README.md) | Tart lifecycle and COW workspaces, the macOS resident, and the explicit existing-session unlock helper. The [Intel KVM profile](platforms/macos/docs/intel-kvm.md) owns claimed Quickemu and libvirt lifecycle, libvirt workspaces, and pinned guest SSH | Tart for Tart guests. QMP and loopback VNC for Intel KVM bootstrap and recovery |
-| [`platforms/linux`](platforms/linux/README.md) | Authoritative UTM/macOS and libvirt/Linux lifecycle/workspace policy, minimized doctor, guest/session execution, and bounded access to the Linux resident | UTM or headless QEMU screenshot and input remain explicit recovery routes |
+| [`platforms/linux`](platforms/linux/README.md) | Authoritative UTM/macOS, optional [headless QEMU/macOS](providers/qemu-macos/README.md) and libvirt/Linux lifecycle/workspace policy, minimized doctor, guest/session execution, and bounded access to the Linux resident | UTM or headless QEMU screenshot and input remain explicit recovery routes |
 
 These repositories implement the right broad ordering: lifecycle and
 administration, then resident semantic/capture/input control, with outer

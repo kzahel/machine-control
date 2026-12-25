@@ -16,6 +16,9 @@ outer recovery. No healthy layer is allowed to hide failure in another.
 The provider contains no GNOME widget knowledge. Display dimensions come from
 configuration and must match the guest's current logical mode.
 
+`providers/qemu-macos/provider.sh` supplies the same guest driver on a Mac
+without UTM or any window. See [its guide](../../../providers/qemu-macos/README.md).
+
 `providers/libvirt-linux/provider.sh` supplies the same guest driver on a
 Linux controller. Ordinary administration remains QEMU guest-agent based and
 desktop control remains target-resident. Its separately armed outer-recovery
