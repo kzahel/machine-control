@@ -13,6 +13,9 @@
   app is still connected, instead of aborting.
 - Upgrading the Debian package updates the physical activity observer if you
   installed it and left it enabled. Removing the package removes it.
+- The Chrome extension stops its 3-second maintenance timer while idle (no
+  controlled tabs or active claims) and fixes a detached-tab reload leak that
+  could keep heartbeats running.
 - Fix a background policy process that could keep running after the app crashed
   while a browser endpoint was open.
 
