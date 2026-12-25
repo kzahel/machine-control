@@ -99,8 +99,10 @@ export function pageIndicator(icon) {
 }
 
 export class TabIndicators {
-  constructor(command) {
+  // changed() runs whenever a tab starts or stops being tracked.
+  constructor(command, changed = () => {}) {
     this.command = command;
+    this.changed = changed;
     this.tabs = new Map();
     this.epoch = 0;
     this.queue = Promise.resolve();
@@ -145,6 +147,7 @@ export class TabIndicators {
       if (!state) {
         state = { visible: false, groupId: null };
         this.tabs.set(tabId, state);
+        this.changed();
       }
       // Only group a freshly created, ungrouped, unpinned tab. Group per window.
       if (newTab) {
@@ -240,6 +243,7 @@ export class TabIndicators {
       await this.render(tabId, null).catch(() => {});
       await this.ungroup(tabId, state);
       this.tabs.delete(tabId);
+      this.changed();
       await this.save();
     });
   }
@@ -253,6 +257,7 @@ export class TabIndicators {
         await this.ungroup(tabId, state);
       }
       this.tabs.clear();
+      this.changed();
       await this.save();
     });
   }

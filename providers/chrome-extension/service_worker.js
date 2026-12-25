@@ -106,6 +106,10 @@ const CLAIM_GRACE_MS = 30000;
 const ENDED_CLAIM_RETENTION_MS = 300000;
 const claimLeases = new Map();
 const tabClaims = new Map();
+const MAINTENANCE_MS = 3000;
+let maintenanceTimer = null;
+let pruneTimer = null;
+let pruneAt = null;
 const attaching = new Map();
 const attachmentOwners = new Map();
 const pageObservers = new Map();
@@ -126,7 +130,7 @@ function providerCommand(target, method, params = {}) {
   });
 }
 const indicators = new TabIndicators((tabId, method, params = {}) =>
-  chrome.debugger.sendCommand({ tabId }, method, params));
+  chrome.debugger.sendCommand({ tabId }, method, params), syncMaintenance);
 const streaming = new BrowserCdp({ chrome, ensureAttached,
   sendCommand:providerCommand,
   releaseTab: async (tabId) => {
@@ -302,6 +306,7 @@ function refreshLease(owner) {
   const lease = claimLeases.get(owner.claimId);
   if (lease?.ended && owner.receivedAt <= lease.endedAt) return;
   claimLeases.set(owner.claimId, { sessionRef: owner.sessionRef, deadline: owner.deadline, ended: false, endedAt: null });
+  syncMaintenance();
   if (claimHasTabs(owner.claimId)) notifyPanels();
 }
 
@@ -311,9 +316,10 @@ function adoptTab(tabId, owner) {
   // deadline, so a late attachment is never left without a lease.
   if (owner && !claimLeases.has(owner.claimId))
     claimLeases.set(owner.claimId, { sessionRef: owner.sessionRef, deadline: owner.deadline, ended: false, endedAt: null });
-  if (tabClaims.get(tabId) === owner?.claimId) return;
+  const changed = tabClaims.get(tabId) !== owner?.claimId;
   if (owner) tabClaims.set(tabId, owner.claimId); else tabClaims.delete(tabId);
-  notifyPanels();
+  syncMaintenance();
+  if (changed) notifyPanels();
 }
 
 function tabBusy(tabId) {
@@ -343,17 +349,53 @@ async function releaseClaimTabs(claimId, context) {
   const lease = claimLeases.get(claimId);
   claimLeases.set(claimId, { sessionRef: lease?.sessionRef ?? null, deadline: lease?.deadline ?? Date.now(),
     ended: true, endedAt: lease?.ended ? lease.endedAt : Date.now() });
+  syncMaintenance();
   const owned = [...tabClaims].filter(([tabId, claim]) => claim === claimId && attached.has(tabId)).map(([tabId]) => tabId);
   const retainedTabs = owned.filter(tabBusy);
   const releasedTabs = owned.filter(tabId => !retainedTabs.includes(tabId));
   const abandonedDialogs = releasedTabs.filter(tabId => dialogs.has(tabId));
   context?.dispatch();
   const confirmed = await Promise.all(releasedTabs.map(releaseTabAttachment));
+  syncMaintenance();
   notifyPanels();
   return { released: !retainedTabs.length && confirmed.every(Boolean), scope: "claim", claimId, releasedTabs,
     ...(retainedTabs.length ? { retainedTabs } : {}),
     ...(confirmed.every(Boolean) ? {} : { unconfirmedDetaches: releasedTabs.filter(tabId => unconfirmedDetaches.has(tabId)) }),
     ...(abandonedDialogs.length ? { abandonedDialogs } : {}) };
+}
+
+// An ended claim's record outlives its tabs so that a late attachment by a
+// request already in flight is still released.
+function claimPrunableAt(lease) {
+  return Math.max(lease.deadline + CLAIM_GRACE_MS, lease.ended ? lease.endedAt + ENDED_CLAIM_RETENTION_MS : 0);
+}
+
+// Idle workers hold no maintenance timer. The repeating tick runs only while
+// a tab shows an indicator or belongs to a claim. A claim without tabs needs
+// just one wake, when its record can be dropped. Call this after any change to
+// the connection, grants, indicator tabs, claim leases or tab ownership.
+function syncMaintenance() {
+  const live = port !== null && (granted || devtools);
+  const ticking = live && (indicators.tabs.size > 0 || [...claimLeases.keys()].some(claimHasTabs));
+  if (ticking && maintenanceTimer === null) {
+    maintenanceTimer = setInterval(() => {
+      indicators.heartbeat().catch(() => {});
+      expireClaims().catch(() => {});
+    }, MAINTENANCE_MS);
+  } else if (!ticking && maintenanceTimer !== null) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
+  const next = live && !ticking && claimLeases.size ? Math.min(...[...claimLeases.values()].map(claimPrunableAt)) : null;
+  if (next === pruneAt) return;
+  clearTimeout(pruneTimer);
+  pruneAt = next;
+  if (next === null) return;
+  // The floor bounds retries; the ceiling is the longest delay a timer accepts.
+  pruneTimer = setTimeout(() => {
+    pruneAt = null;
+    expireClaims().catch(() => {});
+  }, Math.min(Math.max(next - Date.now() + 1, MAINTENANCE_MS), 0x7fffffff));
 }
 
 let expiring = false;
@@ -366,9 +408,7 @@ async function expireClaims() {
       if (claimLeases.get(claimId) !== lease) continue;
       const lapsed = Date.now() > lease.deadline + CLAIM_GRACE_MS;
       if (!claimHasTabs(claimId)) {
-        // An ended claim's record outlives its tabs so that a late
-        // attachment by a request already in flight is still released.
-        if (lapsed && Date.now() > (lease.endedAt ?? 0) + ENDED_CLAIM_RETENTION_MS) claimLeases.delete(claimId);
+        if (Date.now() > claimPrunableAt(lease)) claimLeases.delete(claimId);
         continue;
       }
       if (!lease.ended && !lapsed) continue;
@@ -378,7 +418,7 @@ async function expireClaims() {
         lease.ended ? { ownerClaimId: claimId } : { expiredClaimId: claimId },
         { ok: data.released, data, errorCode: data.released ? "" : "claim_tabs_retained" }, startedAt);
     }
-  } finally { expiring = false; }
+  } finally { expiring = false; syncMaintenance(); }
 }
 
 function notifyPanels() {
@@ -449,7 +489,9 @@ chrome.runtime.onConnect.addListener((panel) => {
   panel.postMessage(panelState());
 });
 
+// Every connection and grant change ends here.
 function updateBadge() {
+  syncMaintenance();
   notifyPanels();
   const text = !port ? "!" : devtools ? "DEV" : granted ? "ON" : "";
   chrome.action.setBadgeText({ text });
@@ -1115,6 +1157,9 @@ async function detachAttachment(tabId, token = attachmentOwners.get(tabId)) {
     attached.delete(tabId);
     generations.set(tabId, (generations.get(tabId) || 0) + 1);
     clearTab(tabId);
+    // A page that finished loading during the release may have been marked
+    // again; a detached tab must not keep the heartbeat running.
+    indicators.release(tabId).catch(() => {});
   };
   try {
     if (virtualFocus.get(tabId) === token || unconfirmedFocusReset.has(tabId)) {
@@ -1143,6 +1188,7 @@ async function detachAll() {
   attached.clear();
   ordinaryTabs.clear(); tabClaims.clear(); claimLeases.clear();
   blockedTabs.clear(); dialogs.clear(); pageObservers.clear();
+  syncMaintenance();
   notifyPanels();
   // The fence above is immediate; asynchronous cleanup is strictly ordered.
   // A previous grant/release can never erase a newer tab's dialog or marker.
@@ -1166,6 +1212,7 @@ function clearTab(tabId) {
   unconfirmedDetaches.delete(tabId); tabClaims.delete(tabId);
   dialogs.delete(tabId); blockedTabs.delete(tabId); ordinaryTabs.delete(tabId);
   requests.detached(tabId);
+  syncMaintenance();
 }
 
 chrome.debugger.onEvent.addListener(({ tabId }, method, params) => {
@@ -1215,9 +1262,5 @@ chrome.alarms.create("reconnect", { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(connect);
 // Chrome keeps a debugger-owning MV3 worker alive. The page marker expires
 // independently if this worker disappears or the user cancels attachment.
-// Tabs of a claim whose lease has run out are released here.
-setInterval(() => {
-  if (port && (granted || devtools)) indicators.heartbeat().catch(() => {});
-  expireClaims().catch(() => {});
-}, 3000);
+// syncMaintenance refreshes that marker and releases lapsed claims' tabs.
 connect().catch(() => {});

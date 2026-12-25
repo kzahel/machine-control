@@ -51,9 +51,12 @@ test("real worker cleans markers on resident revocation, release and disconnect"
   let releaseMarker;
   const inserted = [];
   const originalInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  const intervals = [];
-  globalThis.setInterval = (fn) => { intervals.push(fn); return 0; };
+  const intervals = new Map();
+  let nextInterval = 1;
+  globalThis.setInterval = (fn) => { intervals.set(nextInterval, fn); return nextInterval++; };
+  globalThis.clearInterval = (interval) => { intervals.delete(interval); };
   Object.defineProperty(globalThis, "navigator", { value: { userAgent: "fixture" }, configurable: true });
   globalThis.chrome = {
     action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} },
@@ -525,7 +528,7 @@ test("real worker cleans markers on resident revocation, release and disconnect"
     const realNow = Date.now;
     const sweep = async (offset) => {
       Date.now = () => realNow() + offset;
-      try { for (const interval of intervals) interval(); await new Promise(resolve => setTimeout(resolve, 40)); }
+      try { for (const interval of [...intervals.values()]) interval(); await new Promise(resolve => setTimeout(resolve, 40)); }
       finally { Date.now = realNow; }
     };
     await sweep(61000);
@@ -621,9 +624,240 @@ test("real worker cleans markers on resident revocation, release and disconnect"
     assert.equal((await request("browser.tabs")).data.tabs.find(item => item.tabId === leased.id).controlOwner, null);
     native.onDisconnect.emit();
     await wait(() => markers.get(tab) === false && !attached.has(tab));
+    assert.equal(intervals.size, 0, "a disconnected worker keeps no repeating timer");
+    await wait(() => replies.filter(message => message.type === "hello").length === 2);
   } finally {
     globalThis.setInterval = originalInterval;
+    globalThis.clearInterval = originalClearInterval;
     if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
     else delete globalThis.navigator;
   }
+});
+
+// A worker on a controlled clock. Every timer the worker holds is visible in
+// clock.timers, so a test can prove that an idle worker holds none.
+let workers = 0;
+async function idleFixture(t) {
+  const saved = Object.fromEntries(["setTimeout", "clearTimeout", "setInterval", "clearInterval", "navigator", "chrome"]
+    .map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const realNow = Date.now;
+  let now = realNow(), nextTimer = 1;
+  const timers = new Map();
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const clock = { timers, flush, ticks: 0, now: () => now,
+    repeating: () => [...timers.values()].filter(timer => timer.every).length,
+    async advance(milliseconds) {
+      const end = now + milliseconds;
+      for (;;) {
+        const [id, timer] = [...timers].filter(([, item]) => item.at <= end).sort((a, b) => a[1].at - b[1].at)[0] || [];
+        if (!timer) break;
+        now = Math.max(now, timer.at);
+        if (timer.every) { clock.ticks++; timer.at = now + timer.every; } else timers.delete(id);
+        timer.fn();
+        await flush();
+      }
+      now = end;
+    } };
+  const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  define("setTimeout", (fn, delay = 0) => { timers.set(nextTimer, { fn, at: now + delay }); return nextTimer++; });
+  define("setInterval", (fn, every) => { timers.set(nextTimer, { fn, at: now + every, every }); return nextTimer++; });
+  define("clearTimeout", id => { timers.delete(id); });
+  define("clearInterval", id => { timers.delete(id); });
+  define("navigator", { userAgent: "fixture" });
+  Date.now = () => now;
+  t.after(() => {
+    Date.now = realNow;
+    for (const [name, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
+    }
+  });
+
+  const event = () => {
+    const listeners = new Set();
+    return { addListener(fn) { listeners.add(fn); }, removeListener(fn) { listeners.delete(fn); },
+      emit(...args) { for (const fn of [...listeners]) fn(...args); } };
+  };
+  const replies = [], renders = [];
+  const tabs = new Map(), attached = new Set(), storage = {};
+  const native = { onMessage: event(), onDisconnect: event(), postMessage(message) { replies.push(message); } };
+  let duringDetach = null;
+  define("chrome", {
+    action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} },
+    runtime: { id: "fixture-extension", getManifest: () => ({ version: "fixture" }), connectNative: () => native,
+      onStartup: event(), onInstalled: event(), onConnect: event() },
+    alarms: { create() {}, onAlarm: event() },
+    storage: { local: { async get() { return storage; }, async set(value) { Object.assign(storage, structuredClone(value)); },
+      async remove(key) { delete storage[key]; } } },
+    tabs: { onCreated: event(), onUpdated: event(), onRemoved: event(),
+      async query() { return [...tabs.values()]; }, async get(id) { return tabs.get(id); } },
+    debugger: { onEvent: event(), onDetach: event(),
+      async attach({ tabId }) { attached.add(tabId); },
+      // Chrome does not report a detach that the extension itself requested.
+      async detach({ tabId }) {
+        duringDetach?.(tabId);
+        // Let the worker handle events raised while the detach is in flight.
+        for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+        attached.delete(tabId);
+      },
+      async sendCommand({ tabId }, method, params) {
+        if (!attached.has(tabId)) throw new Error("Debugger is not attached");
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: String(tabId) } } };
+        if (method === "Page.createIsolatedWorld") return { executionContextId: tabId };
+        if (method !== "Runtime.callFunctionOn") return {};
+        const visible = params.arguments[0].value !== null;
+        renders.push({ tabId, visible });
+        return { result: { value: { visible } } };
+      } },
+  });
+  await import(`../../providers/chrome-extension/service_worker.js?idle=${++workers}`);
+  await flush();
+  assert.equal(replies[0]?.type, "hello");
+  let requestId = 0;
+  const f = { clock, native, attached, replies,
+    onDetach(fn) { duringDetach = fn; },
+    addTab(id) { tabs.set(id, { id, url: "about:blank", windowId: 1, groupId: -1, status: "complete" }); return id; },
+    async grant(browser, grantGeneration) {
+      native.onMessage.emit({ type: "grant", browser, devtools: false, grantGeneration });
+      await flush();
+    },
+    async request(operation, params = {}) {
+      const id = ++requestId;
+      native.onMessage.emit({ type: "request", id, operation, params });
+      await flush();
+      const reply = replies.find(item => item.type === "response" && item.id === id);
+      assert.ok(reply, `${operation} did not settle`);
+      return reply;
+    },
+    heartbeats(tabId) { return renders.splice(0).filter(render => render.tabId === tabId && render.visible).length; } };
+  await f.grant(true, "first");
+  return f;
+}
+const claimOwner = (letter, leaseSeconds) => ({ claimId: `c-${letter.repeat(24)}`, leaseSeconds });
+
+test("an idle connected and granted worker holds no timer", async (t) => {
+  const f = await idleFixture(t);
+  assert.equal(f.clock.timers.size, 0);
+  assert.equal((await f.request("browser.tabs")).ok, true);
+  await f.clock.advance(60000);
+  assert.equal(f.clock.ticks, 0);
+  assert.equal(f.clock.timers.size, 0);
+});
+
+test("indicator heartbeats run every 3 s only while a tab is tracked", async (t) => {
+  const f = await idleFixture(t);
+  const first = f.addTab(1), second = f.addTab(2);
+  assert.equal((await f.request("browser.capture", { tabId: first })).ok, true);
+  assert.equal((await f.request("browser.capture", { tabId: second })).ok, true);
+  assert.equal(f.clock.repeating(), 1);
+  f.heartbeats(first);
+  await f.clock.advance(9000);
+  assert.equal(f.clock.ticks, 3);
+  assert.equal(f.heartbeats(first), 3);
+  // Repeated requests must not postpone the heartbeat past the page expiry.
+  for (let i = 0; i < 6; i++) {
+    await f.clock.advance(1000);
+    await f.request("browser.capture", { tabId: first });
+  }
+  assert.equal(f.clock.ticks, 5);
+  chrome.tabs.onRemoved.emit(first);
+  await f.clock.flush();
+  assert.equal(f.clock.repeating(), 1, "the other tab still needs its heartbeat");
+  assert.equal((await f.request("browser.release")).data.released, true);
+  assert.equal(f.clock.timers.size, 0);
+  await f.clock.advance(30000);
+  assert.equal(f.clock.ticks, 5);
+  assert.equal((await f.request("browser.capture", { tabId: second })).ok, true);
+  assert.equal(f.clock.repeating(), 1, "a new attachment starts the heartbeat again");
+});
+
+test("a page load during a claim release leaves no heartbeat behind", async (t) => {
+  const f = await idleFixture(t);
+  const tab = f.addTab(1), owner = claimOwner("a", 60);
+  assert.equal((await f.request("browser.capture", { tabId: tab, owner })).ok, true);
+  f.onDetach(tabId => chrome.tabs.onUpdated.emit(tabId, { status: "complete" }));
+  assert.equal((await f.request("browser.release", { ownerClaimId: owner.claimId })).data.released, true);
+  await f.clock.flush();
+  assert.equal(f.attached.has(tab), false);
+  assert.equal(f.clock.repeating(), 0);
+});
+
+test("claims expire on schedule and retained records do not tick", async (t) => {
+  const f = await idleFixture(t);
+  const tab = f.addTab(1), owner = claimOwner("a", 60);
+  assert.equal((await f.request("browser.capture", { tabId: tab, owner })).ok, true);
+  await f.clock.advance(87000);
+  assert.equal(f.attached.has(tab), true, "the tab is kept through the grace period");
+  await f.clock.advance(6000);
+  assert.equal(f.attached.has(tab), false);
+  // The ended record is kept for five minutes on one timer, not on ticks.
+  const ticks = f.clock.ticks;
+  assert.equal(f.clock.repeating(), 0);
+  assert.equal(f.clock.timers.size, 1);
+  const [record] = f.clock.timers.values();
+  assert.ok(record.at - f.clock.now() > 290000 && record.at - f.clock.now() <= 300001);
+  await f.clock.advance(290000);
+  assert.equal(f.clock.timers.size, 1);
+  assert.equal([...f.clock.timers.values()][0], record, "the one timer is neither fired nor replaced");
+  await f.clock.advance(10001);
+  assert.equal(f.clock.timers.size, 0, "pruning the last record leaves no timer");
+  assert.equal(f.clock.ticks, ticks);
+});
+
+test("claims without tabs use one timer for the earliest deadline", async (t) => {
+  const f = await idleFixture(t);
+  const long = claimOwner("a", 600), short = claimOwner("b", 60);
+  const delay = () => {
+    assert.equal(f.clock.timers.size, 1);
+    return Math.round(([...f.clock.timers.values()][0].at - f.clock.now()) / 1000);
+  };
+  await f.request("browser.tabs", { owner: long });
+  assert.equal(delay(), 630);
+  await f.request("browser.tabs", { owner: short });
+  assert.equal(delay(), 90);
+  await f.request("browser.tabs", { owner: { ...short, leaseSeconds: 120 } });
+  assert.equal(delay(), 150, "a renewal moves the deadline");
+  await f.clock.advance(151000);
+  assert.equal(delay(), 479, "the later claim's deadline follows");
+  // An attachment needs ticks; its release returns to the single timer.
+  const tab = f.addTab(1);
+  await f.request("browser.capture", { tabId: tab, owner: long });
+  assert.equal(f.clock.timers.size, 1);
+  assert.equal(f.clock.repeating(), 1);
+  await f.request("browser.release", { ownerClaimId: long.claimId });
+  assert.equal(f.clock.repeating(), 0);
+  assert.equal(delay(), 630);
+  await f.clock.advance(631000);
+  assert.equal(f.clock.timers.size, 0);
+  assert.equal(f.clock.ticks, 0);
+});
+
+test("revocation and disconnect stop maintenance", async (t) => {
+  const f = await idleFixture(t);
+  const tab = f.addTab(1), owner = claimOwner("a", 600);
+  await f.request("browser.capture", { tabId: tab, owner });
+  assert.equal(f.clock.repeating(), 1);
+  f.native.onMessage.emit({ type: "grant", browser: false, devtools: false, grantGeneration: "ended" });
+  assert.equal(f.clock.repeating(), 0, "revocation stops the tick before cleanup finishes");
+  await f.clock.flush();
+  assert.equal(f.attached.has(tab), false);
+  assert.equal(f.clock.timers.size, 0);
+
+  await f.grant(true, "second");
+  await f.request("browser.tabs", { owner });
+  assert.equal(f.clock.timers.size, 1);
+  await f.grant(false, "ended again");
+  assert.equal(f.clock.timers.size, 0, "revocation drops the claim record's timer");
+
+  await f.grant(true, "third");
+  await f.request("browser.capture", { tabId: tab, owner });
+  assert.equal(f.clock.repeating(), 1);
+  f.native.onDisconnect.emit();
+  assert.equal(f.clock.repeating(), 0);
+  await f.clock.flush();
+  assert.equal(f.attached.has(tab), false);
+  assert.equal(f.clock.timers.size, 1, "only the reconnect is pending");
+  await f.clock.advance(1000);
+  assert.equal(f.replies.filter(message => message.type === "hello").length, 2);
+  assert.equal(f.clock.timers.size, 0);
+  assert.equal(f.clock.ticks, 0);
 });
