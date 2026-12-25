@@ -20,7 +20,7 @@ shutdown=namespace['shutdown']
 @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'Requires native Unix-domain sockets')
 class ShutdownTests(unittest.TestCase):
     def test_each_cleanup_failure_still_closes_endpoints_and_reaps_notice(self):
-        for failed in ('cover','cadence','locked-use-setup','audit','work','access','policy','portal','browser','channel','media','activity','presentation'):
+        for failed in ('cover','cadence','locked-use-setup','audit','work','access','policy','portal','browser','channel','media','activity','presentation','operator-pipe'):
             with self.subTest(failed=failed),tempfile.TemporaryDirectory(prefix='mc-shutdown-') as tmp:
                 events=[];inhibit=threading.Event()
                 def action(name):
@@ -47,13 +47,14 @@ class ShutdownTests(unittest.TestCase):
                     activity=SimpleNamespace(close=action('activity')),socket=listener,endpoint=endpoint,
                     recovery=recovery,recovery_endpoint=recovery_endpoint,
                     presentation=SimpleNamespace(close=action('presentation')),safety_condition=threading.Condition(),
-                    safety=notice,loop=SimpleNamespace(quit=action('loop-quit')))
+                    safety=notice,operator_pipe=SimpleNamespace(stop=action('operator-pipe')),loop=SimpleNamespace(quit=action('loop-quit')))
                 shutdown(owner)
                 self.assertEqual(listener.fileno(),-1);self.assertEqual(recovery.fileno(),-1)
                 self.assertEqual(remote.recv(1),b'','a blocked client reader must end')
                 self.assertFalse(endpoint.exists());self.assertFalse(recovery_endpoint.exists())
                 self.assertEqual(events[:1],['cover'])
                 self.assertIn('policy',events);self.assertIn('notice-wait',events)
+                self.assertIn('operator-pipe',events)
                 self.assertEqual(events[-1],'loop-quit')
                 previous=list(events);shutdown(owner);self.assertEqual(events,previous)
 

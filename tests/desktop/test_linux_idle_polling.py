@@ -333,7 +333,7 @@ class ResidentTests(unittest.TestCase):
         scheduler.run(1)
 
     def start(self):
-        self.owner = self.desktop.Desktop(os.getpid(), '/usr/bin/true')
+        self.owner = self.desktop.Desktop(os.getpid(), '/usr/bin/true', pipe=SimpleNamespace(stop=lambda: None))
         self.addCleanup(self.owner.shutdown)
         self.scheduler.run(1)
 
@@ -372,8 +372,8 @@ class ResidentTests(unittest.TestCase):
         """Feed the real operator reader; returns its thread and its output."""
         output = io.BytesIO()
         body = b''.join(json.dumps(command).encode() + b'\n' for command in commands)
-        self.patch(self.desktop, 'sys', SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(body)),
-                                                        stdout=SimpleNamespace(buffer=output)))
+        self.owner.operator_pipe = SimpleNamespace(readline=io.BytesIO(body).readline, write=output.write,
+                                                   stop=lambda: None)
         reader = threading.Thread(target=self.owner.operator_reader, daemon=True)
         reader.start()
         return reader, output
@@ -921,27 +921,22 @@ class ResidentTests(unittest.TestCase):
     def test_operator_reader_answers_an_idle_poll_with_its_age(self):
         self.sleep()
         self.scheduler.run(8)
-        output = io.BytesIO()
-        stdio = SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(b'{"method":"state"}\n')),
-                                stdout=SimpleNamespace(buffer=output))
-        with patch.object(self.desktop, 'sys', stdio):
-            reader = threading.Thread(target=self.owner.operator_reader)
-            reader.start()
-            wait_for(lambda: self.scheduler.run(0) or b'\n' in output.getvalue())
-            reader.join(3)
+        reader, output = self.operate(dict(method='state'))
+        wait_for(lambda: self.scheduler.run(0) or b'\n' in output.getvalue())
+        reader.join(3)
         state = json.loads(output.getvalue())['state']
         self.assertLessEqual(state['stateAgeMs'], 1500)
         self.assertIs(state['polling'], False)
 
     def test_waking_reports_a_change_only_to_a_supervisor_that_asked(self):
         output = io.BytesIO()
-        with patch.object(self.desktop, 'sys', SimpleNamespace(stdout=SimpleNamespace(buffer=output))):
-            for asked, expected in ((False, b''), (True, b'{"event":"changed"}\n')):
-                self.sleep()
-                self.owner.operator_changes = asked
-                self.signal()
-                self.assertEqual(output.getvalue(), expected)
-                self.owner.operator_changes = False
+        self.owner.operator_pipe = SimpleNamespace(write=output.write, stop=lambda: None)
+        for asked, expected in ((False, b''), (True, b'{"event":"changed"}\n')):
+            self.sleep()
+            self.owner.operator_changes = asked
+            self.signal()
+            self.assertEqual(output.getvalue(), expected)
+            self.owner.operator_changes = False
 
     def test_shutdown_while_idle_leaves_no_timer(self):
         self.sleep()

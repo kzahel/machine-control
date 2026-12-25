@@ -48,7 +48,7 @@ from browser import Browser
 from updates import Updates
 import linuxui
 
-from wire import read_frame,encode,SocketFrames
+from wire import read_frame,encode,OperatorPipe,SocketFrames
 from policy import Policy,PolicyError
 from access import Access
 from activity import Activity
@@ -101,7 +101,7 @@ class ProviderEvents:
 
 
 class Desktop:
-    def __init__(self, operator_pid, executable, instance="desktop", override=None):
+    def __init__(self, operator_pid, executable, instance="desktop", override=None, pipe=None):
         self.scheduler = Coordinator()
         self.loop = self.scheduler.loop
         self.operator_pid = operator_pid
@@ -122,6 +122,7 @@ class Desktop:
         self.client_lock = threading.Lock()
         self.operator_lock = threading.Lock()
         self.operator_changes = False
+        self.operator_pipe = pipe
         self.stopped=False;self.channels=set();self.inhibit=threading.Event()
         self.configuration_sessions={'desktop':None,'browser':None}
         self.covered = None
@@ -1144,8 +1145,7 @@ class Desktop:
 
     def write_operator(self, frame):
         with self.operator_lock:
-            sys.stdout.buffer.write(frame)
-            sys.stdout.buffer.flush()
+            self.operator_pipe.write(frame)
 
     def perform(self, command, stops, overtaken=False):
         """`stops` was read when the command arrived. A command that takes
@@ -1215,7 +1215,7 @@ class Desktop:
     def operator_reader(self):
         while not self.stopped:
             try:
-                command = read_frame(sys.stdin.buffer)
+                command = read_frame(self.operator_pipe)
                 if command and command.get("method")=="stop":self.emergency_fence()
                 if command is None:
                     break
@@ -1298,6 +1298,7 @@ class Desktop:
             except subprocess.TimeoutExpired:
                 self.safety.kill();self.safety.wait(timeout=1)
         close('notice',notice)
+        close('operator-pipe',lambda:self.operator_pipe.stop())
         self.loop.quit()
 
 
@@ -1313,14 +1314,16 @@ def main():
             with client.makefile("rb") as reader:
                 sys.stdout.buffer.write(reader.read())
         return
-    hello = read_frame(sys.stdin.buffer)
+    pipe = OperatorPipe(sys.stdin.fileno(), sys.stdout.fileno())
+    hello = read_frame(pipe)
     if not hello or hello.get("method") != "hello" or hello.get("processId") != os.getppid():
         raise ValueError("Inherited operator handshake required")
-    desktop = Desktop(os.getppid(), hello["executable"], hello.get("instance", "desktop"), hello.get("presentation"))
+    desktop = Desktop(os.getppid(), hello["executable"], hello.get("instance", "desktop"), hello.get("presentation"), pipe)
     for sig in [signal.SIGTERM, signal.SIGINT]:
         desktop.scheduler.signal(sig, lambda: desktop.shutdown() or False)
     threading.Thread(target=desktop.accept, daemon=True).start()
-    threading.Thread(target=desktop.operator_reader, daemon=True).start()
+    reader = threading.Thread(target=desktop.operator_reader, daemon=True)
+    reader.start()
     desktop.write_operator(encode({"ok": True}))
     # Only for a supervisor that asked: others expect one line per command.
     desktop.operator_changes = hello.get("changes") is True
@@ -1328,6 +1331,8 @@ def main():
         desktop.loop.run()
     finally:
         desktop.shutdown()
+        # Bounded: a command the ended loop never ran leaves it waiting.
+        reader.join(1)
 
 
 if __name__ == "__main__":
