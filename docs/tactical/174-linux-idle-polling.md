@@ -129,7 +129,6 @@ renewal and end marker in turn made it fail.
   repack with these files, in a separate dpkg database: never installed, earlier
   observer, disabled, edited by hand, no systemd, and removal. The new observer
   answered the console user after the upgrade.
-- **Suites.** All Linux suites pass on real Linux, 223 tests, except that
-  `test_first_watching_sample_is_healthy_and_watching_ends` counts observer ticks
-  in 0.2 s of real time and fails now and then on a loaded machine. It did so
-  equally often with and without these changes (2 and 3 of 12 runs).
+- **Suites.** All Linux suites pass on real Linux, 223 tests. One observer test
+  gave four reads a fixed 0.2 s and failed now and then, with and without these
+  changes; it now waits for the reads.

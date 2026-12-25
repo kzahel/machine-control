@@ -1041,7 +1041,10 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
         value = await self.observer.sample(501, True)
         self.assertTrue(value['healthy'], 'devices open for the request, not at a later tick')
         self.assertEqual(value['consoleBinding'], activity.console_binding(('c1', 7, ':1.1')))
-        await asyncio.sleep(.2)
+        for _ in range(100):  # Ticks may come late on a busy machine.
+            if len(self.reads) > 3:
+                break
+            await asyncio.sleep(.02)
         self.assertGreater(len(self.reads), 3)
         self.tracker.watch_until = 0
         await asyncio.sleep(.1)
