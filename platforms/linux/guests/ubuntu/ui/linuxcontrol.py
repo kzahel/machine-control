@@ -1122,7 +1122,9 @@ def main() -> int:
     if args.command == "serve":
         asyncio.run(run_server(args.socket))
         return 0
-    request = args.request if args.request is not None else sys.stdin.read()
+    # The request is UTF-8 whatever locale the calling transport set.
+    request = (os.fsencode(args.request) if args.request is not None
+               else sys.stdin.buffer.read()).decode("utf-8")
     return send_request(args.socket, request)
 
 

@@ -507,7 +507,8 @@ def provider_registry(path: Path) -> dict[str, Any]:
     try:
         completed = subprocess.run(
             [*provider_command(path), "machine-control-registry"],
-            text=True,
+            encoding="utf-8",
+            errors="backslashreplace",
             capture_output=True,
             check=False,
             timeout=10,
@@ -773,7 +774,10 @@ def run_adapter(
             scoped_options = {"timeout": target["_adapterTimeout"]}
         completed = runner(
             [*command, *arguments],
-            text=True,
+            # Adapters speak UTF-8 whatever this controller's locale is. An
+            # escaped invalid byte stays readable in stderr and is not JSON.
+            encoding="utf-8",
+            errors="backslashreplace",
             **(scoped_options or {
                 "capture_output": True, "check": False, "input": input_text,
             }),

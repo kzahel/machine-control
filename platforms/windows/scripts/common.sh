@@ -194,8 +194,17 @@ winvm_require_command() {
     fi
 }
 
+# Guest text crosses SSH as UTF-8. PowerShell otherwise encodes text piped to a
+# program with $OutputEncoding (ASCII in 5.1), and decodes program output and
+# writes its own with the console's OEM code page. Windows PowerShell throws
+# when it has no console to change. [Console]::InputEncoding stays unchanged:
+# 5.1 would then send a byte-order mark to every program it starts.
+WINVM_POWERSHELL_UTF8='$OutputEncoding = New-Object System.Text.UTF8Encoding $false
+try { [Console]::OutputEncoding = $OutputEncoding } catch { }'
+
 winvm_encode_powershell() {
-    iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'
+    { printf '%s\n' "$WINVM_POWERSHELL_UTF8"; cat; } |
+        iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'
 }
 
 winvm_powershell() {

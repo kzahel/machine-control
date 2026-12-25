@@ -20,6 +20,13 @@
   could keep heartbeats running.
 - Fix a background policy process that could keep running after the app crashed
   while a browser endpoint was open.
+- On Windows, accented letters, CJK text, and emoji in a request piped to the
+  command-line client reach the resident unchanged. The client reads and writes
+  redirected streams as UTF-8 and refuses input that is not UTF-8. Text from
+  the Cua provider is also read as UTF-8.
+- On macOS, Windows, and Linux, the `machine-control` command reads adapter
+  output as UTF-8 regardless of the system locale. On Linux, the resident's
+  client also reads piped requests as UTF-8.
 
 ## [0.7.6]
 

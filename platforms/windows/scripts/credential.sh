@@ -72,19 +72,21 @@ credential_store() {
     printf 'login password stored\n'
 }
 
-# Run a PowerShell script in the guest with the secret on standard input.
+# Run a PowerShell script in the guest with the secret on standard input, as
+# base64 of its UTF-8 bytes: the guest console reader uses an OEM code page.
 # EncodedCommand keeps the script intact through the guest's SSH shell.
 guest_with_secret() {
     local script="$1" secret_file="$2" encoded
     encoded="$(python3 -c 'import base64, sys
 print(base64.b64encode(sys.argv[1].encode("utf-16-le")).decode())' \
         "\$ProgressPreference = 'SilentlyContinue'; $script")"
-    "$PROVIDER" ssh-exec powershell.exe -NoLogo -NoProfile -NonInteractive \
-        -EncodedCommand "$encoded" <"$secret_file" 2>/dev/null | tr -d '\r'
+    tr -d '\r\n' <"$secret_file" | base64 | tr -d '\n' |
+        "$PROVIDER" ssh-exec powershell.exe -NoLogo -NoProfile -NonInteractive \
+            -EncodedCommand "$encoded" 2>/dev/null | tr -d '\r'
 }
 
-readonly VALIDATE_SCRIPT='Add-Type -AssemblyName System.DirectoryServices.AccountManagement; $p = [Console]::In.ReadLine(); $c = New-Object System.DirectoryServices.AccountManagement.PrincipalContext([System.DirectoryServices.AccountManagement.ContextType]::Machine); if ($c.ValidateCredentials($env:USERNAME, $p)) { "valid" } else { "invalid" }'
-readonly SET_SCRIPT='$p = [Console]::In.ReadLine(); Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $p -AsPlainText -Force); "rotated"'
+readonly VALIDATE_SCRIPT='Add-Type -AssemblyName System.DirectoryServices.AccountManagement; $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())); $c = New-Object System.DirectoryServices.AccountManagement.PrincipalContext([System.DirectoryServices.AccountManagement.ContextType]::Machine); if ($c.ValidateCredentials($env:USERNAME, $p)) { "valid" } else { "invalid" }'
+readonly SET_SCRIPT='$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())); Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $p -AsPlainText -Force); "rotated"'
 
 credential_verify() {
     if ! secret_file_ready; then

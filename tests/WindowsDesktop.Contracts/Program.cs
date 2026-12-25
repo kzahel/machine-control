@@ -11,6 +11,16 @@ if (args.Contains("--stdio-proxy-contract"))
     await RetainedPipeProxyFixtures.RunAsync();
     return;
 }
+if (args.Contains("--utf8-stdio-child"))
+{
+    await Utf8StdioFixtures.Child(args[^1]);
+    return;
+}
+if (args.Contains("--utf8-stdio-contract"))
+{
+    await Utf8StdioFixtures.RunAsync();
+    return;
+}
 if (args.Contains("--async-ipc-without-pool"))
 {
     BrowserDevToolsFixtures.AsyncWithoutPool();
@@ -95,6 +105,7 @@ Assert(ownedRelease["ownerClaimId"]?.GetValue<string>() == "c-a1a1a1a1a1a1a1a1a1
 Assert(JsonSerializer.SerializeToNode(Contract.ParseRequest("{\"operation\":\"browser.tabs\"}"), Contract.Json)!.AsObject() is var unowned &&
     !unowned.ContainsKey("owner") && !unowned.ContainsKey("ownerClaimId"), "Unowned browser requests stay unowned");
 await RetainedPipeProxyFixtures.RunAsync();
+await Utf8StdioFixtures.RunAsync();
 CompanionBinaryIdentityFixtures.Run();
 DesktopHelperSignatureFixtures.Run();
 ApplicationTargetFixtures.Run();

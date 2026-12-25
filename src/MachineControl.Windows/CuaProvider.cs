@@ -975,12 +975,10 @@ internal sealed class CuaDriverHost
         {
             FileName = BinaryPath(),
             UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
             CreateNoWindow = true,
             WorkingDirectory = Path.GetDirectoryName(BinaryPath()),
         };
+        Utf8Stdio.Redirect(start);
         start.Environment["CUA_DRIVER_RS_TELEMETRY_ENABLED"] = "false";
         start.Environment["CUA_TELEMETRY_ENABLED"] = "false";
         start.Environment["CUA_DRIVER_RS_UPDATE_CHECK"] = "false";

@@ -127,8 +127,14 @@ if ! command -v ditto >/dev/null 2>&1 &&
     exit 1
 fi
 
+# Write results as UTF-8 rather than in the guest console's OEM code page.
+# Windows PowerShell throws when it has no console to change.
+readonly powershell_utf8='$OutputEncoding = New-Object System.Text.UTF8Encoding $false
+try { [Console]::OutputEncoding = $OutputEncoding } catch { }'
+
 encode_powershell() {
-    iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'
+    { printf '%s\n' "$powershell_utf8"; cat; } |
+        iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'
 }
 
 remote_powershell() {

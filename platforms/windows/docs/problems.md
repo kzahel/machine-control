@@ -102,13 +102,46 @@ unverifiable effect.
   exact text matters, read the result back, or use `set_value` where the
   control supports it.
 
-### Non-ASCII text arguments reach the guest mis-encoded
+### Non-ASCII text arguments reached the guest mis-encoded
 
-Status: **open.** `desktop input text "é"` arrived at the resident as two
-UTF-16 units (mojibake) through the common CLI and through `winvm control`
-with a raw UTF-8 JSON argument. The same request with the character escaped
-as `\u00e9` in ASCII JSON arrived intact. The controller-to-guest argument
-path needs an explicit UTF-8 contract.
+Status: **fixed in source; live Windows verification pending.**
+`desktop input text "é"` arrived at the resident as two UTF-16 units through
+the common CLI and through `winvm control` with a raw UTF-8 JSON argument. The
+same request with the character escaped as `\u00e9` arrived intact.
+
+- **Cause.** The request was correct UTF-8 up to the last step. `control.sh`
+  sends it as base64, and the appliance's SSH shell, PowerShell 7, pipes it to
+  the client as UTF-8 (`C3 A9` for "é"). The client then read `Console.In`,
+  which .NET decodes with the console's OEM code page, so each byte became one
+  character. Windows PowerShell 5.1 fails differently: its `$OutputEncoding`
+  is ASCII, so it sends one `?`.
+- **Replies.** Resident results were not affected, because they are JSON with
+  every non-ASCII character escaped. Other guest output was: PowerShell
+  decodes program output and writes its own text with the OEM code page. This
+  covers `winvm ui` replies such as window titles, and the diagnostics.
+- **Contract.** Text is UTF-8 at every process boundary, and JSON that crosses
+  a guest shell is also ASCII-escaped, so no code page can change it.
+  - The client reads and writes redirected standard streams as UTF-8. It
+    refuses invalid bytes instead of acting on altered text. A local caller
+    that pipes OEM or ANSI bytes is now refused.
+  - `control.sh` escapes the request and refuses invalid UTF-8. This also
+    protects residents installed before the client fix.
+  - Every encoded guest script first sets `$OutputEncoding` and
+    `[Console]::OutputEncoding` to UTF-8.
+  - The WinApp relay reads WinApp output as UTF-8, and its client replies in
+    ASCII JSON. Run `winvm deploy-ui` to update an existing guest.
+  - The resident exchanges UTF-8 with the Cua process.
+  - Credential verification and rotation send the password as base64 of its
+    UTF-8 bytes. The guest previously read it with the OEM code page.
+- **Unchanged.** `winvm ps`, `winvm ssh`, and the common OS escape hatch pass
+  the guest command's own output bytes through.
+- **To verify live**, with "é", "世界", and "👋" on the Windows VM:
+  - `desktop input text` and `winvm control` with raw UTF-8 JSON, read back
+    from the fixture, with both the old and the new resident installed;
+  - a snapshot or window list containing a non-ASCII title, through the native
+    and Cua providers;
+  - `winvm ui windows` after `winvm deploy-ui`; and
+  - `winvm credential verify` with the stored password.
 
 ## Observed 2026-09-26 during an agent-driven factory rebuild
 

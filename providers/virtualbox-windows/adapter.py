@@ -233,7 +233,9 @@ class Adapter:
                 if not match:
                     raise ValueError("Authoritative Windows credential verifier is unavailable")
                 # Reuse the Windows credential verifier with dedicated stdin.
-                if self.powershell(match.group(1), locator.read_bytes()) != "valid":
+                # It reads base64 so no console code page can alter the secret.
+                secret = base64.b64encode(locator.read_bytes().rstrip(b"\r\n"))
+                if self.powershell(match.group(1), secret) != "valid":
                     raise ValueError("Guest password verification failed")
             else:
                 if self.ssh("id -un") != self.config["username"]:

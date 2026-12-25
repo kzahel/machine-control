@@ -41,7 +41,7 @@ def call(request: dict) -> dict:
     arguments = [str(installation() / "runtime/machine-control-windows.exe"), "call",
                  "--profile", "user", "--instance", "desktop", "--session-id", str(session_id())]
     result = subprocess.run(arguments, input=json.dumps(request), capture_output=True,
-                            text=True, timeout=timeout)
+                            encoding="utf-8", errors="backslashreplace", timeout=timeout)
     value = json.loads(result.stdout)
     if not isinstance(value, dict) or value.get("schema") != "machine-control/v0":
         raise ValueError("Invalid resident result")
@@ -173,6 +173,11 @@ def artifact_fetch(arguments: list[str]) -> int:
 
 
 def main(arguments: list[str]) -> int:
+    # The common client reads UTF-8; Windows would use the ANSI code page, for
+    # example for an artifact path under a non-ASCII profile directory.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     if not arguments:
         return 2
     command, rest = arguments[0], arguments[1:]

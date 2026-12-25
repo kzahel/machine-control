@@ -85,7 +85,8 @@ instead of a replaceable DHCP address.
 
 Non-PTY commands are the machine-readable automation path. The testbed encodes
 PowerShell scripts into the configured shell without starting a second shell,
-and common `target doctor` uses one guest session with a 60-second bound. PTY
+and common `target doctor` uses one guest session with a 60-second bound. Each
+encoded script first sets the guest's PowerShell streams to UTF-8. PTY
 allocation remains for interactive use and is not an automation workaround.
 
 Verify key-only access:

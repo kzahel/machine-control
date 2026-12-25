@@ -11,6 +11,7 @@
     <Compile Include="../../src/MachineControl.Windows/RelockExit.cs" Link="RelockExit.cs" />
     <Compile Include="../../src/MachineControl.Windows/PreparedRenewal.cs" Link="PreparedRenewal.cs" />
     <Compile Include="../../src/MachineControl.Windows/RetainedPipeProxy.cs" Link="RetainedPipeProxy.cs" />
+    <Compile Include="../../src/MachineControl.Windows/Utf8Stdio.cs" Link="Utf8Stdio.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopWork.cs" Link="DesktopWork.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopPresentation.cs" Link="DesktopPresentation.cs" />
     <Compile Include="../../src/MachineControl.Windows/DesktopAccessPreferences.cs" Link="DesktopAccessPreferences.cs" />

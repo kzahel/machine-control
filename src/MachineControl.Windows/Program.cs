@@ -13,6 +13,8 @@ internal static class Program
             return 2;
         }
 
+        Utf8Stdio.Configure();
+
         if (args.Length == 0)
         {
             PrintUsage();

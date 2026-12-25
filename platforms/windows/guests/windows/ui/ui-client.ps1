@@ -9,6 +9,17 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell writes standard output in the console's OEM code page.
+# JSON escapes keep window titles and other text intact through it.
+function ConvertTo-AsciiJson {
+    param([string]$Json)
+
+    return [regex]::Replace($Json, '[^\x00-\x7F]', {
+        param($match)
+        '\u{0:x4}' -f [int][char]$match.Value
+    })
+}
+
 try {
     $requestJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RequestBase64))
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(
@@ -31,7 +42,7 @@ try {
             if ([string]::IsNullOrWhiteSpace($responseJson)) {
                 throw 'UI relay closed the pipe without a response'
             }
-            Write-Output $responseJson
+            Write-Output (ConvertTo-AsciiJson $responseJson)
             $response = $responseJson | ConvertFrom-Json
             if (-not $response.ok) {
                 exit 1
@@ -44,11 +55,12 @@ try {
         $pipe.Dispose()
     }
 } catch {
-    [ordered]@{
+    $failure = [ordered]@{
         ok = $false
         operation = 'client-error'
         exit_code = 1
         error = $_.Exception.Message
-    } | ConvertTo-Json -Compress | Write-Output
+    }
+    Write-Output (ConvertTo-AsciiJson ($failure | ConvertTo-Json -Compress))
     exit 1
 }
