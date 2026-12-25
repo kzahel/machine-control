@@ -100,7 +100,6 @@ def main():
     if any(digest(source/name)!=entries[name] for name in FILES):raise ValueError('activity_source_changed')
     ROOT.parent.mkdir(parents=True,exist_ok=True)
     owned(ROOT.parent,'directory')
-    if current is not None:systemctl('stop',SERVICE)
     with tempfile.TemporaryDirectory(prefix='.activity-',dir=ROOT.parent) as temporary:
         stage=Path(temporary)
         for name in FILES:
@@ -109,6 +108,8 @@ def main():
         value=dict(schema='machine-control-activity-installation/v1',files=entries,
                    unitSha256=hashlib.sha256(UNIT_BYTES).hexdigest())
         (stage/'receipt.json').write_text(json.dumps(value)+'\n');(stage/'receipt.json').chmod(0o600)
+        # A failure before this point leaves an earlier observer running.
+        if current is not None:systemctl('stop',SERVICE)
         ROOT.mkdir(mode=0o755,exist_ok=True);ROOT.chmod(0o755)
         for name in (*FILES,'receipt.json'):os.replace(stage/name,ROOT/name)
     with tempfile.NamedTemporaryFile(dir=UNIT.parent,delete=False) as stream:
