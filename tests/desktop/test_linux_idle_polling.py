@@ -57,7 +57,7 @@ def gi_modules():
     class GLibError(Exception):
         pass
     repository = ModuleType('gi.repository')
-    for name in ('Gdk', 'Gio', 'Gst', 'GstApp', 'Atspi'):
+    for name in ('Gdk', 'GdkPixbuf', 'Gio', 'Gst', 'GstApp', 'GstVideo', 'Atspi'):
         setattr(repository, name, Mock(name=name))
     repository.GLib = Mock(name='GLib', Error=GLibError)
     gi = ModuleType('gi')

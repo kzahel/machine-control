@@ -11,15 +11,47 @@ from work import Work, Ticket
 import gi
 
 gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
-from gi.repository import Gdk, Gio, GLib, Gst, GstApp
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gst, GstApp, GstVideo
 
 
 DEST = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
 REMOTE = "org.freedesktop.portal.RemoteDesktop"
 CAST = "org.freedesktop.portal.ScreenCast"
+# Every screen update passes through here, also when nobody captures. Keep only
+# the newest raw frame; `encode_png` runs per capture. Converting also copies
+# the frame, so none of the compositor's own buffers is held.
+FRAMES = ("videoconvert ! video/x-raw,format=RGB "
+          "! appsink name=frames max-buffers=1 drop=true sync=false")
+
+
+def encode_png(sample):
+    """One raw RGB sample as PNG. Rows are padded, usually to four bytes; a
+    layout attached to the buffer overrides the one its caps imply."""
+    info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+    if info is None or info.finfo.format != GstVideo.VideoFormat.RGB:
+        raise RuntimeError("Invalid screen frame")
+    buffer = sample.get_buffer()
+    layout = GstVideo.buffer_get_video_meta(buffer) or info
+    stride, offset = layout.stride[0], layout.offset[0]
+    # The last row may end without padding.
+    size = stride * (info.height - 1) + 3 * info.width
+    if stride < 3 * info.width or buffer.get_size() < offset + size:
+        raise RuntimeError("Invalid screen frame")
+    pixels = GLib.Bytes.new(buffer.extract_dup(offset, size))
+    try:
+        saved, data = GdkPixbuf.Pixbuf.new_from_bytes(
+            pixels, GdkPixbuf.Colorspace.RGB, False, 8,
+            info.width, info.height, stride).save_to_bufferv("png", [], [])
+    except GLib.Error:
+        saved = False
+    if not saved:
+        raise RuntimeError("Invalid screen frame")
+    return bytes(data)
 
 
 class Portal:
@@ -143,9 +175,7 @@ class Portal:
                 try:
                     active.check()
                     pipeline = Gst.parse_launch(
-                        f"pipewiresrc fd={fd} path={stream} do-timestamp=true "
-                        "! videoconvert ! video/x-raw,format=RGB "
-                        "! pngenc ! appsink name=frames max-buffers=1 drop=true sync=false")
+                        f"pipewiresrc fd={fd} path={stream} do-timestamp=true ! {FRAMES}")
                     if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                         raise RuntimeError("Screen stream failed")
                     active.check()
@@ -184,8 +214,7 @@ class Portal:
         sample = sink.try_pull_sample(2 * Gst.SECOND)
         if sample is None:
             raise RuntimeError("Screen stream did not provide a frame")
-        buffer = sample.get_buffer()
-        data = buffer.extract_dup(0, buffer.get_size())
+        data = encode_png(sample)
         if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 16 * 1024 * 1024:
             raise RuntimeError("Invalid screen frame")
         return data
