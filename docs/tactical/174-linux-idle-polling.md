@@ -2,7 +2,8 @@
 
 Topic: `resident-idle-power`
 
-Status: implemented with automated tests on macOS. Not yet run on Linux.
+Status: implemented and measured in a Linux VM. Live checks listed under "Open"
+remain.
 
 **Decision:** as on macOS ([Tactical 172](172-macos-idle-polling.md)), keep the
 existing safety checks and change only how often they run. The rule is in
@@ -97,13 +98,38 @@ renewal and end marker in turn made it fail.
 - Not yet run live on Linux: `cargo test` for `linux.rs` (`cargo` not installed
   in the VM), user switching, suspend/resume, covered use and relock, and Stop
   from the notice, tray, or shortcut.
-- Pre-existing issue reproduced on both `8a5d2a28` and `60ebdc2b`: sending
-  `SIGTERM` directly to the resident while its operator pipe is open aborts
-  Python (`_enter_buffered_busy`, exit -6); closing the pipe exits cleanly.
-- An app update does not replace an installed root observer. The old one works
-  with the new resident, but keeps launching `loginctl` until a person runs
-  **Set up activity observer** again.
-- While a screen is shared, `portal.py` converts and PNG-encodes every screen
-  update, also when idle, although only a capture needs one. Nothing is encoded
-  while the screen does not change or sharing is off. The likely fix is to keep
-  the last raw RGB frame in the `appsink` and encode it in `Portal.capture`.
+- A capture of a shared screen that has not changed since the previous capture
+  waits two seconds and fails with "Screen stream did not provide a frame". The
+  previous capture took the only frame, and the compositor sends none until
+  something changes. This predates the idle work.
+- An AppImage update still does not replace an installed root observer. Choose
+  **Set up activity observer** again after one.
+
+## Follow-ups to the first Linux run
+
+**Current, 2026-12-25 (Ubuntu 24.04.4 Wayland ARM64 VM):**
+
+- **Shared screen.** The live pipeline now ends in the newest raw RGB frame, and
+  `Portal.capture` encodes that one as PNG. Row padding comes from the buffer's
+  own layout. In a real portal session at 1280x800 with a window repainting
+  continuously and nobody capturing, the sharing process used **4.1-6.9%** of a
+  core in three runs, against **48-68%** before. A capture now takes 60-170 ms
+  instead of 1-4 ms.
+  `videoconvert` stays: without it the same load cost 1.6% instead of 3.9% in a
+  direct Mutter stream, but a capture took 200 ms instead of 75 ms, and the
+  stream would have to copy or hold the compositor's own buffers.
+- **Exit on `SIGTERM`.** The resident reads and writes the operator pipes by
+  descriptor instead of through `sys.stdin` and `sys.stdout`, and shutdown wakes
+  the reader. With the pipe still open it exits 0 in 0.3-0.5 s; before, it
+  aborted with -6. A reply nobody reads aborted the same way and no longer does.
+- **Observer upgrade.** The Debian `postinst` runs the packaged installer when
+  its receipt exists, the unit is enabled and systemd is running. A refusal is
+  reported and never fails the package. `prerm` uninstalls the observer when the
+  package is removed. Checked by upgrading the published 0.7.6 package to a
+  repack with these files, in a separate dpkg database: never installed, earlier
+  observer, disabled, edited by hand, no systemd, and removal. The new observer
+  answered the console user after the upgrade.
+- **Suites.** All Linux suites pass on real Linux, 223 tests, except that
+  `test_first_watching_sample_is_healthy_and_watching_ends` counts observer ticks
+  in 0.2 s of real time and fails now and then on a loaded machine. It did so
+  equally often with and without these changes (2 and 3 of 12 runs).

@@ -66,7 +66,11 @@ jobs:
           python3 -m unittest discover -s tests/desktop -p test_linux_policy.py
           python3 -m unittest discover -s tests/desktop -p test_linux_notice.py
           python3 -m unittest discover -s tests/desktop -p test_linux_activity.py
+          python3 -m unittest discover -s tests/desktop -p test_linux_activity_upgrade.py
           python3 -m unittest discover -s tests/desktop -p test_linux_access.py
+          python3 -m unittest discover -s tests/desktop -p test_linux_capture.py
+          python3 -m unittest discover -s tests/desktop -p test_linux_operator_pipe.py
+          python3 -m unittest discover -s tests/desktop -p test_linux_shutdown.py
           python3 -m unittest discover -s tests/desktop -p test_linux_idle_polling.py
           python3 -m unittest discover -s tests/desktop -p test_linux_covered_session.py
           python3 -m unittest discover -s tests/desktop -p test_linux_locked_credential.py

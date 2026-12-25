@@ -114,10 +114,16 @@ feature has not been published or installed as a replacement.
 AppImage installs authenticate the signed incoming version and package, then
 replace the app and restart with access Off. Stop active access before installing.
 Debian installations show update availability; install their updates through APT.
+A Debian upgrade also refreshes the root physical activity observer, but only
+if you installed it from Permissions and left it enabled. It never installs one.
+If the refresh is refused, the package still upgrades and the earlier observer
+stays; set it up again in Permissions. An AppImage update cannot do this, so
+after one, choose **Set up activity observer** again.
 
 Before removal, disable **Start at login** and **Stop shortcut**, then Quit.
-Remove a Debian install with `sudo apt remove machine-control`; remove an
-AppImage by deleting its file. Remove the unpacked extension from Chrome if it
+Remove a Debian install with `sudo apt remove machine-control`, which also
+removes the activity observer and any covered-access enrollment. Remove an
+AppImage by deleting its file; an observer it installed stays. Remove the unpacked extension from Chrome if it
 was enabled. Explicit browser setup creates owned files under the user's
 `machine-control` data directory and native host registration in Chrome's
 configuration directory; ordinary package removal does not erase user data.

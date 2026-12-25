@@ -7,6 +7,12 @@
   every 10 seconds with event wakeups when idle, input taps/hooks and device
   readers sleep while idle, and neither macOS nor Linux launches helper
   processes (`mc-session-probe` / `loginctl`) on idle polls.
+- On Linux, a shared screen no longer costs a PNG encode for every screen
+  update. Only a capture encodes one.
+- On Linux, the resident exits cleanly when it is terminated while the desktop
+  app is still connected, instead of aborting.
+- Upgrading the Debian package updates the physical activity observer if you
+  installed it and left it enabled. Removing the package removes it.
 - Fix a background policy process that could keep running after the app crashed
   while a browser endpoint was open.
 

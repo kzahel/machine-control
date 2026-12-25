@@ -123,6 +123,7 @@ No publication or installed replacement occurred.
 
 **Current, development source:** an idle resident runs its safety checks every
 ten seconds and on lock, switch and resume signals. A request that arrives while
-idle waits for fresh checks. Automated tests pass; Linux measurement and live
-acceptance are open. [Tactical 174](../docs/tactical/174-linux-idle-polling.md)
-owns the details.
+idle waits for fresh checks. A shared screen is encoded only when captured, and a
+Debian upgrade refreshes an activity observer the person installed. Measured in
+an ARM64 VM; covered use, user switching and suspend are not yet checked live.
+[Tactical 174](../docs/tactical/174-linux-idle-polling.md) owns the details.
