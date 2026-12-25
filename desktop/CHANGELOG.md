@@ -9,6 +9,8 @@
   processes (`mc-session-probe` / `loginctl`) on idle polls.
 - On Linux, a shared screen no longer costs a PNG encode for every screen
   update. Only a capture encodes one.
+- On Linux, capturing a shared screen that has not changed since the last
+  capture returns the current image instead of failing after two seconds.
 - On Linux, the resident exits cleanly when it is terminated while the desktop
   app is still connected, instead of aborting.
 - Upgrading the Debian package updates the physical activity observer if you

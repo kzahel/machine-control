@@ -98,10 +98,6 @@ renewal and end marker in turn made it fail.
 - Not yet run live on Linux: `cargo test` for `linux.rs` (`cargo` not installed
   in the VM), user switching, suspend/resume, covered use and relock, and Stop
   from the notice, tray, or shortcut.
-- A capture of a shared screen that has not changed since the previous capture
-  waits two seconds and fails with "Screen stream did not provide a frame". The
-  previous capture took the only frame, and the compositor sends none until
-  something changes. This predates the idle work.
 - An AppImage update still does not replace an installed root observer. Choose
   **Set up activity observer** again after one.
 
@@ -118,6 +114,15 @@ renewal and end marker in turn made it fail.
   `videoconvert` stays: without it the same load cost 1.6% instead of 3.9% in a
   direct Mutter stream, but a capture took 200 ms instead of 75 ms, and the
   stream would have to copy or hold the compositor's own buffers.
+- **Unchanged screen.** A second capture of an unchanged screen used to wait two
+  seconds and fail, because the compositor sends a frame only when something
+  changes and the first capture had taken it. `Portal.capture` now waits 100 ms
+  for a newer frame and otherwise returns the last one, which GStreamer keeps
+  until the pipeline stops. The first frame still gets two seconds, and an ended
+  or failed stream is refused. So is one whose PipeWire daemon has gone:
+  `pipewiresrc` 1.0.5 reports nothing then, so the portal's descriptor is polled
+  for a hangup. Checked with real `pipewiresrc` streams on Ubuntu 24.04 ARM64,
+  not yet in a live portal session.
 - **Exit on `SIGTERM`.** The resident reads and writes the operator pipes by
   descriptor instead of through `sys.stdin` and `sys.stdout`, and shutdown wakes
   the reader. With the pipe still open it exits 0 in 0.3-0.5 s; before, it

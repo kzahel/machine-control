@@ -52,6 +52,10 @@ notification service independently of portal consent.
 inserting it. The adapter reuses the owned clipboard ownership oracle and
 portal Ctrl+V, preserving Unicode with an explicit clipboard side effect.
 
+**Current:** Mutter's ScreenCast stream sends a frame only when the screen
+changes, so an unchanged screen delivers nothing after the first frame. Capture
+returns the last frame while the stream is alive and refuses an ended one.
+
 **Current:** GNOME initially selects its sole screen. This profile's GTK4 AT-SPI
 tree omits its checked state; toggling deselects it. The test actor preserves
 that selection and requires stream metadata plus a real frame. Consent is

@@ -3,6 +3,7 @@
 
 Between the first and second capture it reports the CPU that screen updates
 cost while nobody captures. Keep something on the screen repainting meanwhile.
+Three more captures follow at once; on a still screen they get no new frame.
 """
 
 import argparse
@@ -66,6 +67,8 @@ def second(started, used):
     def step():
         report(idleCpuPercent=round(100 * (time.process_time() - used) / (time.monotonic() - started), 2))
         capture("second")
+        for name in ("third", "fourth", "fifth"):
+            capture(name)
         report(completed=True)
         scheduler.loop.quit()
     return attempt(step)

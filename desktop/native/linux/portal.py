@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import select
 import time
 import uuid
 from work import Work, Ticket
@@ -24,9 +25,37 @@ REMOTE = "org.freedesktop.portal.RemoteDesktop"
 CAST = "org.freedesktop.portal.ScreenCast"
 # Every screen update passes through here, also when nobody captures. Keep only
 # the newest raw frame; `encode_png` runs per capture. Converting also copies
-# the frame, so none of the compositor's own buffers is held.
-FRAMES = ("videoconvert ! video/x-raw,format=RGB "
-          "! appsink name=frames max-buffers=1 drop=true sync=false")
+# the frame, so none of the compositor's own buffers is held. The sink also
+# keeps the last frame it received, until the pipeline stops.
+FRAMES = ("videoconvert ! video/x-raw,format=RGB ! appsink name=frames "
+          "max-buffers=1 drop=true sync=false enable-last-sample=true")
+FIRST_FRAME_MS = 2000
+# Long enough for a repaint that is already on its way, such as after a click.
+NEXT_FRAME_MS = 100
+
+
+def disconnected(fd):
+    """Whether PipeWire has gone. `pipewiresrc` does not report that itself."""
+    poll = select.poll()
+    poll.register(fd, select.POLLHUP)
+    return bool(poll.poll(0))
+
+
+def newest_frame(pipeline, fd):
+    """The newest frame of a running stream, or None before the first one. The
+    compositor sends a frame only when the screen changes, so without a new one
+    the last frame still shows the screen, but only while the stream is alive."""
+    sink = pipeline.get_by_name("frames")
+    wait = NEXT_FRAME_MS if sink.get_last_sample() else FIRST_FRAME_MS
+    sample = sink.try_pull_sample(wait * Gst.MSECOND)
+    # Check after waiting, so a stream that ends meanwhile is noticed too.
+    bus = pipeline.get_bus()
+    failure = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+    if failure:
+        bus.post(failure)  # Later captures must see it as well.
+    if failure or sink.is_eos() or disconnected(fd):
+        raise RuntimeError("Screen stream ended; share the screen again")
+    return sample or sink.get_last_sample()
 
 
 def encode_png(sample):
@@ -208,10 +237,13 @@ class Portal:
             self.close("Desktop portal is unavailable")
 
     def capture(self):
-        if not self.ready or self.pipeline is None:
+        pipeline, fd = self.pipeline, self.fd
+        if not self.ready or pipeline is None or fd is None:
             raise RuntimeError("Allow desktop sharing first")
-        sink = self.pipeline.get_by_name("frames")
-        sample = sink.try_pull_sample(2 * Gst.SECOND)
+        sample = newest_frame(pipeline, fd)
+        # Another thread can close or replace the stream during the wait.
+        if self.pipeline is not pipeline:
+            raise RuntimeError("Allow desktop sharing first")
         if sample is None:
             raise RuntimeError("Screen stream did not provide a frame")
         data = encode_png(sample)
