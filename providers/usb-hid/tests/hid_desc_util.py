@@ -41,7 +41,9 @@ def compile_bytes(initializer: str) -> list[int]:
     src = (f'#include <stdio.h>\n#include <stdint.h>\n#include "hid_report_desc.h"\n{defines}\n'
            f"static const uint8_t m[] = {{{initializer}\n}};\n"
            'int main(void) { for (size_t i = 0; i < sizeof(m); i++) printf("%u ", m[i]); return 0; }\n')
-    with tempfile.TemporaryDirectory() as tmp:
+    # Windows Defender / the loader can briefly lock a freshly executed helper
+    # binary right as the temp dir exits.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         c_file, exe = Path(tmp) / "map.c", Path(tmp) / "map"
         c_file.write_text(src, encoding="utf-8")
         res = subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{FIRMWARE}", "-o", str(exe),
