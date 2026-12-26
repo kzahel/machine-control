@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.7.7]
+
 - On macOS, Windows, and Linux, reduce idle CPU use across the desktop app,
   residents, and helpers. Safety checks run at full speed while in use and
   every 10 seconds with event wakeups when idle, input taps/hooks and device
@@ -27,6 +29,8 @@
 - On macOS, Windows, and Linux, the `machine-control` command reads adapter
   output as UTF-8 regardless of the system locale. On Linux, the resident's
   client also reads piped requests as UTF-8.
+- Update the shared desktop windowing dependency (`tao`) to fix
+  RUSTSEC-2026-0717.
 
 ## [0.7.6]
 
