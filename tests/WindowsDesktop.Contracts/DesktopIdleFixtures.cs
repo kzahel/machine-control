@@ -536,6 +536,7 @@ internal static class DesktopIdleFixtures
             using var stop = new CancellationTokenSource();
             var checks = 0;
             var running = Task.Run(() => loop.RunAsync(() => true, () => { grants.Observe(); restore.Look(); Interlocked.Increment(ref checks); }, () => false, stop.Token));
+            await Until(() => Volatile.Read(ref checks) > 0, "The monitor runs its initial check before sleeping");
             await Settled(() => Volatile.Read(ref checks), "The resident sleeps while the restore waits");
             Require(!grants.Pace.Polling, "Idle before Chrome connects");
             var woken = Stopwatch.StartNew();
