@@ -677,9 +677,22 @@ async function idleFixture(t) {
     return { addListener(fn) { listeners.add(fn); }, removeListener(fn) { listeners.delete(fn); },
       emit(...args) { for (const fn of [...listeners]) fn(...args); } };
   };
+  const realSetTimeout = saved.setTimeout?.value ?? globalThis.setTimeout;
   const replies = [], renders = [];
+  const pendingReplies = new Map();
   const tabs = new Map(), attached = new Set(), storage = {};
-  const native = { onMessage: event(), onDisconnect: event(), postMessage(message) { replies.push(message); } };
+  const native = {
+    onMessage: event(),
+    onDisconnect: event(),
+    postMessage(message) {
+      replies.push(message);
+      if (message?.type === "response" && pendingReplies.has(message.id)) {
+        const resolve = pendingReplies.get(message.id);
+        pendingReplies.delete(message.id);
+        resolve(message);
+      }
+    },
+  };
   let duringDetach = null;
   define("chrome", {
     action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} },
@@ -722,10 +735,18 @@ async function idleFixture(t) {
     },
     async request(operation, params = {}) {
       const id = ++requestId;
+      // Operations such as browser.tabs await Web Crypto hashing off-thread, so
+      // wait for the actual response message rather than a fixed microtask count.
+      const settled = new Promise((resolve, reject) => {
+        pendingReplies.set(id, resolve);
+        const timer = realSetTimeout(() => {
+          if (pendingReplies.delete(id)) reject(new assert.AssertionError({ message: `${operation} did not settle` }));
+        }, 5000);
+        timer.unref?.();
+      });
       native.onMessage.emit({ type: "request", id, operation, params });
+      const reply = await settled;
       await flush();
-      const reply = replies.find(item => item.type === "response" && item.id === id);
-      assert.ok(reply, `${operation} did not settle`);
       return reply;
     },
     heartbeats(tabId) { return renders.splice(0).filter(render => render.tabId === tabId && render.visible).length; } };

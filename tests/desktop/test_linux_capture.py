@@ -17,7 +17,7 @@ import zlib
 
 NATIVE = Path(__file__).resolve().parents[2] / 'desktop/native/linux'
 sys.path.insert(0, str(NATIVE))
-from test_linux_idle_polling import gi_modules, wait_for
+from test_linux_idle_polling import POSIX, gi_modules, wait_for
 import work  # Stays shared with the other tests.
 
 
@@ -80,6 +80,7 @@ def decode_png(data):
     return width, height, rows
 
 
+@POSIX
 class CaptureTests(unittest.TestCase):
     """The contract of capture() itself, with GStreamer replaced."""
 

@@ -26,7 +26,7 @@ platform.system, platform.machine = lambda: "Darwin", lambda: "arm64"
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
-UNAME = '#!/usr/bin/env bash\nprintf "Darwin\\n"\n'
+UNAME = '#!/bin/sh\nprintf "Darwin\\n"\n'
 
 
 class AdapterCases:
@@ -46,7 +46,8 @@ class AdapterCases:
         self.write_vm(os=self.system)
         self.cli_environment = {
             key: value for key, value in os.environ.items()
-            if not key.startswith(("LINUXVM_", "WINVM_", "MACHINE_CONTROL_", "MC_QEMU_"))
+            if key not in ("BASH_ENV", "ENV")
+            and not key.startswith(("LINUXVM_", "WINVM_", "MACHINE_CONTROL_", "MC_QEMU_"))
         } | {
             "PATH": f"{tools}:{os.environ['PATH']}", "PYTHON": str(tools / "python"),
             "REAL_PYTHON": sys.executable, "DARWIN_RUNNER": str(tools / "runner.py"),

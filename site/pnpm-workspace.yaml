@@ -2,11 +2,14 @@ packages:
   - "."
 
 # Miniflare pins older 7.x/8.x clients and svgo@4.1.0 still depends on
-# css-what@^7.0.0; override to patched releases while keeping the build green.
+# css-what@^7.0.0 and css-select@^6.0.0 (which pins domutils@3.x); override to
+# patched releases while keeping the build green.
 overrides:
   "undici@7": "^7.30.1"
   "ws@8": "^8.23.0"
   "css-what": "^8.1.0"
+  "css-select": "^7.0.0"
+  "domutils": "^4.1.2"
 
 # The blog loader uses a fixed build-time glob. Remove this exception once the
 # lockfile resolves to patched picomatch versions.

@@ -1208,6 +1208,7 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(worker.thread.is_alive())
         self.assertFalse(worker.submit(work.Ticket('late'), lambda _: None, lambda *_: None))
 
+    @POSIX
     def test_provider_events_wait_and_wake_on_the_native_context(self):
         module, _ = load_desktop()
         context = NativeContext()
