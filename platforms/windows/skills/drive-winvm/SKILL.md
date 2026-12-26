@@ -1,11 +1,11 @@
 ---
 name: drive-winvm
-description: Start, diagnose, administer, inspect, and interact with a Windows VM through WinVM Testbed. Use for UTM Windows VM lifecycle, SSH or PowerShell commands, WSL commands, Windows accessibility-tree automation, screenshots, keyboard or mouse recovery, fresh-guest bootstrap, and relay repair.
+description: Start, diagnose, administer, inspect, and interact with a Windows VM through WinVM Testbed. Use for Windows VM lifecycle (headless QEMU, UTM or libvirt), SSH or PowerShell commands, WSL commands, Windows accessibility-tree automation, screenshots, keyboard or mouse recovery, fresh-guest bootstrap, and relay repair.
 ---
 
 # Drive a Windows VM
 
-Use the repository's deterministic CLI instead of reimplementing UTM,
+Use the repository's deterministic CLI instead of reimplementing hypervisor,
 PowerShell, or UI relay commands.
 
 **Common tool path:** `bin/machine-control`, relative to the root of the

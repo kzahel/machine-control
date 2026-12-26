@@ -208,8 +208,9 @@ case "$command" in
         printf 'Headless QEMU has no host window.\n' >&2
         exit 1
         ;;
-    suspend|shell|clone|factory-create|factory-detach-media)
-        printf 'The QEMU provider does not implement this operation\n' >&2
+    factory-*) linuxvm_require_factory_provider; exit 1 ;;
+    suspend|shell|clone|trust-ssh-host-key|desktop-channel)
+        printf 'The qemu-macos provider does not implement %s\n' "$command" >&2
         exit 1
         ;;
     *) usage >&2; exit 2 ;;

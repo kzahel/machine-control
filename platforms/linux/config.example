@@ -1,5 +1,16 @@
 # Copy to config.local and change only machine-specific values.
-LINUXVM_UTM_NAME=Linux
+# Default on an Apple silicon Mac: headless Homebrew QEMU/HVF. It runs a VM
+# imported from UTM; see providers/qemu-macos/README.md.
+LINUXVM_PROVIDER=qemu-macos
+LINUXVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
+# LINUXVM_QEMU_BIN=qemu-system-aarch64
+# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
+# candidate workspaces always pick a free one.
+# LINUXVM_QEMU_SSH_PORT=
+# LINUXVM_QEMU_RUNTIME_DIR=
+# UTM on a Mac, for the image factory and for VMs not yet migrated. Only this
+# provider accepts LINUXVM_ADMIN_TRANSPORT=ssh:
+# LINUXVM_PROVIDER=utm-macos
 # Linux-hosted native x86_64 route:
 # LINUXVM_PROVIDER=libvirt-linux
 # LINUXVM_LIBVIRT_URI=qemu:///system
@@ -9,14 +20,9 @@ LINUXVM_UTM_NAME=Linux
 # LINUXVM_LIBVIRT_MIN_FREE_BYTES=34359738368
 # LINUXVM_LIBVIRT_NVRAM_DIRECTORY=/var/lib/libvirt/qemu/nvram
 # LINUXVM_LIBVIRT_NVRAM_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
-# Headless Homebrew QEMU/HVF on Apple silicon; see providers/qemu-macos/README.md:
-# LINUXVM_PROVIDER=qemu-macos
-# LINUXVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
-# LINUXVM_QEMU_BIN=qemu-system-aarch64
-# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
-# candidate workspaces always pick a free one.
-# LINUXVM_QEMU_SSH_PORT=
-# LINUXVM_QEMU_RUNTIME_DIR=
+# The VM name for every provider, despite the variable's name. An imported VM
+# keeps the name and UUID it had in UTM.
+LINUXVM_UTM_NAME=Linux
 LINUXVM_DESKTOP_USER=
 # Credential locators refer to canonical controller-local private files.
 # Set the password locator from inventory credentials; never put values here.

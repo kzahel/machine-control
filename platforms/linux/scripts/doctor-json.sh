@@ -49,6 +49,8 @@ case "$status" in
     *)
         if [[ "$LINUXVM_PROVIDER" == utm-macos && "$status_exit" -eq 69 ]]; then
             add_check power fail 'UTM automation is unavailable; target power state is unknown'
+        elif unconfigured="$(linuxvm_unconfigured_provider)"; then
+            add_check power fail "$unconfigured"
         elif linuxvm_utm_library_unloaded; then
             add_check power fail \
                 'UTM has not loaded its virtual machine library; open UTM (open -a UTM) and rerun doctor'
@@ -191,6 +193,11 @@ else
     add_check outer warn 'Outer recovery is unavailable'
 fi
 
+lifecycle_operations='["status","up","reboot","shutdown","force-stop"]'
+if [[ "$LINUXVM_PROVIDER" == utm-macos ]]; then
+    lifecycle_operations='["status","up","suspend","reboot","shutdown","force-stop"]'
+fi
+
 ready=false
 profile=ubuntu-24.04-gnome-46-wayland
 privilege=root_test_appliance
@@ -228,6 +235,7 @@ jq -cn \
     --arg privilege "$privilege" \
     --argjson deployment "$deployment" \
     --argjson resident "$resident_json" \
+    --argjson lifecycleOperations "$lifecycle_operations" \
     --argjson checks "$checks" \
     '{
         schema:"machine-control-doctor/v0",
@@ -248,9 +256,7 @@ jq -cn \
         },
         resident:$resident,
         checks:$checks,
-        lifecycleOperations:[
-            "status","up","suspend","reboot","shutdown","force-stop"
-        ],
+        lifecycleOperations:$lifecycleOperations,
         extensions:{
             administrationRoute:$administrationRoute,
             desktopSession:"gnome_wayland",

@@ -22,7 +22,8 @@ No SSH service or credential was needed or enabled during bring-up.
 
 ## 1 — Verify The Visible Provider Layer
 
-Start UTM and the VM, then from this repository run:
+This runbook uses UTM, so set `LINUXVM_PROVIDER=utm-macos`; the default is
+`qemu-macos`. Start UTM and the VM, then from this repository run:
 
 ```bash
 bin/linuxvm status
@@ -132,9 +133,10 @@ If health reports zero or missing applications:
 
 ## Explicit SSH administration on retained UTM appliances
 
-The bootstrap QGA route remains the default. After SSH is installed, configure
-`LINUXVM_SETUP_SSH_KEY_FILE`, `LINUXVM_SETUP_SSH_KNOWN_HOSTS_FILE`, the exact UUID
-and desktop account in private inventory. Under the existing target claim run
+This transport needs `LINUXVM_PROVIDER=utm-macos`. The bootstrap QGA route
+remains the default, and is the only one on `qemu-macos`. After SSH is
+installed, configure `LINUXVM_SETUP_SSH_KEY_FILE`,
+`LINUXVM_SETUP_SSH_KNOWN_HOSTS_FILE`, the exact UUID and desktop account in private inventory. Under the existing target claim run
 `testbed -- trust-ssh-host-key`; it reads the ED25519 public key through the
 exact guest-agent channel and atomically pins a dedicated known-hosts file.
 Then select `LINUXVM_ADMIN_TRANSPORT=ssh`. Administration, shell and file
@@ -390,6 +392,10 @@ appliance from an explicit official Ubuntu 24.04 arm64 QCOW2 cloud image. This
 replaces the earlier manual UTM installation dependency and uses the same
 NoCloud seed contract as the libvirt route, so the two factories differ only in
 guest architecture and hypervisor.
+
+Set `LINUXVM_PROVIDER=utm-macos` for every step; the default `qemu-macos`
+provider has no factory. A finished VM can
+[move to it](../../../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
 
 The seed renderer is architecture-independent. It builds the NoCloud volume
 with `cloud-localds` on a Linux controller and with `hdiutil` on a macOS

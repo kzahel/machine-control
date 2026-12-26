@@ -269,7 +269,9 @@ Each target has these fields:
 
 `controllerPlatforms` describes the actual selected route, not merely the
 target OS. For example, a Windows guest may have one entry for a macOS-hosted
-UTM adapter and another for a Linux-hosted libvirt adapter.
+QEMU adapter and another for a Linux-hosted libvirt adapter. The Windows and
+Linux adapters default to `qemu-macos`, so an entry for a UTM or libvirt VM must
+set `WINVM_PROVIDER` or `LINUXVM_PROVIDER` in `environment`.
 
 ## Inventory-provider contract
 

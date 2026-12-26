@@ -190,7 +190,8 @@ if ssh_available; then
         repair) guest="$(run_guest_over_ssh Repair)" ;;
     esac
 elif [[ "$operation" == repair ]]; then
-    route=utm_guest_agent
+    route=qemu_guest_agent
+    if [[ "$WINVM_PROVIDER" == utm-macos ]]; then route=utm_guest_agent; fi
     guest="$($PROVIDER post-update-guest-agent "$profile_title" "$nonce")"
     validate_guest_report "$guest" repair
     if ! wait_for_ssh; then

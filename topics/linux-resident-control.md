@@ -24,7 +24,7 @@ The resident uses the Shell's built-in screenshot shortcuts for display and
 focused-window capture. The GTK fixture's painted canvas establishes global
 pointer coordinates for drag, click and scroll acceptance.
 
-**Current:** Retained UTM appliances can explicitly select
+**Current:** Retained appliances on `LINUXVM_PROVIDER=utm-macos` can select
 `LINUXVM_ADMIN_TRANSPORT=ssh` after guest-agent host-key pinning. Root
 administration and transfer then use pinned key-only SSH and appliance sudo;
 UTM retains exact identity, lifecycle and address discovery. There is no

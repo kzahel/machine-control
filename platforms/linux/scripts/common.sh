@@ -83,13 +83,14 @@ done
 unset linuxvm_config_index linuxvm_config_name linuxvm_config_names
 unset linuxvm_environment_value linuxvm_environment_values
 
-LINUXVM_PROVIDER="${LINUXVM_PROVIDER:-utm-macos}"
+LINUXVM_PROVIDER="${LINUXVM_PROVIDER:-qemu-macos}"
 LINUXVM_ADMIN_TRANSPORT="${LINUXVM_ADMIN_TRANSPORT:-qga}"
 case "$LINUXVM_ADMIN_TRANSPORT" in
     qga) ;;
     ssh)
         if [[ "$LINUXVM_PROVIDER" != utm-macos ]]; then
-            printf 'Explicit SSH administration is supported only on UTM.\n' >&2
+            printf '%s\n' \
+                'LINUXVM_ADMIN_TRANSPORT=ssh requires LINUXVM_PROVIDER=utm-macos. Other providers, including the default qemu-macos, use the guest agent: remove the setting.' >&2
             return 2
         fi
         ;;
@@ -219,6 +220,22 @@ export MACHINE_CONTROL_WORKSPACE_HANDLE
 
 linuxvm_provider_path() {
     printf '%s/providers/%s/provider.sh\n' "$LINUXVM_REPO_DIR" "$LINUXVM_PROVIDER"
+}
+
+# A configuration that relied on an earlier default names no VM directory. Say so
+# instead of reporting an unknown target.
+linuxvm_unconfigured_provider() {
+    [[ "$LINUXVM_PROVIDER" == qemu-macos && -z "$LINUXVM_QEMU_VM_DIR" ]] || return 1
+    printf '%s\n' \
+        'LINUXVM_QEMU_VM_DIR is not set for qemu-macos, the default provider. Set it, or select utm-macos or libvirt-linux with LINUXVM_PROVIDER'
+}
+
+linuxvm_require_factory_provider() {
+    [[ "$LINUXVM_PROVIDER" == qemu-macos ]] || return 0
+    printf '%s\n' \
+        'The qemu-macos provider has no image factory. Build with LINUXVM_PROVIDER=utm-macos on a Mac, or libvirt-linux on x86_64 Linux.' \
+        'A finished UTM VM can be imported: see providers/qemu-macos/README.md' >&2
+    return 1
 }
 
 linuxvm_require_command() {

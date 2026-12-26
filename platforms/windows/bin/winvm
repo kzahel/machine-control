@@ -22,7 +22,7 @@ Start here:
                          Coordinate exclusive use of the exact pinned target
   candidate-status --json
                          Emit a minimized exact-candidate assertion
-  repair-registration    Re-register the exact pinned on-disk UTM bundle
+  repair-registration    Re-register the exact pinned UTM bundle (utm-macos only)
   up                     Start/resume the VM and print its current IPv4 address
   ssh [ARG...]           Connect using the configured SSH alias
   ui COMMAND [ARG...]    Inspect and control the Windows accessibility tree
@@ -50,13 +50,13 @@ Setup:
   factory-stages attest-first-logon
                          Record live completion before stopping a candidate
 
-UTM/macOS recovery:
+Provider recovery:
   A claim acquired with --disruptive is required for these commands.
-  screenshot [PATH]      Capture the visible UTM VM window to a PNG
-  type TEXT              Type ASCII text through UTM input automation
+  screenshot [PATH]      Capture the VM display through the provider to a PNG
+  type TEXT              Type ASCII text through provider input
   click X Y [BUTTON]     Click guest coordinates (left, right, or middle)
-  key NAME               Send a common raw key/chord through UTM
-  scan CODE...           Send decimal PC/AT scan codes through UTM
+  key NAME               Send a common raw key/chord through the provider
+  scan CODE...           Send decimal PC/AT scan codes (utm-macos only)
 
 Image lifecycle:
   target-id              Print the configured VM's provider-native UUID
@@ -65,13 +65,14 @@ Image lifecycle:
   seal NAME              Clone the configured stopped VM as a stopped seal
   disposable-up          Start the configured VM without persisting changes
   export-image PATH      Export the configured stopped VM to a new .utm bundle
+                         (utm-macos only)
   image-manifest PATH [--oobe-confirmed]
                          Write or refresh the adjacent private export manifest
   delete --confirm NAME  Delete the exact configured stopped VM
   workspace-capabilities | workspace-acquire | workspace-inventory
   workspace-release | workspace-gc
 
-Image factory:
+Image factory (WINVM_PROVIDER=utm-macos or libvirt-linux):
   factory-status --json  Read minimized first-logon factory progress via QGA
   factory-create NAME WINDOWS_ISO SEED_ISO [BOOT_IMAGE]
                          Create a stopped QEMU VM from explicit local media
@@ -161,6 +162,10 @@ configure_direct_transport() {
 
 command="${1:-help}"
 shift || true
+
+case "$command" in
+    factory-*) winvm_require_factory_provider ;;
+esac
 
 case "$command" in
     help|-h|--help|host-doctor|doctor|status|capabilities|target-id|pin-target|factory-create|factory-preflight|factory-media-status|claim-*|ui|workspace-capabilities|workspace-inventory|workspace-gc) ;;

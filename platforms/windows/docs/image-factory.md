@@ -28,8 +28,11 @@ bin/winvm factory-stages preflight --json \
 ```
 
 Supply the intended domain name in private `WINVM_LIBVIRT_DOMAIN_NAME`.
-Optional `--name PRIVATE_NAME` must match that private binding. On Mac UTM,
-set `WINVM_PROVIDER=utm-macos` and supply `--name PRIVATE_NAME` explicitly.
+Optional `--name PRIVATE_NAME` must match that private binding. On a Mac,
+set `WINVM_PROVIDER=utm-macos` for this and every later factory, export and
+generalization step, and supply `--name PRIVATE_NAME` explicitly. The default
+`qemu-macos` provider has no factory; a finished VM can
+[move to it](../../../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
 Use the UTM guest-tools ISO for `--guest-tools-iso`; preflight additionally
 checks the Mac tools, UTM inventory, separate FAT boot image, and unused UTM
 destination. The Mac media tools include `7z` (from `p7zip`) and `mcopy` and

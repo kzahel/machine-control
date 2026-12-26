@@ -4,7 +4,9 @@ This platform directory is the canonical public source. Do not make
 implementation changes in the legacy `winvm-testbed` checkout.
 
 This repository starts, diagnoses, and controls a Windows VM. The supported
-configuration is currently a Windows 11 guest in UTM/QEMU on macOS.
+configuration is a Windows 11 guest. On macOS the default provider is headless
+QEMU (`qemu-macos`); `utm-macos` is opt-in and owns the image factory. UTM
+advice below applies only to `utm-macos` targets.
 
 ## Start Here
 

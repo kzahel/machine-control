@@ -60,7 +60,8 @@ Bootstrap:
   factory-create NAME CLOUD_IMAGE SEED_ISO
                                  Create a stopped appliance from a cloud image:
                                  native x86_64 KVM on a Linux controller, or
-                                 ARM64 UTM on a macOS controller
+                                 ARM64 UTM on a macOS controller. Needs
+                                 LINUXVM_PROVIDER=libvirt-linux or utm-macos
   factory-stages preflight --json --cloud-image IMAGE --public-key KEY
                  --user USER --name NAME
                                  Read-only creation gates for the selected host
@@ -228,6 +229,10 @@ require_disruptive_target_claim() {
 
 command="${1:-help}"
 if (( $# > 0 )); then shift; fi
+
+case "$command" in
+    factory-*) linuxvm_require_factory_provider ;;
+esac
 
 case "$command" in
     help|-h|--help|host-doctor|doctor|status|target-id|factory-create|claim-*|workspace-capabilities|workspace-inventory|workspace-gc) ;;

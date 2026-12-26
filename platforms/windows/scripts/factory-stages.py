@@ -576,7 +576,8 @@ def inspect(repo: Path, provider: Path, identifier: str,
 def main() -> int:
     provider_name = os.environ.get("WINVM_PROVIDER")
     if provider_name not in ("libvirt-linux", "utm-macos"):
-        print("Factory stages require Linux libvirt or Mac UTM", file=sys.stderr)
+        print("Factory stages require WINVM_PROVIDER=libvirt-linux or utm-macos",
+              file=sys.stderr)
         return 1
     repo = Path(os.environ["WINVM_REPO_DIR"])
     provider = repo / f"providers/{provider_name}/provider.sh"

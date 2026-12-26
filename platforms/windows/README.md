@@ -17,11 +17,11 @@ Automation, and low-level visual recovery.
 | Layer | Current implementation |
 | --- | --- |
 | Host | macOS or x86_64 Linux |
-| VM provider | UTM/QEMU or [headless QEMU/HVF](../../providers/qemu-macos/README.md) on macOS; libvirt/QEMU/KVM on Linux |
+| VM provider | [Headless QEMU/HVF](../../providers/qemu-macos/README.md) (default) or UTM/QEMU on macOS; libvirt/QEMU/KVM on Linux |
 | Guest driver | Windows 11 (x64 or ARM64) |
 | Command channel | Windows OpenSSH and PowerShell |
 | Semantic UI | Microsoft WinApp CLI in the interactive desktop session |
-| Recovery | Guarded UTM or headless QEMU screenshot/input APIs |
+| Recovery | Guarded headless QEMU or UTM screenshot/input APIs |
 
 The host provider and guest driver are separate. The Linux provider accepts
 only native x86_64 KVM domains and reuses the same guest contract. A future
@@ -68,9 +68,12 @@ when ignored configuration or the documented `WINVM_*` inventory environment
 is already present. A bare public checkout intentionally does not contain a
 concrete VM selector or authorization pin.
 
-The defaults identify a UTM VM named `Windows` and an SSH alias named `winvm`,
-but do not authorize mutation. Copy `config.example` to ignored `config.local`,
-pin its provider-native UUID and role with `bin/winvm pin-target ROLE`, where
+The defaults select the `qemu-macos` provider, a VM named `Windows` and an SSH
+alias named `winvm`, but do not authorize mutation. Copy `config.example` to
+ignored `config.local`. Set `WINVM_QEMU_VM_DIR`, or set `WINVM_PROVIDER` for a
+UTM or libvirt VM. The provider guide explains how to
+[migrate a UTM VM](../../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
+Then pin its provider-native UUID and role with `bin/winvm pin-target ROLE`, where
 the role is `source`, `candidate`, or `seal`, before using mutating commands.
 
 Accepted VM use is exclusive. From the repository root, acquire a bounded
@@ -162,7 +165,7 @@ factory creation, Sysprep generalization, and stopped UTM export.
 ```bash
 bin/winvm doctor                  # Check every control layer
 bin/winvm doctor --json           # Minimized common readiness projection
-bin/winvm repair-registration     # Re-register exact UUID-matched UTM bundle
+bin/winvm repair-registration     # utm-macos: re-register UUID-matched bundle
 bin/winvm candidate-status --json # Minimized role/identity/power assertion
 bin/winvm post-update audit --json # Read-only startup/toolchain/readiness audit
 bin/winvm post-update repair --json # Bounded candidate-only inner repair
@@ -175,9 +178,9 @@ bin/winvm ssh                     # Interactive PowerShell over SSH
 bin/winvm ps 'Get-Process'        # PowerShell command
 bin/winvm wsl -- uname -a         # Command through wsl.exe
 bin/winvm down                    # Use declared suspend or guest shutdown policy
-bin/winvm seal READY_NAME         # Clone a stopped VM as a stopped seal
+bin/winvm seal READY_NAME         # utm-macos: clone a stopped VM as a seal
 bin/winvm disposable-up           # Verify a seal without persisting changes
-bin/winvm delete --confirm NAME   # Delete only the exact configured stopped VM
+bin/winvm delete --confirm NAME   # utm-macos/libvirt: delete the exact stopped VM
 ```
 
 The installed MachineControl resident is also available through first-class
@@ -230,17 +233,17 @@ bin/winvm ui screenshot -a notepad
 Use provider-level recovery when SSH or semantic automation is unavailable:
 
 ```bash
-bin/winvm screenshot              # Live visible UTM window
+bin/winvm screenshot              # QEMU display, or the visible UTM window
 bin/winvm type 'whoami'
 bin/winvm key enter
 bin/winvm key ctrl-shift-escape
 bin/winvm click 800 600 left
-bin/winvm scan 28 156             # Enter make/break scan codes
+bin/winvm scan 28 156             # utm-macos: Enter make/break scan codes
 ```
 
 Set `WINVM_FORBID_OUTER_UI=true` during ordinary acceptance. In that mode the
 provider refuses `screenshot`, `type`, `click`, `key`, and `scan` before they
-can observe or manipulate the host UTM window.
+can observe or manipulate the VM display or a host UTM window.
 
 Semantic automation is preferable to coordinates. UTM mouse coordinates are
 guest-display coordinates and exclude the UTM title bar. `winvm screenshot`
@@ -255,7 +258,7 @@ an on-screen console when possible.
 
 Friendly VM names are selectors, not mutation authority. `pin-target` writes
 an ignored, mode-0600 `.target.local`. Before changing
-state, the UTM provider resolves the selected VM's UUID and compares it with
+state, the provider resolves the selected VM's UUID and compares it with
 `WINVM_EXPECTED_UTM_ID` in ignored configuration. It also applies the declared
 `WINVM_TARGET_ROLE` policy:
 
@@ -356,8 +359,8 @@ required for the agent control path or a substitute for semantic automation.
 bin/winvm                      Main agent-facing CLI
 bin/winui                      Windows UI relay client
 guests/windows/                Windows bootstrap and relay implementation
-providers/utm-macos/           UTM lifecycle, discovery, capture, and input
-providers/qemu-macos/          Headless QEMU/HVF lifecycle, SSH, workspaces
+providers/qemu-macos/          Default: headless QEMU/HVF lifecycle, SSH, workspaces
+providers/utm-macos/           Opt-in: UTM lifecycle, factory, capture, and input
 providers/libvirt-linux/       KVM lifecycle, discovery, recovery, workspaces
 scripts/                       Shared configuration, deployment, and doctor
 docs/                          Architecture and recovery details
@@ -374,7 +377,8 @@ Open automation gaps found while driving real applications are tracked in
 
 macOS host:
 
-- macOS with UTM and its bundled `utmctl`, or Homebrew QEMU for `qemu-macos`
+- Apple silicon macOS with Homebrew QEMU; UTM and its bundled `utmctl` for
+  `utm-macos` and the image factory
 - Bash, OpenSSH, `jq`, `base64`, `iconv`, `nc`, and Swift
 - macOS Screen Recording permission for live UTM-window capture
 

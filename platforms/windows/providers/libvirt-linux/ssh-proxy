@@ -5,6 +5,7 @@ set -euo pipefail
 readonly PROVIDER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../scripts/common.sh
 source "$PROVIDER_DIR/../../scripts/common.sh"
+winvm_require_proxy_provider "$(basename "$PROVIDER_DIR")"
 readonly PORT="${1:-22}"
 readonly CONNECT_TIMEOUT="$WINVM_BOOT_TIMEOUT"
 

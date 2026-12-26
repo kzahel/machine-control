@@ -17,7 +17,7 @@ inspection and actions behind one CLI.
 | Layer | Current implementation |
 | --- | --- |
 | Host | Apple-silicon macOS or x86_64 Linux |
-| VM provider | UTM/QEMU or [headless QEMU/HVF](../../providers/qemu-macos/README.md) on macOS; libvirt/QEMU/KVM on Linux |
+| VM provider | [Headless QEMU/HVF](../../providers/qemu-macos/README.md) (default) or UTM/QEMU on macOS; libvirt/QEMU/KVM on Linux |
 | Guest | Ubuntu 24.04 LTS ARM64 or x86_64 with GNOME Wayland |
 | Command channel | Typed QEMU guest-agent bootstrap, then guest administration |
 | Semantic UI | AT-SPI in the active desktop user's D-Bus session |
@@ -25,7 +25,7 @@ inspection and actions behind one CLI.
 | Inner capture | GNOME Wayland display and active-window PNG artifacts |
 | Inner input | Root appliance broker with active-user-only virtual HID socket |
 | Application coverage | GNOME Shell/Settings, GTK, Qt/XWayland, and Chromium |
-| Recovery | Guarded UTM or headless QEMU capture and input |
+| Recovery | Guarded headless QEMU or UTM capture and input |
 
 Private inventory selects the exact provider-native target. The accepted Linux
 route can also provision the native x86_64 appliance from Ubuntu's official
@@ -35,8 +35,9 @@ cloud image without changing the daily command or UI contracts.
 
 ```bash
 cd platforms/linux  # from the machine-control checkout root
-# Copy config.example to ignored config.local, then bind the selected VM's
-# exact name and UUID with LINUXVM_TARGET_ROLE=candidate.
+# Copy config.example to ignored config.local and set LINUXVM_QEMU_VM_DIR, or
+# LINUXVM_PROVIDER for a UTM or libvirt VM. Then bind the selected VM's exact
+# name and UUID with LINUXVM_TARGET_ROLE=candidate.
 claim="$(../../bin/machine-control --target linux claim acquire \
   --duration 30m --reason 'prepare the Linux appliance' \
   --claimant-authority example-agent --claimant-id session-42)"
@@ -48,7 +49,9 @@ bin/linuxvm doctor
 
 If `up` reports that the guest agent is unavailable, follow
 [the existing-image bootstrap](docs/bootstrap.md). It starts from the visible
-UTM window and needs no SSH access.
+UTM window and needs no SSH access. Once the guest agent works, you can
+[migrate the UTM VM](../../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up)
+to the default provider.
 
 Lifecycle commands fail closed until ignored/private configuration binds the
 candidate or disposable role to an exact VM name and UUID. Read-only status
@@ -87,7 +90,7 @@ bin/linuxvm control '{"operation":"input.text","text":"Hello, 世界 👋"}'
 bin/linuxvm control \
   '{"operation":"application.launch","command":["/usr/bin/nautilus","--new-window"],"expectTarget":"org.gnome.Nautilus"}'
 bin/linuxvm ip
-bin/linuxvm suspend
+bin/linuxvm suspend              # utm-macos only
 ```
 
 `bootstrap --profile development` is the normal idempotent setup for a
@@ -360,7 +363,8 @@ Open automation gaps found while driving real applications are tracked in
 ```text
 bin/linuxvm                     Main agent-facing CLI
 bin/linuxui                     Guest AT-SPI wrapper
-providers/utm-macos/            Lifecycle, capture, files, and raw input
+providers/qemu-macos/           Default: headless QEMU/HVF lifecycle, workspaces
+providers/utm-macos/            Opt-in: UTM lifecycle, factory, capture, and input
 providers/libvirt-linux/        Native-KVM lifecycle, recovery, and workspaces
 guests/ubuntu/bootstrap/        Package profiles and post-update support
 guests/ubuntu/ui/linuxui.py     Semantic accessibility helper
@@ -373,7 +377,8 @@ skills/drive-linuxvm/           Reusable agent operating skill
 
 macOS host:
 
-- macOS with UTM and its bundled `utmctl`, or Homebrew QEMU for `qemu-macos`
+- Apple silicon macOS with Homebrew QEMU; UTM and its bundled `utmctl` for
+  `utm-macos` and the image factory
 - Bash, `jq`, Swift, and the built-in `screencapture` utility
 - With UTM, Screen Recording and Accessibility permission for the invoking
   terminal or agent host

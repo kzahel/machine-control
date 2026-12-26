@@ -5,7 +5,11 @@ outer recovery. No healthy layer is allowed to hide failure in another.
 
 ## Host Provider
 
-`providers/utm-macos/provider.sh` owns:
+`providers/qemu-macos/provider.sh` is the default. It runs the guest on a Mac
+without UTM or any window. See [its guide](../../../providers/qemu-macos/README.md).
+
+`providers/utm-macos/provider.sh`, selected with `LINUXVM_PROVIDER=utm-macos`,
+also owns the Mac image factory. It provides:
 
 - UTM lifecycle, clone, disposable, and IP commands;
 - QEMU guest-agent command and file transport;
@@ -15,9 +19,6 @@ outer recovery. No healthy layer is allowed to hide failure in another.
 
 The provider contains no GNOME widget knowledge. Display dimensions come from
 configuration and must match the guest's current logical mode.
-
-`providers/qemu-macos/provider.sh` supplies the same guest driver on a Mac
-without UTM or any window. See [its guide](../../../providers/qemu-macos/README.md).
 
 `providers/libvirt-linux/provider.sh` supplies the same guest driver on a
 Linux controller. Ordinary administration remains QEMU guest-agent based and

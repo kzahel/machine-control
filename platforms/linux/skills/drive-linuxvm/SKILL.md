@@ -1,11 +1,11 @@
 ---
 name: drive-linuxvm
-description: Operate, diagnose, bootstrap, upgrade, and recover the UTM Ubuntu Wayland VM through LinuxVM Testbed. Use when Codex needs to run commands or transfer files in the Linux guest, inspect or act on native GNOME UI, capture the display, inject recovery input, manage VM lifecycle, or restore a missing QEMU guest-agent or AT-SPI channel.
+description: Operate, diagnose, bootstrap, upgrade, and recover the Ubuntu Wayland VM through LinuxVM Testbed. Use when Codex needs to run commands or transfer files in the Linux guest, inspect or act on native GNOME UI, capture the display, inject recovery input, manage VM lifecycle, or restore a missing QEMU guest-agent or AT-SPI channel.
 ---
 
 # Drive LinuxVM
 
-Operate the configured UTM guest through `bin/linuxvm` from the repository
+Operate the configured guest through `bin/linuxvm` from the repository
 root. Keep credentials out of commands and distinguish root guest-agent work
 from non-root desktop-session work.
 Lifecycle mutations require ignored/private configuration that binds the
@@ -93,8 +93,9 @@ bin/linuxvm key ctrl-alt-t
 ```
 
 Before `spice-vdagent` exists, prefer keyboard scan-code shortcuts because the
-pointer may be captured and relative. Coordinate input foregrounds UTM and can
-move the host pointer; avoid it while the user is operating another host app.
+pointer may be captured and relative. With `utm-macos`, coordinate input
+foregrounds UTM and can move the host pointer; avoid it while the user is
+operating another host app.
 
 ## Record difficulty
 
@@ -108,13 +109,13 @@ usage note --kind friction|workaround|fallback|handoff|follow-up|summary
 ## Bootstrap and recover
 
 Read `docs/bootstrap.md` completely before guest-agent repair, full upgrades,
-or future fresh-image work. When `utmctl exec` is missing, use the visible UTM
-desktop and `key ctrl-alt-t`, then install and start `qemu-guest-agent` with the
+or future fresh-image work. On `utm-macos`, when `utmctl exec` is missing, use
+the visible UTM desktop and `key ctrl-alt-t`, then install and start `qemu-guest-agent` with the
 documented one-line command. If authentication is needed, perform the credential
 preflight above before selecting a supported secret route or reporting its gap.
 
-Prefer `suspend` for routine parking, `reboot` for a tracked guest restart, and
-`shutdown` for an orderly power-down. `shutdown` waits for the provider to
+Use `reboot` for a tracked guest restart and `shutdown` for routine parking or an
+orderly power-down; `suspend` exists only on `utm-macos`. `shutdown` waits for the provider to
 report `stopped`; a successful return is a terminal lifecycle boundary.
 Use `force-stop` only for explicit recovery. Never delete, replace, revert, or
 reset a VM without user authorization.

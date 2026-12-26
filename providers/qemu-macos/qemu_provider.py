@@ -295,7 +295,10 @@ def parse_manifest(directory: Path, value: Any) -> Manifest:
 
 def configured_directory(configuration: Configuration) -> Path:
     if not configuration.vm_dir:
-        raise ProviderError("identity_unpinned", "The VM directory is unconfigured")
+        raise ProviderError(
+            "identity_unpinned",
+            "The VM directory is unconfigured. Set WINVM_QEMU_VM_DIR or "
+            "LINUXVM_QEMU_VM_DIR, or select another provider")
     directory = Path(configuration.vm_dir).expanduser()
     if not directory.is_absolute():
         raise ProviderError("configuration_invalid", "The VM directory must be absolute")

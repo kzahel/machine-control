@@ -73,9 +73,13 @@ default_guard="$(env LINUXVM_CONFIG_FILE=/dev/null bash -c \
     'source "$1"; printf "%s|%s|%s|%s" "$LINUXVM_REQUIRE_MUTATION_GUARD" "$LINUXVM_TARGET_ROLE" "$LINUXVM_EXPECTED_NAME" "$LINUXVM_EXPECTED_UUID"' \
     _ "$REPO_DIR/scripts/common.sh")"
 [[ "$default_guard" == 'true|unspecified||' ]]
+selected_provider="$(env -u LINUXVM_PROVIDER LINUXVM_CONFIG_FILE=/dev/null \
+    bash -c 'source "$1"; printf "%s" "$LINUXVM_PROVIDER"' \
+        _ "$REPO_DIR/scripts/common.sh")"
+[[ "$selected_provider" == qemu-macos ]]
 if [[ "$(uname -s)" == Darwin ]]; then
     mutation_marker="$temporary/utm-mutated"
-    if env LINUXVM_CONFIG_FILE=/dev/null \
+    if env LINUXVM_CONFIG_FILE=/dev/null LINUXVM_PROVIDER=utm-macos \
             LINUXVM_UTMCTL="$REPO_DIR/tests/fixtures/utmctl" \
             LINUXVM_UTM_NAME=fixture-default \
             MACHINE_CONTROL_UTM_MUTATION_MARKER="$mutation_marker" \
@@ -85,7 +89,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     fi
     test ! -e "$mutation_marker"
 
-    if env LINUXVM_CONFIG_FILE=/dev/null \
+    if env LINUXVM_CONFIG_FILE=/dev/null LINUXVM_PROVIDER=utm-macos \
             LINUXVM_UTMCTL="$REPO_DIR/tests/fixtures/utmctl" \
             LINUXVM_UTM_NAME=fixture-default \
             LINUXVM_EXPECTED_NAME=fixture-default \
@@ -103,6 +107,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     ip_race_counter="$temporary/ip-race-counter"
     ip_address="$(env \
         LINUXVM_CONFIG_FILE=/dev/null \
+        LINUXVM_PROVIDER=utm-macos \
         LINUXVM_UTMCTL="$REPO_DIR/tests/fixtures/utmctl" \
         LINUXVM_UTM_NAME=fixture-default \
         LINUXVM_EXPECTED_NAME=fixture-default \
@@ -117,6 +122,7 @@ fi
 if [[ "$(uname -s)" == Darwin ]]; then
     workspace_caps="$(env \
         LINUXVM_CONFIG_FILE=/dev/null \
+        LINUXVM_PROVIDER=utm-macos \
         LINUXVM_UTMCTL=/usr/bin/true \
         LINUXVM_WORKSPACE_STATE_DIR="$temporary/capabilities" \
         LINUXVM_WORKSPACE_DEVELOPMENT_PROVEN=false \
@@ -135,6 +141,7 @@ workspace_handle="$($PYTHON "$REPO_DIR/../../providers/workspaces/receipts.py" \
     --source-name fixture-base --source-id fixture-base-id)"
 selection="$({ env \
     LINUXVM_CONFIG_FILE=/dev/null \
+    LINUXVM_PROVIDER=utm-macos \
     LINUXVM_WORKSPACE_STATE_DIR="$temporary/selection" \
     MACHINE_CONTROL_WORKSPACE_HANDLE="$workspace_handle" \
     bash -c 'source "$1"; printf "%s|%s|%s\n" "$LINUXVM_UTM_NAME" "$LINUXVM_EXPECTED_UUID" "$LINUXVM_TARGET_ROLE"' \

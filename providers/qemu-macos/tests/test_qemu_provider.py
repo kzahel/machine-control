@@ -554,17 +554,24 @@ class ImportTests(ProviderTestCase):
                 self.refused("source_invalid", "import-utm", str(source), str(self.vm))
                 self.assertFalse(self.vm.exists())
 
-    def test_the_documented_import_command_runs_verbatim(self):
-        readme = (ROOT / "README.md").read_text()
+    def test_the_documented_import_commands_run(self):
+        readme = (ROOT / "README.md").read_text().replace("\\\n", " ")
         commands = [line for line in readme.splitlines() if " import-utm " in line]
-        self.assertEqual(len(commands), 1)
-        program, *arguments = shlex.split(commands[0])
-        self.assertTrue(os.access(ROOT.parents[1] / program, os.X_OK))
-        self.bundle().rename(self.root / "EXPORTED.utm")
+        self.assertEqual(len(commands), 2)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
-        self.ok(*arguments)
-        self.assertTrue((self.root / "VM_DIR/vm.json").is_file())
+        for command in commands:
+            with self.subTest(command=command):
+                program, *arguments = shlex.split(
+                    command.replace("/ABSOLUTE/", f"{self.root}/ABSOLUTE/"))
+                self.assertTrue(os.access(ROOT.parents[1] / program, os.X_OK))
+                _, source, destination, *_ = arguments
+                Path(source).parent.mkdir(parents=True, exist_ok=True)
+                self.bundle().rename(source)
+                self.ok(*arguments)
+                # The migration guide's cleanup relies on a standalone copy.
+                manifest = json.loads((Path(destination) / "vm.json").read_text())
+                self.assertNotIn("backing", manifest)
 
     def test_unsupported_bundles_leave_nothing_behind(self):
         for change in (

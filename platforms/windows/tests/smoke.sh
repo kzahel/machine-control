@@ -107,6 +107,15 @@ help_output="$(WINVM_UTM_NAME='Smoke Test VM' "$REPO_DIR/bin/winvm" help)"
 [[ "$help_output" == *'repair-registration'* ]]
 [[ "$help_output" == *'workspace-capabilities'* ]]
 
+selected_provider="$(env -u WINVM_PROVIDER WINVM_CONFIG_FILE=/dev/null \
+    WINVM_TARGET_FILE="$temporary/absent-target" \
+    bash -c 'source "$1"; printf "%s" "$WINVM_PROVIDER"' \
+        _ "$REPO_DIR/scripts/common.sh")"
+[[ "$selected_provider" == qemu-macos ]]
+
+# Everything below exercises the opt-in UTM provider unless it selects another.
+export WINVM_PROVIDER=utm-macos
+
 workspace_provider=utm-macos
 if [[ "$HOST_OS" == Linux ]]; then
     workspace_provider=libvirt-linux
@@ -264,7 +273,6 @@ jq -e '.schema == "machine-control-doctor/v0" and
 
 config_output="$(
     WINVM_SSH_HOST=smoke-host \
-    WINVM_PROVIDER=utm-macos \
     "$REPO_DIR/bin/winvm" ssh-config smoke-user
 )"
 [[ "$config_output" == *'Host smoke-host'* ]]
@@ -683,7 +691,6 @@ fi
 certify_environment=(
     WINVM_CONFIG_FILE=/dev/null
     WINVM_TARGET_FILE="$temporary/absent-certify-target"
-    WINVM_PROVIDER=utm-macos
     WINVM_EXPECTED_UTM_ID=11111111-2222-3333-4444-555555555555
     WINVM_TARGET_ROLE=candidate
     WINVM_OSASCRIPT="$REPO_DIR/tests/fixtures/osascript-target-id"
@@ -812,7 +819,7 @@ utm_bundle="$temporary/utm-documents/fixture-library.utm"
 mkdir -p "$utm_bundle"
 utm_library_state() {
     env WINVM_CONFIG_FILE=/dev/null WINVM_COMMON_LOADED= \
-        WINVM_PROVIDER=utm-macos WINVM_UTM_NAME=fixture-library \
+        WINVM_UTM_NAME=fixture-library \
         WINVM_EXPECTED_UTM_ID= WINVM_UTM_BUNDLE="$1" WINVM_UTMCTL="$2" \
         bash -c 'source "$1"; fixture_state="$2"; winvm_utm_automation_state() { printf "%s\n" "$fixture_state"; }; winvm_utm_library_unloaded && echo unloaded || echo loaded' \
             _ "$REPO_DIR/scripts/common.sh" "$2"

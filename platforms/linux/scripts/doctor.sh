@@ -15,6 +15,8 @@ failures=0
 ok() { printf '[ok]   %s\n' "$1"; }
 bad() { printf '[fail] %s\n' "$1"; failures=$((failures + 1)); }
 
+if unconfigured="$(linuxvm_unconfigured_provider)"; then bad "$unconfigured"; fi
+
 case "$LINUXVM_PROVIDER" in
     utm-macos)
         if [[ "$(uname -s)" == Darwin && -x "$LINUXVM_UTMCTL" ]]; then

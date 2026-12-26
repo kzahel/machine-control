@@ -353,19 +353,26 @@ full-runtime proof retain their stricter readiness result.
 
 ## Headless QEMU on macOS
 
-**Current:** Linux and Windows ARM64 targets can select `qemu-macos`, which
-runs Homebrew QEMU/HVF with no display backend and no Apple Events. Overlay
-copies of both appliances passed live lifecycle, administration, screenshot and
-shutdown checks. Limits and measurements are in the
-[provider guide](../providers/qemu-macos/README.md).
+**Current:** `qemu-macos` runs Linux and Windows ARM64 targets on Homebrew
+QEMU/HVF with no display backend and no Apple Events. Live control of both
+appliances is proven, including standalone copy-mode imports. Limits and
+measurements are in the [provider guide](../providers/qemu-macos/README.md).
 
-**Decision:** `utm-macos` remains the default. Moving a target is a separate,
-per-target choice in private inventory.
+**Decision (2026-12-26):** `qemu-macos` is the default provider for both
+platforms. `utm-macos` stays supported when selected explicitly, and owns the
+Mac image factory. A target that relied on the old default must now name
+`utm-macos` or [migrate](../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
+Doctor reports the missing VM directory rather than an unknown target.
+
+**Decision:** Provider-specific refusals name the provider to select. Factory
+commands do so before asking for a claim. A saved Windows SSH entry for another
+provider's proxy is refused, since it would resolve the wrong address and port.
 
 **Decision:** Its operation guard proves identity, not storage. A running VM
 stays stoppable after its base disk changed; start and derivation still refuse.
 
-**Open:** TPM and Windows workspaces have fixture coverage only.
+**Open:** TPM and Windows workspaces have fixture coverage only. There is no
+installation factory, suspend, or Linux live desktop channel on `qemu-macos`.
 
 ## UTM controller diagnostics
 

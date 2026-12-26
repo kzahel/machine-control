@@ -19,7 +19,7 @@ printf '%s|%s|%s|%s\n' "$*" "$MC_QEMU_VM_DIR" "$MC_QEMU_EXPECTED_UUID" \
     "$MC_QEMU_SSH_PORT" >>"$STUB_LOG"
 case "$1" in
     host-doctor) printf '{"ready":true,"architecture":"aarch64","acceleration":{"required":"hvf"}}\n' ;;
-    status) printf 'started\n' ;;
+    status) printf '%s\n' "${STUB_STATUS:-started}" ;;
     resolve-uuid) printf '%s\n' "$MC_QEMU_EXPECTED_UUID" ;;
     ip) printf '127.0.0.1\n' ;;
     ssh-port) printf '50022\n' ;;
@@ -67,6 +67,67 @@ class QemuMacosProviderTests(unittest.TestCase):
     def provider(self, *arguments, **changes):
         return self.run_script("providers/qemu-macos/provider.sh", *arguments, **changes)
 
+    def default(self, script, *arguments, **changes):
+        """Run without LINUXVM_PROVIDER, past the claim gate."""
+        environment = {**self.env, "MACHINE_CONTROL_CLAIM_POLICY": "optional", **changes}
+        if "LINUXVM_PROVIDER" not in changes:
+            del environment["LINUXVM_PROVIDER"]
+        return subprocess.run(["bash", str(ROOT / script), *arguments], env=environment,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_qemu_macos_is_the_default_provider(self):
+        host = json.loads(self.default("bin/linuxvm", "host-state").stdout)
+        self.assertEqual(host["provider"], "qemu-macos")
+        self.assertEqual(self.default("bin/linuxvm", "up").stdout, "127.0.0.1\n")
+        self.assertIn("start|/private/fixture-vm|", self.log.read_text())
+        claim = self.default("bin/linuxvm", "claim-status", "--json")
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+
+    def test_a_configuration_file_can_select_another_provider(self):
+        configuration = self.root / "config"
+        for provider in ("utm-macos", "libvirt-linux"):
+            configuration.write_text(f"LINUXVM_PROVIDER={provider}\n")
+            environment = {**self.env, "LINUXVM_CONFIG_FILE": str(configuration)}
+            del environment["LINUXVM_PROVIDER"]
+            result = subprocess.run(
+                ["bash", "-c", 'source "$1"; linuxvm_provider_path', "_",
+                 str(ROOT / "scripts/common.sh")],
+                env=environment, capture_output=True, text=True, timeout=30)
+            self.assertTrue(result.stdout.endswith(f"/providers/{provider}/provider.sh\n"),
+                            result.stdout + result.stderr)
+
+    def test_factory_commands_name_the_providers_that_have_one(self):
+        for arguments in (("factory-create", "x", "a", "b"),
+                          ("factory-stages", "preflight", "--json"),
+                          ("factory-stages", "--json"), ("factory-detach-media",)):
+            with self.subTest(arguments=arguments):
+                # No candidate exists yet, so a claim demand would mislead.
+                result = self.default("bin/linuxvm", *arguments,
+                                      MACHINE_CONTROL_CLAIM_POLICY="required")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("LINUXVM_PROVIDER=utm-macos", result.stderr)
+                self.assertIn("libvirt-linux", result.stderr)
+                self.assertNotIn("claim", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertNotEqual(self.provider("factory-create", "x").returncode, 0)
+
+    def test_ssh_administration_names_the_provider_it_needs(self):
+        result = self.default("bin/linuxvm", "status", LINUXVM_ADMIN_TRANSPORT="ssh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires LINUXVM_PROVIDER=utm-macos", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(
+            self.default("bin/linuxvm", "help", LINUXVM_ADMIN_TRANSPORT="ssh",
+                         LINUXVM_PROVIDER="utm-macos").returncode, 0)
+
+    def test_doctor_explains_a_missing_directory(self):
+        report = json.loads(self.default(
+            "bin/linuxvm", "doctor", "--json", LINUXVM_QEMU_VM_DIR="",
+            STUB_STATUS="unknown").stdout)
+        (check,) = [item for item in report["checks"] if item["id"] == "power"]
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("LINUXVM_QEMU_VM_DIR is not set", check["summary"])
+
     def test_core_receives_the_pinned_target(self):
         result = self.provider("up")
         self.assertEqual((result.returncode, result.stdout), (0, "127.0.0.1\n"), result.stderr)
@@ -103,6 +164,7 @@ class QemuMacosProviderTests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertTrue(report["ready"], result.stdout)
         self.assertEqual(report["states"]["outer"], "ready")
+        self.assertNotIn("suspend", report["lifecycleOperations"])
         human = self.run_script("bin/linuxvm", "doctor")
         self.assertEqual(human.returncode, 0, human.stdout + human.stderr)
         self.assertIn("[ok]   native AArch64 HVF provider on macOS", human.stdout)

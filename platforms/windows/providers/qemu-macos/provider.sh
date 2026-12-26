@@ -398,7 +398,7 @@ recovery_key() {
 }
 
 unsupported() {
-    printf 'The QEMU provider does not implement this operation\n' >&2
+    printf 'The qemu-macos provider does not implement %s\n' "$1" >&2
     return 1
 }
 
@@ -436,8 +436,9 @@ case "$command" in
         printf 'Raw scan-code recovery is unavailable; use typed key names.\n' >&2
         exit 1
         ;;
-    repair-registration|suspend|seal|export-image|delete|factory-*)
-        unsupported
+    factory-*) winvm_require_factory_provider; exit 1 ;;
+    repair-registration|suspend|seal|export-image|delete)
+        unsupported "$command"
         ;;
     *) usage >&2; exit 2 ;;
 esac

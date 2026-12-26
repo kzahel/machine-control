@@ -1,7 +1,18 @@
-# Copy this file to config.local only when the defaults do not match your VM.
+# Copy this file to config.local, then set the VM directory, name, UUID and role.
 # config.local is ignored by Git. Environment variables override these values.
 
-WINVM_PROVIDER=utm-macos
+# Default on an Apple silicon Mac: headless Homebrew QEMU/HVF. It runs a VM
+# imported from UTM; see providers/qemu-macos/README.md.
+WINVM_PROVIDER=qemu-macos
+WINVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
+# WINVM_QEMU_BIN=qemu-system-aarch64
+# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
+# candidate workspaces always pick a free one. WINVM_SSH_PORT stays the
+# guest-side port and is not used to connect with this provider.
+# WINVM_QEMU_SSH_PORT=
+# WINVM_QEMU_RUNTIME_DIR=
+# UTM on a Mac, for the image factory and for VMs not yet migrated:
+# WINVM_PROVIDER=utm-macos
 # Linux-hosted native x86_64 route:
 # WINVM_PROVIDER=libvirt-linux
 # WINVM_LIBVIRT_URI=qemu:///system
@@ -11,16 +22,9 @@ WINVM_PROVIDER=utm-macos
 # WINVM_LIBVIRT_MIN_FREE_BYTES=68719476736
 # WINVM_LIBVIRT_NVRAM_DIRECTORY=/var/lib/libvirt/qemu/nvram
 # WINVM_LIBVIRT_NVRAM_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
-# Headless Homebrew QEMU/HVF on Apple silicon; see providers/qemu-macos/README.md:
-# WINVM_PROVIDER=qemu-macos
-# WINVM_QEMU_VM_DIR=/ABSOLUTE/PRIVATE/VM_DIRECTORY
-# WINVM_QEMU_BIN=qemu-system-aarch64
-# A fixed loopback SSH port; empty picks a free one at each start. Isolated and
-# candidate workspaces always pick a free one. WINVM_SSH_PORT stays the
-# guest-side port and is not used to connect with this provider.
-# WINVM_QEMU_SSH_PORT=
-# WINVM_QEMU_RUNTIME_DIR=
 WINVM_GUEST_DRIVER=windows
+# The VM name for every provider, despite the variable's name. An imported VM
+# keeps the name and UUID it had in UTM.
 WINVM_UTM_NAME=Windows
 # Used only by the explicit, UUID-checked UTM registration repair. The default
 # is UTM's normal Documents location for WINVM_UTM_NAME.
@@ -35,6 +39,7 @@ WINVM_TARGET_ROLE=unclassified
 # actions. Prefer one-command environment overrides instead of storing these.
 WINVM_ALLOW_SOURCE_MUTATION=0
 WINVM_ALLOW_PERSISTENT_SEAL_BOOT=0
+# utm-macos only:
 WINVM_UTMCTL=/Applications/UTM.app/Contents/MacOS/utmctl
 # With UTM dynamic resolution, capture derives the current guest coordinate
 # space from the console viewport. Set both dimensions only for a fixed guest
@@ -62,7 +67,7 @@ WINVM_SCP_BIN=scp
 # VM configuration; use disabled to declare a known provider limitation.
 WINVM_SUSPEND_POLICY=auto
 
-# Prohibit host UTM-window capture and input during ordinary acceptance.
+# Prohibit provider-level capture and input during ordinary acceptance.
 WINVM_FORBID_OUTER_UI=false
 
 # These normally do not need to change.

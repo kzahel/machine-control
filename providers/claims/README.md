@@ -33,7 +33,7 @@ contract and enforcement policy.
 Callers normally use `bin/machine-control`, not this helper. The accepted VM
 adapters expose the shared `claim-capabilities`, `claim-status`,
 `claim-acquire`, `claim-check`, `claim-renew`, and `claim-release` commands and
-bind them to their exact private UTM or Tart identity. Claim state defaults to
+bind them to their provider and exact private VM identity. Claim state defaults to
 a private `claims` directory beneath platform workspace state; ignored local
 configuration may move it without changing the public target contract.
 

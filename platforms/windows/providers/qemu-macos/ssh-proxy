@@ -5,6 +5,7 @@ set -euo pipefail
 readonly PROVIDER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../scripts/common.sh
 source "$PROVIDER_DIR/../../scripts/common.sh"
+winvm_require_proxy_provider "$(basename "$PROVIDER_DIR")"
 
 # ssh passes its configured %p, which names the guest port. The live forwarded
 # port is chosen at start, so ask the provider for it instead.

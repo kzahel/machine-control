@@ -15,6 +15,6 @@ hypervisor identity. `forget` removes only the receipt; an adapter must first
 prove that the corresponding provider resource was safely released or is
 already absent.
 
-This helper owns neither hypervisor operations nor policy. UTM, Tart, and a
-future libvirt provider remain responsible for locking, capacity checks,
+This helper owns neither hypervisor operations nor policy. The QEMU, UTM,
+Tart and libvirt providers remain responsible for locking, capacity checks,
 source protection, stop/delete behavior, and fresh identity verification.

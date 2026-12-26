@@ -19,10 +19,15 @@ printf '%s|%s|%s|%s|%s\n' "$*" "$MC_QEMU_VM_DIR" "$MC_QEMU_EXPECTED_UUID" \
     "$MC_QEMU_SSH_PORT" "$MC_QEMU_BOOT_TIMEOUT" >>"$STUB_LOG"
 case "$1" in
     status) printf '%s\n' "${STUB_STATUS:-started}" ;;
+    inspect) exit "${STUB_INSPECT_EXIT:-0}" ;;
     resolve-uuid) printf '%s\n' "$MC_QEMU_EXPECTED_UUID" ;;
     ip) printf '127.0.0.1\n' ;;
     ssh-port) printf '50022\n' ;;
     ssh-ready) exit "${STUB_SSH_EXIT:-0}" ;;
+    pull)
+        nonce="${2##*post-update-}"
+        printf '{"schema":"machine-control-windows-post-update/v0","mode":"repair","nonce":"%s","healthy":true,"checks":[]}\n' \
+            "${nonce%.json}" >"$3" ;;
 esac
 '''
 
@@ -62,6 +67,14 @@ class QemuMacosProviderTests(unittest.TestCase):
 
     def provider(self, *arguments, **changes):
         return self.run_script("providers/qemu-macos/provider.sh", *arguments, **changes)
+
+    def default(self, script, *arguments, **changes):
+        """Run without WINVM_PROVIDER, past the claim gate."""
+        environment = {**self.env, "MACHINE_CONTROL_CLAIM_POLICY": "optional", **changes}
+        if "WINVM_PROVIDER" not in changes:
+            del environment["WINVM_PROVIDER"]
+        return subprocess.run(["bash", str(ROOT / script), *arguments], env=environment,
+                              capture_output=True, text=True, timeout=30)
 
     def commands(self):
         return [row.split("|")[0] for row in self.log.read_text().splitlines()]
@@ -113,6 +126,70 @@ class QemuMacosProviderTests(unittest.TestCase):
         config = self.run_script("bin/winvm", "ssh-config", "example",
                                  MACHINE_CONTROL_CLAIM_POLICY="optional").stdout
         self.assertIn("/providers/qemu-macos/ssh-proxy %p", config)
+
+    def test_qemu_macos_is_the_default_provider(self):
+        config = self.default("bin/winvm", "ssh-config", "example")
+        self.assertIn("/providers/qemu-macos/ssh-proxy %p", config.stdout, config.stderr)
+        value = json.loads(self.default("bin/winvm", "capabilities", "--json").stdout)
+        self.assertEqual(value["provider"], "qemu-macos")
+        self.assertEqual(self.default("bin/winvm", "up").stdout, "127.0.0.1\n")
+        self.assertIn("start", self.commands())
+        claim = self.default("bin/winvm", "claim-status", "--json")
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+
+    def test_a_configuration_file_can_select_another_provider(self):
+        configuration = self.root / "config"
+        for provider in ("utm-macos", "libvirt-linux"):
+            configuration.write_text(f"WINVM_PROVIDER={provider}\n")
+            result = self.default("bin/winvm", "ssh-config", "example",
+                                  WINVM_CONFIG_FILE=str(configuration))
+            self.assertIn(f"/providers/{provider}/ssh-proxy %p", result.stdout, result.stderr)
+
+    def test_factory_commands_name_the_providers_that_have_one(self):
+        for arguments in (("factory-create", "x", "a", "b"), ("factory-preflight", "x"),
+                          ("factory-stages", "preflight", "--json"),
+                          ("factory-stages", "--json"), ("factory-status", "--json"),
+                          ("factory-detach-media",)):
+            with self.subTest(arguments=arguments):
+                # No candidate exists yet, so a claim demand would mislead.
+                result = self.default("bin/winvm", *arguments,
+                                      MACHINE_CONTROL_CLAIM_POLICY="required")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("WINVM_PROVIDER=utm-macos", result.stderr)
+                self.assertIn("libvirt-linux", result.stderr)
+                self.assertNotIn("claim", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertNotEqual(self.provider("factory-create", "x").returncode, 0)
+
+    def test_a_stale_proxy_entry_is_refused(self):
+        for provider in ("utm-macos", "libvirt-linux"):
+            result = self.default(f"providers/{provider}/ssh-proxy", "22")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("winvm ssh-config", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.carrier_log.exists())
+
+    def test_guest_agent_repair_reports_its_own_route(self):
+        result = self.default("bin/winvm", "post-update", "repair", "--json",
+                              WINVM_SSH_BIN="/usr/bin/false", WINVM_BOOT_TIMEOUT="1")
+        report = json.loads(result.stdout)
+        self.assertEqual((report["route"], report["failure"]),
+                         ("qemu_guest_agent", "key_only_ssh_not_restored"), result.stderr)
+
+    def test_doctor_explains_a_missing_directory_and_an_unresolved_pin(self):
+        def identity(**changes):
+            report = json.loads(self.default(
+                "bin/winvm", "doctor", "--json", STUB_INSPECT_EXIT="1", STUB_STATUS="stopped",
+                **changes).stdout)
+            self.assertFalse(report["ready"])
+            (check,) = [item for item in report["checks"] if item["id"] == "identity"]
+            self.assertEqual(check["status"], "fail")
+            return check["summary"]
+
+        self.assertIn("WINVM_QEMU_VM_DIR is not set", identity(WINVM_QEMU_VM_DIR=""))
+        unresolved = identity()
+        self.assertIn("does not resolve the pinned target", unresolved)
+        self.assertNotIn("UTM", unresolved)
 
     def test_lifecycle_and_capabilities(self):
         self.assertEqual(self.provider("up").stdout, "127.0.0.1\n")

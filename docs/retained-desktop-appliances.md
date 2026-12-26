@@ -28,6 +28,11 @@ Credential locators and private controller keys stay outside Git.
 
 ## 2 — inspect and create an unused destination
 
+On a Mac, set `WINVM_PROVIDER=utm-macos` or `LINUXVM_PROVIDER=utm-macos` for the
+factory; the default `qemu-macos` has none. Keep that selection through the
+factory stages. The finished VM can then
+[move to `qemu-macos`](../providers/qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
+
 ```bash
 bin/machine-control --target windows testbed -- factory-stages preflight --json ...
 bin/machine-control --target linux testbed -- factory-stages preflight --json ...
@@ -55,7 +60,7 @@ Windows: store and verify the setup password; use the dedicated credential
 rotation/login commands for subsequent changes or cold-login recovery. Linux:
 configure its canonical password file, setup key and pinned known-hosts locator,
 use `trust-ssh-host-key` to install the exact UUID host-key pin, select
-`LINUXVM_ADMIN_TRANSPORT=ssh` on UTM when desired, then use
+`LINUXVM_ADMIN_TRANSPORT=ssh` with `utm-macos` when desired, then use
 `credential establish --json` for the fresh locked account followed by
 `credential verify --json`. Do not leave a key-only account as the password
 handoff. Expose the credential locator through private inventory as well.

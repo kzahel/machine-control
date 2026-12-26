@@ -48,11 +48,17 @@ identity_exit=$?
 if [[ "$identity_exit" -eq 0 ]]; then
     identity=verified
     add_check identity pass 'Exact private target identity is verified'
+elif unconfigured="$(winvm_unconfigured_provider)"; then
+    add_check identity fail "$unconfigured"
 elif winvm_utm_library_unloaded; then
     add_check identity fail \
         'UTM has not loaded its virtual machine library; open UTM (open -a UTM) and rerun doctor'
 elif [[ "${WINVM_UTM_AUTOMATION_STATE:-}" == unavailable ]]; then
     add_check identity fail 'UTM automation is unavailable; VM state and registration are unknown'
+elif [[ "$identity_detail" == *'could not resolve the configured target identity'* &&
+        "$WINVM_PROVIDER" != utm-macos ]]; then
+    add_check identity fail \
+        'The provider does not resolve the pinned target; repair its private name, UUID or location'
 elif [[ "$identity_detail" == *'could not resolve the configured target identity'* ]]; then
     add_check identity fail \
         'Pinned target is not registered in UTM; run winvm repair-registration before re-pinning'

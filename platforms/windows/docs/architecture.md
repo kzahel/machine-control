@@ -30,7 +30,9 @@ commands must implement:
 Guest drivers own SSH bootstrap, guest-side deployment, semantic automation,
 and session-boundary behavior.
 
-## Current UTM/macOS Provider
+## UTM/macOS Provider (opt-in)
+
+Select it with `WINVM_PROVIDER=utm-macos`. It owns the Mac image factory.
 
 The provider uses UTM's bundled `utmctl` for lifecycle, QEMU guest-agent IP
 discovery, and file transfer. UTM's AppleScript dictionary supplies text, raw
@@ -76,7 +78,7 @@ source/candidate/seal role policy. SSH's proxy performs the same assertion, so
 a missing override cannot silently fall back to the default stopped source and
 start it merely because an alias was reused.
 
-## Headless QEMU/macOS Provider
+## Headless QEMU/macOS Provider (default)
 
 `qemu-macos` runs an imported ARM64 VM under QEMU/HVF without UTM or any
 window. SSH uses a loopback forward whose port the provider reports. See

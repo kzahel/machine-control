@@ -3,9 +3,10 @@
 This platform directory is the canonical public source. Do not make
 implementation changes in the legacy `linuxvm-testbed` checkout.
 
-LinuxVM Testbed operates an Ubuntu Wayland desktop inside UTM from a macOS
-host. Keep lifecycle/transport in `providers/`, guest behavior in `guests/`,
-and agent-facing commands in `bin/`.
+LinuxVM Testbed operates an Ubuntu Wayland desktop VM. On a macOS host the
+default provider is headless QEMU (`qemu-macos`); `utm-macos` is opt-in and owns
+the image factory. Keep lifecycle/transport in `providers/`, guest behavior in
+`guests/`, and agent-facing commands in `bin/`.
 
 For fresh bring-up, follow the root
 [provisioning journal workflow](../../docs/provisioning-journals.md): carry the
@@ -33,7 +34,8 @@ prohibition remains absolute.
 Before changing guest bootstrap or recovery, read `docs/bootstrap.md`. Before
 changing AT-SPI or coordinate behavior, read `docs/ui-automation.md`. Preserve
 the three independent recovery layers: QEMU guest agent, AT-SPI inside the
-interactive session, and the visible UTM window.
+interactive session, and provider capture/input (the headless QEMU display or
+the visible UTM window).
 
 Always inspect the selected controller's private credential inventory before
 login/unlock or asking for human entry. Follow the repository's

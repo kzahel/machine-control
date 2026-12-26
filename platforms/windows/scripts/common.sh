@@ -37,7 +37,7 @@ if [[ "$WINVM_COMMON_LOADED" != "1" && -f "$WINVM_TARGET_FILE" &&
     source "$WINVM_TARGET_FILE"
 fi
 
-WINVM_PROVIDER="${WINVM_PROVIDER:-utm-macos}"
+WINVM_PROVIDER="${WINVM_PROVIDER:-qemu-macos}"
 WINVM_GUEST_DRIVER="${WINVM_GUEST_DRIVER:-windows}"
 WINVM_SSH_HOST="${WINVM_SSH_HOST:-winvm}"
 WINVM_SSH_PORT="${WINVM_SSH_PORT:-22}"
@@ -185,6 +185,31 @@ winvm_owned_provider() {
         libvirt-linux|utm-macos|qemu-macos) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# A configuration that relied on an earlier default names no VM directory. Say so
+# instead of reporting an unknown target.
+winvm_unconfigured_provider() {
+    [[ "$WINVM_PROVIDER" == qemu-macos && -z "$WINVM_QEMU_VM_DIR" ]] || return 1
+    printf '%s\n' \
+        'WINVM_QEMU_VM_DIR is not set for qemu-macos, the default provider. Set it, or select utm-macos or libvirt-linux with WINVM_PROVIDER'
+}
+
+winvm_require_factory_provider() {
+    [[ "$WINVM_PROVIDER" == qemu-macos ]] || return 0
+    printf '%s\n' \
+        'The qemu-macos provider has no image factory. Build with WINVM_PROVIDER=utm-macos on a Mac, or libvirt-linux on x86_64 Linux.' \
+        'A finished UTM VM can be imported: see providers/qemu-macos/README.md' >&2
+    return 1
+}
+
+# An SSH configuration entry names one provider's proxy. After the selection
+# changes, a stale entry would resolve another provider's address and port.
+winvm_require_proxy_provider() {
+    [[ "$WINVM_PROVIDER" != "$1" ]] || return 0
+    printf 'This SSH entry uses the %s proxy, but the selected provider is %s. Regenerate it with: winvm ssh-config USER\n' \
+        "$1" "$WINVM_PROVIDER" >&2
+    return 1
 }
 
 winvm_require_command() {

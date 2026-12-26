@@ -7,7 +7,8 @@ It contains no concrete machine identifiers or credentials.
 
 ## 1. Prepare the Guest
 
-Create or import a Windows 11 VM through the selected provider. UTM uses its
+Create or import a Windows 11 VM through the selected provider. On a Mac, create
+it with `WINVM_PROVIDER=utm-macos`; the default `qemu-macos` imports. UTM uses its
 Windows Guest Tools; libvirt uses the separately verified VirtIO tools and the
 native-x86_64 image factory. Complete setup and confirm the provider can see
 the running VM:

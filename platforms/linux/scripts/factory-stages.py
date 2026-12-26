@@ -529,7 +529,7 @@ def main() -> int:
     args = parser.parse_args()
     provider = os.environ.get("LINUXVM_PROVIDER")
     if provider not in ("libvirt-linux", "utm-macos"):
-        parser.error("factory stages require libvirt-linux or utm-macos")
+        parser.error("factory stages require LINUXVM_PROVIDER=libvirt-linux or utm-macos")
     if args.command != "preflight" and provider == "utm-macos":
         identifier = os.environ.get("LINUXVM_EXPECTED_UUID", "")
         if not re.fullmatch(r"[0-9A-Fa-f-]{36}", identifier):

@@ -1,5 +1,9 @@
 # UTM CLI diagnostics
 
+`utm-macos` is an opt-in provider: set `WINVM_PROVIDER` or `LINUXVM_PROVIDER`. It
+owns the Mac image factory. The default is headless QEMU; see how to
+[migrate and clean up](../qemu-macos/README.md#migrating-from-utm-macos-and-cleaning-up).
+
 The Windows and Linux UTM shell providers and shared UTM workspace provider
 run `utmctl` through `cli.py`. Logging is automatic for calls from this
 checkout; an older installed/distributed copy must be updated separately.
