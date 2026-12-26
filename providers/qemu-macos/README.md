@@ -107,6 +107,7 @@ base is another VM: import it to `*_WORKSPACE_STORAGE_PATH/BASE_NAME`.
 | `WINVM_PROVIDER`, `LINUXVM_PROVIDER` | `qemu-macos`, or remove it: this is the default |
 | `WINVM_QEMU_VM_DIR`, `LINUXVM_QEMU_VM_DIR` | Add the absolute import directory |
 | VM name, expected UUID, role, stored password file | Keep; the import preserves the name and UUID |
+| `WINVM_WORKSPACE_STORAGE_PATH`, `LINUXVM_WORKSPACE_STORAGE_PATH` | If you use workspaces, set a directory outside UTM's storage. Derived VMs and a separate ready base live there |
 | `LINUXVM_ADMIN_TRANSPORT=ssh` | Remove. `qemu-macos` administers Linux through the guest agent (`qga`) and refuses `ssh` |
 | `WINVM_DISPLAY_WIDTH`, `WINVM_DISPLAY_HEIGHT` | For recovery clicks, set the size of a recovery `screenshot` |
 
@@ -115,7 +116,7 @@ refused. Print a new one with `winvm ssh-config USER`, or change the line. If
 `config.local` does not already supply them, pass the settings in the entry:
 
 ```text
-ProxyCommand env WINVM_QEMU_VM_DIR=/ABSOLUTE/VMS/NAME WINVM_UTM_NAME=NAME WINVM_EXPECTED_UTM_ID=VM_UUID WINVM_TARGET_ROLE=candidate /ABSOLUTE/machine-control/platforms/windows/providers/qemu-macos/ssh-proxy %p
+ProxyCommand env WINVM_PROVIDER=qemu-macos WINVM_QEMU_VM_DIR=/ABSOLUTE/VMS/NAME WINVM_UTM_NAME=NAME WINVM_EXPECTED_UTM_ID=VM_UUID WINVM_TARGET_ROLE=candidate /ABSOLUTE/machine-control/platforms/windows/providers/qemu-macos/ssh-proxy %p
 ```
 
 The proxy enforces claims. Run `MACHINE_CONTROL_CLAIM_ID=CLAIM_ID ssh winvm`;

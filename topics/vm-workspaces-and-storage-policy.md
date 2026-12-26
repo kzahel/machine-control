@@ -164,13 +164,16 @@ distinguishes fixture validation from live provider evidence.
 
 ## Provider direction
 
-**Current:** Windows and Linux lifecycle use UTM/QEMU on macOS and
-[libvirt QEMU/KVM](https://libvirt.org/drvqemu.html) on Linux. The Tart
+**Current:** Windows and Linux lifecycle use
+[headless QEMU/HVF](../providers/qemu-macos/README.md) (`qemu-macos`) by default
+on macOS and [libvirt QEMU/KVM](https://libvirt.org/drvqemu.html) on Linux.
+`utm-macos` is opt-in on macOS and owns its image factory. The Tart
 macOS profile owns registered workspaces. The bounded [Intel Tahoe profile](../platforms/macos/docs/intel-kvm.md)
 uses pinned disks for the retained Quickemu guest and libvirt to derive
 workspaces from a separate stopped base. Libvirt gives each Intel macOS
 workspace separate OpenCore and system overlays and independent writable NVRAM.
-UTM exposes non-persistent start and registered clone operations. Tart exposes
+`qemu-macos` derives each workspace as a QCOW2 overlay in its own directory. UTM
+exposes non-persistent start and registered clone operations. Tart exposes
 APFS copy-on-write local clones. Libvirt uses receipt-bound transient domains
 over QCOW2 backing overlays. Existing provider-specific commands remain
 compatibility escape hatches beside the common workspace surface.

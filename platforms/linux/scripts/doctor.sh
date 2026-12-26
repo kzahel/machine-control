@@ -15,7 +15,11 @@ failures=0
 ok() { printf '[ok]   %s\n' "$1"; }
 bad() { printf '[fail] %s\n' "$1"; failures=$((failures + 1)); }
 
-if unconfigured="$(linuxvm_unconfigured_provider)"; then bad "$unconfigured"; fi
+# No later check can pass, and several of them wait for a guest.
+if unconfigured="$(linuxvm_unconfigured_provider)"; then
+    bad "$unconfigured"
+    exit "$failures"
+fi
 
 case "$LINUXVM_PROVIDER" in
     utm-macos)

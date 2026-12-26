@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -166,8 +167,38 @@ class QemuMacosProviderTests(unittest.TestCase):
             result = self.default(f"providers/{provider}/ssh-proxy", "22")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("winvm ssh-config", result.stderr)
+            # A provider set only in the caller's environment is lost under ssh.
+            self.assertIn(f"set WINVM_PROVIDER={provider} in config.local", result.stderr)
+            self.assertIn("ProxyCommand", result.stderr)
         self.assertFalse(self.log.exists())
         self.assertFalse(self.carrier_log.exists())
+
+    def test_a_proxy_proceeds_only_for_its_selected_provider(self):
+        # The real proxies and configuration over a CLI that stops at the first
+        # call, which every proxy makes right after the provider check.
+        providers = ("utm-macos", "libvirt-linux", "qemu-macos")
+        tree, calls = self.root / "tree", self.root / "calls"
+        for name in ("scripts/common.sh", *(f"providers/{name}/ssh-proxy" for name in providers)):
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, tree / name)
+        command = tree / "bin/winvm"
+        command.parent.mkdir()
+        command.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$CALLS"\nexit 3\n')
+        command.chmod(0o700)
+        for proxy in providers:
+            for selected in providers:
+                with self.subTest(proxy=proxy, selected=selected):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(tree / f"providers/{proxy}/ssh-proxy"), "22"],
+                        env={**self.env, "WINVM_PROVIDER": selected, "CALLS": str(calls)},
+                        capture_output=True, text=True, timeout=30)
+                    if proxy == selected:
+                        self.assertEqual((result.returncode, result.stderr), (3, ""))
+                        self.assertEqual(calls.read_text(), "assert-target connect\n")
+                    else:
+                        self.assertEqual(result.returncode, 1)
+                        self.assertFalse(calls.exists())
 
     def test_guest_agent_repair_reports_its_own_route(self):
         result = self.default("bin/winvm", "post-update", "repair", "--json",

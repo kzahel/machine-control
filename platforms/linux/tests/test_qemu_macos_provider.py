@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -127,6 +128,25 @@ class QemuMacosProviderTests(unittest.TestCase):
         (check,) = [item for item in report["checks"] if item["id"] == "power"]
         self.assertEqual(check["status"], "fail")
         self.assertIn("LINUXVM_QEMU_VM_DIR is not set", check["summary"])
+
+    def test_human_doctor_stops_at_a_missing_directory(self):
+        started = time.monotonic()
+        result = self.default("bin/linuxvm", "doctor", LINUXVM_QEMU_VM_DIR="")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("[fail] LINUXVM_QEMU_VM_DIR is not set", result.stdout)
+        # It never reached the provider, so none of the guest waits ran.
+        self.assertFalse(self.log.exists())
+
+    def test_doctor_still_lists_suspend_for_utm(self):
+        report = json.loads(self.default(
+            "bin/linuxvm", "doctor", "--json", LINUXVM_PROVIDER="utm-macos",
+            LINUXVM_UTMCTL=str(ROOT / "tests/fixtures/utmctl"),
+            LINUXVM_UTM_BUNDLE=str(self.root / "absent.utm"),
+            LINUXVM_FORBID_OUTER_UI="true",
+            MACHINE_CONTROL_UTM_DIAGNOSTICS_DIR=str(self.root / "diagnostics")).stdout)
+        self.assertIn("suspend", report["lifecycleOperations"])
+        self.assertFalse(self.log.exists())
 
     def test_core_receives_the_pinned_target(self):
         result = self.provider("up")

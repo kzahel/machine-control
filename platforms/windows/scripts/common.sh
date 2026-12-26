@@ -207,8 +207,10 @@ winvm_require_factory_provider() {
 # changes, a stale entry would resolve another provider's address and port.
 winvm_require_proxy_provider() {
     [[ "$WINVM_PROVIDER" != "$1" ]] || return 0
-    printf 'This SSH entry uses the %s proxy, but the selected provider is %s. Regenerate it with: winvm ssh-config USER\n' \
-        "$1" "$WINVM_PROVIDER" >&2
+    printf '%s\n' \
+        "This SSH entry uses the $1 proxy, but the selected provider is $WINVM_PROVIDER." \
+        "To use $WINVM_PROVIDER, regenerate the entry: winvm ssh-config USER" \
+        "To use $1, set WINVM_PROVIDER=$1 in config.local or in the entry's ProxyCommand (env WINVM_PROVIDER=$1 ...)." >&2
     return 1
 }
 
