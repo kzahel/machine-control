@@ -104,7 +104,7 @@ unverifiable effect.
 
 ### Non-ASCII text arguments reached the guest mis-encoded
 
-Status: **fixed in source; live Windows verification pending.**
+Status: **resolved; live-verified 2026-12-26 on Windows 11 ARM64.**
 `desktop input text "é"` arrived at the resident as two UTF-16 units through
 the common CLI and through `winvm control` with a raw UTF-8 JSON argument. The
 same request with the character escaped as `\u00e9` arrived intact.
@@ -135,13 +135,20 @@ same request with the character escaped as `\u00e9` arrived intact.
     UTF-8 bytes. The guest previously read it with the OEM code page.
 - **Unchanged.** `winvm ps`, `winvm ssh`, and the common OS escape hatch pass
   the guest command's own output bytes through.
-- **To verify live**, with "é", "世界", and "👋" on the Windows VM:
-  - `desktop input text` and `winvm control` with raw UTF-8 JSON, read back
-    from the fixture, with both the old and the new resident installed;
-  - a snapshot or window list containing a non-ASCII title, through the native
-    and Cua providers;
-  - `winvm ui windows` after `winvm deploy-ui`; and
-  - `winvm credential verify` with the stored password.
+- **Live verification (2026-12-26, Windows 11 ARM64 appliance):** after
+  deploying the updated ARM64 resident (`bootstrap-windows.sh --profile
+  runtime`) and WinApp UI relay (`winvm deploy-ui`), verified all four paths
+  with `"é"`, `"世界"`, and `"👋"` against a Session 1 WinForms probe window
+  titled `"UTF8 Probe é 世界 👋"`:
+  - `desktop input text "é 世界 👋"` (`textLength: 7`) and raw UTF-8
+    `winvm control '{"operation":"type","text":" | é 世界 👋"}'`
+    (`textLength: 10`) both read back intact from the TextBox as
+    `"é 世界 👋 | é 世界 👋"` (the old resident also accepted `control.sh`'s
+    ASCII-escaped request before deployment);
+  - native `desktop windows`, native UIA `snapshot`, and Cua `snapshot` all
+    preserved both the non-ASCII window title and typed TextBox text intact;
+  - `winvm ui windows` returned `"UTF8 Probe é 世界 👋"` intact; and
+  - `winvm credential verify` reported `stored login password verified`.
 
 ## Observed 2026-09-26 during an agent-driven factory rebuild
 

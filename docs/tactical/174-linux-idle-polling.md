@@ -121,8 +121,11 @@ renewal and end marker in turn made it fail.
   until the pipeline stops. The first frame still gets two seconds, and an ended
   or failed stream is refused. So is one whose PipeWire daemon has gone:
   `pipewiresrc` 1.0.5 reports nothing then, so the portal's descriptor is polled
-  for a hangup. Checked with real `pipewiresrc` streams on Ubuntu 24.04 ARM64,
-  not yet in a live portal session.
+  for a hangup. Checked with real `pipewiresrc` streams on Ubuntu 24.04 ARM64
+  and in a live GNOME Wayland `xdg-desktop-portal` session (`linux-portal-probe.py`,
+  2026-12-26: 1280x800 RGB PNGs, `idleCpuPercent` 0.08% on a quiet screen,
+  first/second captures 61–70 ms, and three consecutive unchanged-screen
+  captures 143–172 ms with `completed: true`).
 - **Exit on `SIGTERM`.** The resident reads and writes the operator pipes by
   descriptor instead of through `sys.stdin` and `sys.stdout`, and shutdown wakes
   the reader. With the pipe still open it exits 0 in 0.3-0.5 s; before, it
