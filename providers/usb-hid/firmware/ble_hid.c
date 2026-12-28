@@ -56,9 +56,9 @@
 #define HID_USB_PRODUCT "Wireless HID Dongle"
 #endif
 #ifndef HID_FW_VERSION_STRING
-#define HID_FW_VERSION_STRING "0.9.2"
+#define HID_FW_VERSION_STRING "0.9.3"
 #endif
-#define HID_FW_VERSION_BCD 0x0902
+#define HID_FW_VERSION_BCD 0x0903
 
 //--------------------------------------------------------------------+
 // HID report map (Report IDs 1..5)
@@ -1243,6 +1243,12 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             }
             if (pairing) {
                 pairing_complete(handle);
+            } else if (con_verified) {
+                // BTstack emits SM_EVENT_PAIRING_COMPLETE right after
+                // SM_EVENT_REENCRYPTION_COMPLETE when sm_request_pairing()
+                // triggered a bonded re-encryption (sm.c sm_pairing_requested).
+                // The peer identity was already verified on re-encryption.
+                break;
             } else {
                 // A bond outside pairing mode belongs to no slot: drop it.
                 int type = 0;

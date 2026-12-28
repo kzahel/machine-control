@@ -396,6 +396,13 @@ void t_inject_pairing_complete(uint16_t handle, uint8_t status) {
     if (reg_sm_handler) reg_sm_handler(HCI_EVENT_PACKET, 0, pkt, sizeof(pkt));
 }
 
+void t_inject_reencryption_complete(uint16_t handle, uint8_t status) {
+    uint8_t pkt[5] = {
+        SM_EVENT_REENCRYPTION_COMPLETE, 3, (uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8), status
+    };
+    if (reg_sm_handler) reg_sm_handler(HCI_EVENT_PACKET, 0, pkt, sizeof(pkt));
+}
+
 int t_adv_enabled(void) { return adv_enabled; }
 int t_adv_enable_calls(void) { return adv_enable_calls; }
 int t_last_adv_flags(void) { return last_adv_data_len >= 3 ? last_adv_data[2] : -1; }

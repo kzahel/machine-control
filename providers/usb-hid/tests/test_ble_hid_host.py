@@ -118,6 +118,7 @@ def load_fresh_lib() -> ctypes.CDLL:
     lib.t_populate_slot_for_test.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
     lib.t_set_le_db_identity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
     lib.t_inject_le_connect.argtypes = [ctypes.c_uint16]
+    lib.t_inject_reencryption_complete.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
     lib.t_inject_disconnect.argtypes = [ctypes.c_uint16, ctypes.c_uint8]
     lib.t_inject_pairing_started.argtypes = [ctypes.c_uint16]
     lib.t_inject_just_works_req.argtypes = [ctypes.c_uint16]
@@ -1019,6 +1020,46 @@ class BleSlotProfileAndCccdTests(unittest.TestCase):
         self.assertEqual((slots_bad[5]["name"], slots_bad[5]["paired"], slots_bad[5]["profile"]),
                          ("pixel9", True, "full"))
         self.assertEqual(lib_bad_ext.t_lock_depth(), 0)
+
+    def test_bonded_reencryption_followed_by_pairing_complete_stays_connected(self) -> None:
+        """BTstack emits SM_EVENT_PAIRING_COMPLETE right after SM_EVENT_REENCRYPTION_COMPLETE
+        when sm_request_pairing() triggered bonded re-encryption (e.g. Windows 11 with a public
+        address). Once verify_peer() verified the bonded peer, that follow-up event must NOT
+        disconnect the link; an unverified SM_EVENT_PAIRING_COMPLETE outside pairing mode must
+        still disconnect."""
+        lib = load_fresh_lib()
+        lib.t_flash_erase_all()
+        self.assertEqual(lib.t_init(), 1)
+        lib.t_hci_working()
+
+        peer_win = bytes([0xB4, 0x8C, 0x9D, 0x0B, 0x12, 0x4E])
+        lib.t_populate_slot_for_test(8, b"rex", 1, 0, peer_win)
+        self.assertEqual(lib.t_select_slot(8), 0)
+
+        # Matching bonded peer reconnects: sm_request_pairing() runs, then BTstack delivers
+        # SM_EVENT_REENCRYPTION_COMPLETE(0) followed immediately by SM_EVENT_PAIRING_COMPLETE(0).
+        lib.t_set_le_db_identity(0, 0, peer_win)
+        disc_before = lib.t_disconnect_calls()
+        lib.t_inject_le_connect(0x0041)
+        self.assertEqual(lib.t_is_connected(), 0)
+        lib.t_inject_reencryption_complete(0x0041, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "ready")
+        lib.t_inject_pairing_complete(0x0041, 0)
+        self.assertEqual(lib.t_is_connected(), 1)
+        self.assertEqual(lib.t_state_name().decode(), "ready")
+        self.assertEqual(lib.t_disconnect_calls(), disc_before)
+
+        # Unverified peer completing pairing outside pairing mode must still be dropped.
+        lib.t_inject_disconnect(0x0041, 0x13)
+        rogue_peer = bytes([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01])
+        lib.t_set_le_db_identity(1, 0, rogue_peer)
+        disc_before = lib.t_disconnect_calls()
+        lib.t_inject_le_connect(0x0042)
+        lib.t_inject_pairing_complete(0x0042, 0)
+        self.assertEqual(lib.t_is_connected(), 0)
+        self.assertEqual(lib.t_disconnect_calls(), disc_before + 1)
+        self.assertEqual(lib.t_lock_depth(), 0)
 
 
 if __name__ == "__main__":
