@@ -152,12 +152,19 @@ def _probe(socket_spec: str, request: bytes, timeout: float) -> bytes | None:
         return None
 
 
-def probe_adb_server(socket_spec: str, timeout: float = 0.4) -> list[AdbDevice]:
+DEFAULT_PROBE_TIMEOUT = 1.5
+
+
+def probe_adb_server(
+    socket_spec: str, timeout: float = DEFAULT_PROBE_TIMEOUT
+) -> list[AdbDevice]:
     payload = _probe(socket_spec, b"000ehost:devices-l", timeout)
     return parse_devices(payload.decode("utf-8", errors="replace")) if payload else []
 
 
-def probe_adb_version(socket_spec: str, timeout: float = 0.4) -> int | None:
+def probe_adb_version(
+    socket_spec: str, timeout: float = DEFAULT_PROBE_TIMEOUT
+) -> int | None:
     payload = _probe(socket_spec, b"000chost:version", timeout)
     if payload and re.fullmatch(rb"[0-9a-fA-F]{4}", payload):
         return int(payload, 16)
@@ -237,7 +244,10 @@ def _probe_devices(host: RemoteHost, timeout: float, expected_version: int | Non
 
 
 def list_remote_devices(
-    hosts: Iterable[RemoteHost], *, timeout: float = 0.4, expected_version: int | None = None
+    hosts: Iterable[RemoteHost],
+    *,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    expected_version: int | None = None,
 ) -> list[tuple[RemoteHost, AdbDevice]]:
     hosts = list(hosts)
     if not hosts:
@@ -256,7 +266,7 @@ def find_remote_serial(
     hosts: Iterable[RemoteHost],
     *,
     cache_path: Path | str | None = None,
-    timeout: float = 0.4,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
     expected_version: int | None = None,
 ) -> tuple[RemoteHost, AdbDevice] | None:
     remaining = list(hosts)

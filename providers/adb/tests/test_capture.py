@@ -95,6 +95,48 @@ class RawCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(CaptureError, "asleep"):
             capture_screen(client, "SERIAL")
 
+    def test_remote_capture_uses_gzip_raw_and_extended_timeout(self) -> None:
+        frame = raw(4, 3, b"\x20\x40\x60\xff")
+        compressor = zlib.compressobj(level=1, wbits=16 + zlib.MAX_WBITS)
+        gz = compressor.compress(frame) + compressor.flush()
+        client = mock.Mock(server_socket="tcp:100.64.0.10:5037")
+        client.run.return_value = subprocess.CompletedProcess([], 0, gz, b"")
+
+        capture = capture_screen(client, "SERIAL", display_id="42")
+        self.assertEqual(capture.route, "screencap-raw-gzip")
+        self.assertFalse(capture.all_black)
+        self.assertEqual((capture.width, capture.height), (4, 3))
+        call = client.run.call_args
+        self.assertEqual(call.args[0], ["exec-out", "screencap -d 42 | gzip -1"])
+        self.assertEqual(call.kwargs["timeout"], 120.0)
+
+    def test_tcp_serial_falls_back_to_device_png_when_gzip_fails(self) -> None:
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(
+            ">IIBBBBB", 5, 4, 8, 6, 0, 0, 0
+        )
+        client = mock.Mock(server_socket=None)
+        client.run.side_effect = [
+            subprocess.CompletedProcess([], 127, b"", b"gzip: not found"),
+            subprocess.CompletedProcess([], 0, png, b""),
+        ]
+
+        capture = capture_screen(client, "192.168.1.50:5555")
+        self.assertEqual(capture.route, "screencap-png")
+        self.assertEqual(
+            client.run.call_args_list[0].args[0],
+            ["exec-out", "screencap | gzip -1"],
+        )
+        self.assertEqual(
+            client.run.call_args_list[1].args[0],
+            ["exec-out", "screencap", "-p"],
+        )
+
+    def test_timeout_becomes_capture_error(self) -> None:
+        client = mock.Mock(server_socket="tcp:100.64.0.10:5037")
+        client.run.side_effect = subprocess.TimeoutExpired(["adb"], 120)
+        with self.assertRaisesRegex(CaptureError, "timed out"):
+            capture_screen(client, "SERIAL")
+
 
 class LaunchAndShellTests(unittest.TestCase):
     def test_parses_resolved_component(self) -> None:

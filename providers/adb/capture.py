@@ -9,9 +9,13 @@ then encode an ordinary RGBA PNG with the standard library only.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import shlex
 import struct
+import subprocess
 from typing import Any, Sequence
 import zlib
+
+from .client import is_tcp_endpoint
 
 
 # android.graphics.PixelFormat / HAL_PIXEL_FORMAT values with four bytes per
@@ -131,7 +135,11 @@ def to_rgba(pixel_format: int, pixels: bytes) -> bytes:
     return bytes(converted)
 
 
-def decode_raw_capture(data: bytes) -> Capture:
+LOCAL_CAPTURE_TIMEOUT = 60.0
+REMOTE_CAPTURE_TIMEOUT = 120.0
+
+
+def decode_raw_capture(data: bytes, *, route: str = "screencap-raw") -> Capture:
     width, height, pixel_format, header = parse_raw_header(data)
     pixels = data[header:]
     fraction = lit_fraction(pixels)
@@ -141,7 +149,7 @@ def decode_raw_capture(data: bytes) -> Capture:
         height=height,
         pixel_format=pixel_format,
         all_black=fraction < BLANK_LIT_FRACTION,
-        route="screencap-raw",
+        route=route,
         lit_fraction=fraction,
     )
 
@@ -153,38 +161,93 @@ def png_dimensions(png: bytes) -> tuple[int | None, int | None]:
     return width, height
 
 
+def _is_remote_capture(client: Any, serial: str) -> bool:
+    server_socket = getattr(client, "server_socket", None)
+    return (isinstance(server_socket, str) and bool(server_socket)) or is_tcp_endpoint(
+        serial
+    )
+
+
+def _run_capture(
+    client: Any,
+    argv: Sequence[str],
+    *,
+    serial: str,
+    timeout: float | None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return client.run(
+            list(argv),
+            serial=serial,
+            check=False,
+            text=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        limit = f"{timeout:g}s" if timeout is not None else "deadline"
+        raise CaptureError(f"screen capture timed out after {limit}") from error
+
+
 def capture_screen(
     client: Any,
     serial: str,
     *,
     display_id: str | None = None,
-    timeout: float | None = 60,
+    timeout: float | None = None,
 ) -> Capture:
     """Capture one display, preferring raw pixels for blank-frame analysis.
+
+    Over remote ADB servers or TCP endpoints, compress raw frames on-device
+    with `gzip -1` so large stereo framebuffers do not time out on slow links
+    while still allowing local blank-frame detection.
 
     `client` is a providers.adb AdbClient (or compatible test double).
     """
 
-    display: Sequence[str] = ["-d", display_id] if display_id else []
-    raw = client.run(
-        ["exec-out", "screencap", *display],
-        serial=serial,
-        check=False,
-        text=False,
-        timeout=timeout,
+    remote = _is_remote_capture(client, serial)
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (REMOTE_CAPTURE_TIMEOUT if remote else LOCAL_CAPTURE_TIMEOUT)
     )
-    data = bytes(raw.stdout or b"")
-    if raw.returncode == 0 and data:
-        try:
-            return decode_raw_capture(data)
-        except CaptureError:
-            pass
-    encoded = client.run(
+    display: Sequence[str] = ["-d", display_id] if display_id else []
+    if remote:
+        shell_cmd = (
+            f"screencap -d {shlex.quote(display_id)} | gzip -1"
+            if display_id
+            else "screencap | gzip -1"
+        )
+        compressed = _run_capture(
+            client,
+            ["exec-out", shell_cmd],
+            serial=serial,
+            timeout=effective_timeout,
+        )
+        payload = bytes(compressed.stdout or b"")
+        if compressed.returncode == 0 and payload:
+            try:
+                raw_bytes = zlib.decompress(payload, 16 + zlib.MAX_WBITS)
+                return decode_raw_capture(raw_bytes, route="screencap-raw-gzip")
+            except (zlib.error, CaptureError):
+                pass
+    else:
+        raw = _run_capture(
+            client,
+            ["exec-out", "screencap", *display],
+            serial=serial,
+            timeout=effective_timeout,
+        )
+        data = bytes(raw.stdout or b"")
+        if raw.returncode == 0 and data:
+            try:
+                return decode_raw_capture(data)
+            except CaptureError:
+                pass
+    encoded = _run_capture(
+        client,
         ["exec-out", "screencap", "-p", *display],
         serial=serial,
-        check=False,
-        text=False,
-        timeout=timeout,
+        timeout=effective_timeout,
     )
     png = bytes(encoded.stdout or b"")
     if encoded.returncode != 0 or not png:
